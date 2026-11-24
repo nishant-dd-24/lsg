@@ -90,6 +90,11 @@ class LsgDashboardApp(Gtk.Application):
         display = Gdk.Display.get_default()
         if display is None:
             return
+        repo_icons = Path(__file__).resolve().parents[3] / "packaging" / "icons"
+        theme = Gtk.IconTheme.get_for_display(display)
+        if not theme.has_icon("lsg") and repo_icons.is_dir():
+            theme.add_search_path(str(repo_icons))
+
         css_path = user_css_file()
         if not css_path.is_file():
             css_path = Path(__file__).with_name("default.css")
@@ -100,16 +105,34 @@ class LsgDashboardApp(Gtk.Application):
                 display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
             )
 
+    def _build_brand_icon(self) -> Gtk.Widget:
+        display = Gdk.Display.get_default()
+        if display is not None:
+            theme = Gtk.IconTheme.get_for_display(display)
+            if theme.has_icon("lsg"):
+                img = Gtk.Image.new_from_icon_name("lsg")
+                img.set_pixel_size(32)
+                img.set_valign(Gtk.Align.CENTER)
+                return img
+        repo_svg = Path(__file__).resolve().parents[3] / "packaging" / "icons" / "lsg.svg"
+        if repo_svg.is_file():
+            img = Gtk.Image.new_from_file(str(repo_svg))
+            img.set_pixel_size(32)
+            img.set_valign(Gtk.Align.CENTER)
+            return img
+        mark = Gtk.Label(label="LSG")
+        mark.add_css_class("lsg-brand-mark")
+        mark.set_valign(Gtk.Align.CENTER)
+        return mark
+
     def _build_sidebar(self) -> Gtk.Box:
         sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         sidebar.add_css_class("lsg-sidebar")
 
-        # Branded LSG Crimson Header Block
+        # Branded LSG Crimson Header Block with vector SVG shield
         brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         brand.add_css_class("lsg-brand")
-        mark = Gtk.Label(label="LSG")
-        mark.add_css_class("lsg-brand-mark")
-        mark.set_valign(Gtk.Align.CENTER)
+        mark = self._build_brand_icon()
 
         brand_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         bt = Gtk.Label(label="System Guard")
@@ -174,6 +197,7 @@ class LsgDashboardApp(Gtk.Application):
         self._load_css()
 
         self.win = Gtk.ApplicationWindow(application=self, title=f"Linux System Guard · v{__version__}")
+        self.win.set_icon_name("lsg")
         self.win.add_css_class("lsg-window")
         self.win.set_default_size(1100, 720)
 

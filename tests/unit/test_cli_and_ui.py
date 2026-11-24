@@ -258,3 +258,51 @@ def test_ui_tray_and_dashboard_headless_degrade_cleanly():
             timeout=10,
         )
         assert proc.returncode == 1, f"Expected exit code 1, got {proc.returncode}: {proc.stderr}"
+
+
+def test_packaging_svg_icons_valid_and_tray_state_logic(tmp_path):
+    """Verify SVG vector icons and tray health/fallback icon resolution."""
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+
+    icons_dir = Path("packaging/icons")
+    expected_specs = {
+        "lsg.svg": ("0 0 64 64", ("#181A20", "#8C2434", "#ECEEF2")),
+        "lsg-tray-ok.svg": ("0 0 24 24", ("#ECEEF2",)),
+        "lsg-tray-warn.svg": ("0 0 24 24", ("#E0A458",)),
+        "lsg-tray-crit.svg": ("0 0 24 24", ("#E04F5F",)),
+        "lsg-tray-paused.svg": ("0 0 24 24", ("#6E7687",)),
+    }
+    for fname, (vbox, colors) in expected_specs.items():
+        p = icons_dir / fname
+        assert p.is_file(), f"Missing {p}"
+        txt = p.read_text()
+        root = ET.fromstring(txt)
+        assert root.attrib.get("viewBox") == vbox
+        for col in colors:
+            assert col in txt
+
+    tray_code = (
+        "from pathlib import Path\n"
+        "from unittest.mock import MagicMock\n"
+        "from lsg.ui.tray import evaluate_tray_health, resolve_tray_icon, FALLBACK_ICON\n"
+        "assert evaluate_tray_health(None) == 'paused'\n"
+        "assert evaluate_tray_health({'paused': True, 'readings': {}}) == 'paused'\n"
+        "assert evaluate_tray_health({'paused': False, 'readings': {'cpu.temp_c': {'value': 55.0, 'status': 'OK'}}}) == 'ok'\n"
+        "assert evaluate_tray_health({'paused': False, 'readings': {'cpu.temp_c': {'value': 84.0, 'status': 'OK'}}}) == 'warn'\n"
+        "assert evaluate_tray_health({'paused': False, 'readings': {'cpu.temp_c': {'value': 95.0, 'status': 'OK'}}}) == 'crit'\n"
+        "assert evaluate_tray_health({'paused': False, 'readings': {'fs.mnt_shared.state': {'status': 'OK', 'value': {'mode': 'ro', 'used_pct': 10}}}}) == 'crit'\n"
+        "t_has = MagicMock(); t_has.has_icon.return_value = True\n"
+        "assert resolve_tray_icon('warn', icon_theme=t_has) == ('lsg-tray-warn', None)\n"
+        "t_none = MagicMock(); t_none.has_icon.return_value = False\n"
+        "name, path = resolve_tray_icon('crit', icon_theme=t_none, local_icons_dir=Path('packaging/icons'))\n"
+        "assert name == 'lsg-tray-crit' and path is not None\n"
+        f"assert resolve_tray_icon('ok', icon_theme=t_none, local_icons_dir=Path({repr(str(tmp_path))})) == (FALLBACK_ICON, None)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", tray_code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"Tray icon test failed:\n{proc.stderr}"

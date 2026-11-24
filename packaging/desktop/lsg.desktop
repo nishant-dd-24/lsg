@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Linux System Guard
+Comment=Crimson Nocturne system health, protection, and workload monitor
+Exec=/home/nishant-dd/.local/bin/lsg dashboard
+Icon=lsg
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=dev.nishant.LSG
