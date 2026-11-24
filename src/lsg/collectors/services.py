@@ -22,7 +22,7 @@ class ServiceCollector:
 
     def collect(self) -> list[Reading]:
         names = [u for u, _ in self.units]
-        labels = {f"{u}.service": label for u, label in self.units}
+        labels = {f"{u.removesuffix('.service')}.service": label for u, label in self.units}
         res = run_command(["systemctl", "show", *names, "-p", "Id,LoadState,ActiveState"], timeout=self.timeout)
         if not res.ok:
             return [Reading("services.summary", {}, ReadingStatus.ERROR, "systemctl", reason=res.error or res.stderr.strip())]

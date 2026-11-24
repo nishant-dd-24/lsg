@@ -35,10 +35,13 @@ def inspect_sysrq(proc_root: Path = Path("/proc")) -> dict[str, Any]:
     if res.ok:
         cur_file = ""
         for line in res.stdout.splitlines():
-            if line.startswith("# /"):
-                cur_file = line[2:].strip()
-            elif line.strip().startswith("kernel.sysrq"):
-                source = f"{cur_file} ({line.strip()})"
+            stripped = line.strip()
+            if stripped.startswith("# /"):
+                cur_file = stripped[2:].strip()
+            elif stripped and not stripped.startswith(("#", ";")) and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key == "kernel.sysrq":
+                    source = f"{cur_file} ({stripped})"
 
     return {
         "value": val,
@@ -81,9 +84,12 @@ def inspect_ntfs_shared(mountpoint: str = "/mnt/shared", mountinfo_path: Path = 
     }
 
 
-def run_protection_audit(proc_root: Path = Path("/proc")) -> dict[str, Any]:
+def run_protection_audit(
+    proc_root: Path = Path("/proc"),
+    mountinfo_path: Path = Path("/proc/self/mountinfo"),
+) -> dict[str, Any]:
     return {
         "sysrq": inspect_sysrq(proc_root=proc_root),
         "writeback": inspect_writeback(proc_root=proc_root),
-        "ntfs_shared": inspect_ntfs_shared(),
+        "ntfs_shared": inspect_ntfs_shared(mountinfo_path=mountinfo_path),
     }

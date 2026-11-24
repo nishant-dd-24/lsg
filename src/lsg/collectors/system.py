@@ -56,7 +56,7 @@ class SystemCollector:
         if s1 and s2 and (s2[1] - s1[1]) > 0:
             d_idle = s2[0] - s1[0]
             d_total = s2[1] - s1[1]
-            pct = round((1.0 - d_idle / d_total) * 100.0, 1)
+            pct = max(0.0, min(100.0, round((1.0 - d_idle / d_total) * 100.0, 1)))
             readings.append(Reading("cpu.util_pct", pct, ReadingStatus.OK, "/proc/stat", unit="%"))
         else:
             readings.append(Reading("cpu.util_pct", None, ReadingStatus.UNAVAILABLE, "/proc/stat", reason="insufficient samples"))

@@ -24,6 +24,10 @@ def check_and_update_boot_session(
     unclean = False
     report: dict[str, Any] | None = None
 
+    prev_services = prev.get("services") or {}
+    if not prev_services:
+        prev_services = (storage.latest_readings().get("services.summary") or {}).get("value") or {}
+
     if prev and prev.get("boot_id") and prev.get("boot_id") != boot_id and not prev.get("clean_shutdown", True):
         unclean = True
         report = {
@@ -31,7 +35,7 @@ def check_and_update_boot_session(
             "previous_boot_id": prev.get("boot_id"),
             "current_boot_id": boot_id,
             "previous_last_seen": prev.get("last_seen"),
-            "previous_services": prev.get("services", {}),
+            "previous_services": prev_services,
             "current_services": services_summary or {},
         }
         storage.record_event(

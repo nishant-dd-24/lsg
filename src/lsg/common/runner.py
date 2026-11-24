@@ -52,7 +52,7 @@ def run_command(argv: Sequence[str], timeout: float = 3.0) -> CommandResult:
         if proc is not None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 stdout, stderr = proc.communicate(timeout=1.0)

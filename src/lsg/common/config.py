@@ -76,8 +76,13 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     _check_int_range(cfg, "thresholds.memory.warn_used_pct", 50, 98)
     _check_int_range(cfg, "thresholds.memory.crit_used_pct", 55, 99)
+    if cfg["thresholds"]["memory"]["warn_used_pct"] >= cfg["thresholds"]["memory"]["crit_used_pct"]:
+        raise ConfigError("Key 'thresholds.memory.warn_used_pct' must be less than 'thresholds.memory.crit_used_pct'")
+
     _check_int_range(cfg, "thresholds.filesystem.warn_used_pct", 50, 98)
     _check_int_range(cfg, "thresholds.filesystem.crit_used_pct", 55, 99)
+    if cfg["thresholds"]["filesystem"]["warn_used_pct"] >= cfg["thresholds"]["filesystem"]["crit_used_pct"]:
+        raise ConfigError("Key 'thresholds.filesystem.warn_used_pct' must be less than 'thresholds.filesystem.crit_used_pct'")
 
     _check_bool(cfg, "notifications.enabled")
     _check_int_range(cfg, "notifications.dwell_checks", 1, 20)

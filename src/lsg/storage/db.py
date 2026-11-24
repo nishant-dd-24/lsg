@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from lsg.common.models import Reading
 from lsg.common.paths import state_dir
@@ -18,70 +19,100 @@ class Storage:
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
+    def __enter__(self) -> "Storage":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def _init_schema(self) -> None:
-        cur = self._conn.cursor()
-        cur.execute("PRAGMA journal_mode=WAL;")
-        cur.execute("PRAGMA synchronous=NORMAL;")
-        cur.execute("PRAGMA busy_timeout=5000;")
-        cur.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS metrics_raw (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                metric TEXT NOT NULL,
-                value_json TEXT,
-                status TEXT NOT NULL,
-                unit TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL,
-                reason TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_metrics_metric_ts ON metrics_raw(metric, ts);
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            mode_row = cur.execute("PRAGMA journal_mode;").fetchone()
+            if not mode_row or str(mode_row[0]).lower() != "wal":
+                cur.execute("PRAGMA journal_mode=WAL;")
+            existing = {
+                r[0]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('metrics_raw', 'events', 'kv_state')"
+                ).fetchall()
+            }
+            if existing != {"metrics_raw", "events", "kv_state"}:
+                cur.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS metrics_raw (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        metric TEXT NOT NULL,
+                        value_json TEXT,
+                        status TEXT NOT NULL,
+                        unit TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL,
+                        reason TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_metrics_metric_ts ON metrics_raw(metric, ts);
 
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                category TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                metric TEXT NOT NULL DEFAULT '',
-                message TEXT NOT NULL,
-                data_json TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+                    CREATE TABLE IF NOT EXISTS events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        severity TEXT NOT NULL,
+                        metric TEXT NOT NULL DEFAULT '',
+                        message TEXT NOT NULL,
+                        data_json TEXT NOT NULL DEFAULT '{}'
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 
-            CREATE TABLE IF NOT EXISTS kv_state (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        self._conn.commit()
+                    CREATE TABLE IF NOT EXISTS kv_state (
+                        key TEXT PRIMARY KEY,
+                        value_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                self._conn.commit()
 
     def journal_mode(self) -> str:
-        row = self._conn.execute("PRAGMA journal_mode;").fetchone()
-        return str(row[0]) if row else ""
+        with self._lock:
+            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]) if row else ""
 
     def record_reading(self, reading: Reading) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO metrics_raw (ts, metric, value_json, status, unit, source, reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
+        self.record_readings((reading,))
+
+    def record_readings(self, readings: Sequence[Reading]) -> None:
+        if not readings:
+            return
+        rows = [
             (
-                reading.ts,
-                reading.metric,
-                json.dumps(reading.value),
-                reading.status.value,
-                reading.unit,
-                reading.source,
-                reading.reason,
-            ),
-        )
-        self._conn.commit()
+                r.ts,
+                r.metric,
+                json.dumps(r.value),
+                r.status.value,
+                r.unit,
+                r.source,
+                r.reason,
+            )
+            for r in readings
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO metrics_raw (ts, metric, value_json, status, unit, source, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            self._conn.commit()
 
     def record_event(
         self,
@@ -93,28 +124,30 @@ class Storage:
         ts: str | None = None,
     ) -> None:
         stamp = ts or datetime.now(timezone.utc).isoformat()
-        self._conn.execute(
-            """
-            INSERT INTO events (ts, category, severity, metric, message, data_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (stamp, category, severity, metric, message, json.dumps(data or {})),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO events (ts, category, severity, metric, message, data_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (stamp, category, severity, metric, message, json.dumps(data or {})),
+            )
+            self._conn.commit()
 
     def latest_readings(self) -> dict[str, dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT m.*
-            FROM metrics_raw m
-            INNER JOIN (
-                SELECT metric, MAX(id) AS max_id
-                FROM metrics_raw
-                GROUP BY metric
-            ) latest ON m.id = latest.max_id
-            ORDER BY m.metric
-            """
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT m.*
+                FROM metrics_raw m
+                INNER JOIN (
+                    SELECT metric, MAX(id) AS max_id
+                    FROM metrics_raw
+                    GROUP BY metric
+                ) latest ON m.id = latest.max_id
+                ORDER BY m.metric
+                """
+            ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
             out[r["metric"]] = {
@@ -129,9 +162,10 @@ class Storage:
         return out
 
     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [
             {
                 "id": r["id"],
@@ -147,28 +181,34 @@ class Storage:
 
     def set_state(self, key: str, value: Any) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        self._conn.execute(
-            """
-            INSERT INTO kv_state (key, value_json, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-            """,
-            (key, json.dumps(value), now),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO kv_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(value), now),
+            )
+            self._conn.commit()
 
     def get_state(self, key: str, default: Any = None) -> Any:
-        row = self._conn.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
         return json.loads(row["value_json"]) if row else default
 
     def prune(self, raw_retention_hours: int = 24, event_retention_days: int = 30) -> tuple[int, int]:
         now = datetime.now(timezone.utc)
         raw_cutoff = (now - timedelta(hours=raw_retention_hours)).isoformat()
         evt_cutoff = (now - timedelta(days=event_retention_days)).isoformat()
-        c1 = self._conn.execute("DELETE FROM metrics_raw WHERE ts < ?", (raw_cutoff,)).rowcount
-        c2 = self._conn.execute("DELETE FROM events WHERE ts < ?", (evt_cutoff,)).rowcount
-        self._conn.commit()
+        with self._lock:
+            c1 = self._conn.execute("DELETE FROM metrics_raw WHERE ts < ?", (raw_cutoff,)).rowcount
+            c2 = self._conn.execute("DELETE FROM events WHERE ts < ?", (evt_cutoff,)).rowcount
+            self._conn.commit()
         return c1, c2
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            if not self._closed:
+                self._conn.close()
+                self._closed = True

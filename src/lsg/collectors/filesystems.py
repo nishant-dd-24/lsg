@@ -18,7 +18,13 @@ def parse_mountinfo(mountinfo_path: Path = Path("/proc/self/mountinfo")) -> dict
             rparts = right.split()
             if len(lparts) < 6 or len(rparts) < 2:
                 continue
-            mp = lparts[4].replace("\\040", " ")
+            mp = (
+                lparts[4]
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+            )
             opts = lparts[5].split(",")
             fstype = rparts[0]
             source = rparts[1]

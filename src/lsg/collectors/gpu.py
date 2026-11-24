@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -12,11 +13,29 @@ from lsg.common.runner import run_command
 def _parse_float(text: str | None) -> float | None:
     if not text:
         return None
-    tok = text.strip().split()[0]
+    parts = text.strip().split()
+    if not parts:
+        return None
     try:
-        return float(tok)
+        val = float(parts[0])
     except ValueError:
         return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def _gpu_placeholder_readings(status: ReadingStatus, source: str, reason: str) -> list[Reading]:
+    return [
+        Reading("gpu.temp_c", None, status, source, unit="°C", reason=reason),
+        Reading("gpu.util_pct", None, status, source, unit="%", reason=reason),
+        Reading("gpu.vram_used_mib", None, status, source, unit="MiB", reason=reason),
+        Reading("gpu.vram_total_mib", None, status, source, unit="MiB", reason=reason),
+        Reading("gpu.vram_pct", None, status, source, unit="%", reason=reason),
+        Reading("gpu.power_w", None, status, source, unit="W", reason=reason),
+        Reading("gpu.power_limit_w", None, status, source, unit="W", reason=reason),
+        Reading("gpu.processes", [], status, source, reason=reason),
+    ]
 
 
 class GpuCollector:
@@ -28,7 +47,7 @@ class GpuCollector:
         # Check nvidia driver PCI devices first, fallback to vendor 0x10de scan
         drv_dir = self.sys_root / "bus/pci/drivers/nvidia"
         if drv_dir.is_dir():
-            for dev in drv_dir.iterdir():
+            for dev in sorted(drv_dir.iterdir()):
                 rs = dev / "power/runtime_status"
                 if rs.is_file():
                     try:
@@ -37,7 +56,7 @@ class GpuCollector:
                         pass
         pci_dir = self.sys_root / "bus/pci/devices"
         if pci_dir.is_dir():
-            for dev in pci_dir.iterdir():
+            for dev in sorted(pci_dir.iterdir()):
                 try:
                     if (dev / "vendor").read_text().strip().lower() == "0x10de":
                         return (dev / "power/runtime_status").read_text().strip().lower()
@@ -49,32 +68,19 @@ class GpuCollector:
         rstat = self.runtime_status()
         if rstat == "suspended":
             reason = "dGPU runtime-suspended (D3cold); nvidia-smi skipped"
-            return [
-                Reading("gpu.temp_c", None, ReadingStatus.SUSPENDED, "sysfs", unit="°C", reason=reason),
-                Reading("gpu.util_pct", None, ReadingStatus.SUSPENDED, "sysfs", unit="%", reason=reason),
-                Reading("gpu.vram_used_mib", None, ReadingStatus.SUSPENDED, "sysfs", unit="MiB", reason=reason),
-                Reading("gpu.vram_total_mib", None, ReadingStatus.SUSPENDED, "sysfs", unit="MiB", reason=reason),
-                Reading("gpu.vram_pct", None, ReadingStatus.SUSPENDED, "sysfs", unit="%", reason=reason),
-                Reading("gpu.power_w", None, ReadingStatus.SUSPENDED, "sysfs", unit="W", reason=reason),
-                Reading("gpu.processes", [], ReadingStatus.SUSPENDED, "sysfs", reason=reason),
-            ]
+            return _gpu_placeholder_readings(ReadingStatus.SUSPENDED, "sysfs", reason)
 
         res = run_command(["nvidia-smi", "-q", "-x"], timeout=self.timeout)
         if not res.ok:
             st = ReadingStatus.ERROR if res.timed_out or res.returncode else ReadingStatus.UNAVAILABLE
             reason = res.error or res.stderr.strip() or f"exit={res.returncode}"
-            return [
-                Reading("gpu.temp_c", None, st, "nvidia-smi", unit="°C", reason=reason),
-                Reading("gpu.util_pct", None, st, "nvidia-smi", unit="%", reason=reason),
-                Reading("gpu.vram_pct", None, st, "nvidia-smi", unit="%", reason=reason),
-                Reading("gpu.processes", [], st, "nvidia-smi", reason=reason),
-            ]
+            return _gpu_placeholder_readings(st, "nvidia-smi", reason)
 
         try:
             root = ET.fromstring(res.stdout)
             gpu = root.find("gpu")
             if gpu is None:
-                return [Reading("gpu.temp_c", None, ReadingStatus.UNAVAILABLE, "nvidia-smi", reason="no <gpu> node")]
+                return _gpu_placeholder_readings(ReadingStatus.UNAVAILABLE, "nvidia-smi", "no <gpu> node")
 
             temp = _parse_float(gpu.findtext("temperature/gpu_temp"))
             util = _parse_float(gpu.findtext("utilization/gpu_util"))
@@ -82,21 +88,35 @@ class GpuCollector:
             v_total = _parse_float(gpu.findtext("fb_memory_usage/total"))
             v_pct = round(v_used / v_total * 100.0, 1) if (v_used is not None and v_total and v_total > 0) else None
 
-            pwr_node = gpu.find("gpu_power_readings") or gpu.find("power_readings")
-            pwr_draw = _parse_float((pwr_node.findtext("instant_power_draw") or pwr_node.findtext("average_power_draw") or pwr_node.findtext("power_draw"))) if pwr_node is not None else None
-            pwr_lim = _parse_float(pwr_node.findtext("current_power_limit") or (pwr_node.findtext("power_limit") if pwr_node is not None else None)) if pwr_node is not None else None
+            pwr_node = gpu.find("gpu_power_readings")
+            if pwr_node is None:
+                pwr_node = gpu.find("power_readings")
+            pwr_draw: float | None = None
+            pwr_lim: float | None = None
+            if pwr_node is not None:
+                for tag in ("instant_power_draw", "average_power_draw", "power_draw"):
+                    pwr_draw = _parse_float(pwr_node.findtext(tag))
+                    if pwr_draw is not None:
+                        break
+                for tag in ("current_power_limit", "power_limit"):
+                    pwr_lim = _parse_float(pwr_node.findtext(tag))
+                    if pwr_lim is not None:
+                        break
 
             procs: list[dict[str, Any]] = []
             for p in gpu.findall("processes/process_info"):
-                pid_s = p.findtext("pid", "")
+                pid_s = (p.findtext("pid") or "").strip()
                 if not pid_s.isdigit():
                     continue
-                full = p.findtext("process_name", "unknown")
+                full = (p.findtext("process_name") or "").strip()
+                proc_cmd = full.split()[0] if full else "unknown"
+                proc_name = os.path.basename(proc_cmd) or "unknown"
+                proc_type = (p.findtext("type") or "?").strip() or "?"
                 mib = _parse_float(p.findtext("used_memory")) or 0.0
                 procs.append({
                     "pid": int(pid_s),
-                    "name": os.path.basename(full.split()[0]),
-                    "type": p.findtext("type", "?"),
+                    "name": proc_name,
+                    "type": proc_type,
                     "mib": int(round(mib)),
                 })
             procs.sort(key=lambda x: x["mib"], reverse=True)
@@ -113,4 +133,4 @@ class GpuCollector:
             ]
             return out
         except ET.ParseError as exc:
-            return [Reading("gpu.temp_c", None, ReadingStatus.ERROR, "nvidia-smi", reason=f"xml parse error: {exc}")]
+            return _gpu_placeholder_readings(ReadingStatus.ERROR, "nvidia-smi", f"xml parse error: {exc}")
