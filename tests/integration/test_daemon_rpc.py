@@ -146,6 +146,40 @@ def test_daemon_events_and_limit_clamping(cfg, tmp_path):
     asyncio.run(_run())
 
 
+def test_daemon_series_rpc_single_batch_and_invalid(cfg, tmp_path):
+    async def _run():
+        readings_seq = [
+            [
+                Reading("cpu.temp_c", 52.0, ReadingStatus.OK, "test", unit="°C"),
+                Reading("memory.used_pct", 41.0, ReadingStatus.OK, "test", unit="%"),
+            ]
+        ]
+        daemon, task, sock, _ = await _start_daemon(cfg, tmp_path, collectors=[lambda: readings_seq[0]])
+        try:
+            await asyncio.sleep(0.15)
+            # Single metric
+            r_single = await _query(sock, "series", {"metric": "cpu.temp_c", "limit": 60})
+            assert r_single["ok"] is True
+            assert r_single["metric"] == "cpu.temp_c"
+            assert len(r_single["series"]) >= 1
+            assert r_single["series"][-1]["value"] == 52.0
+
+            # Batch metrics
+            r_batch = await _query(sock, "series", {"metrics": ["cpu.temp_c", "memory.used_pct"], "limit": 60})
+            assert r_batch["ok"] is True
+            assert r_batch["series"]["cpu.temp_c"][-1]["value"] == 52.0
+            assert r_batch["series"]["memory.used_pct"][-1]["value"] == 41.0
+
+            # Invalid series call without metric/metrics
+            r_bad = await _query(sock, "series", {})
+            assert r_bad["ok"] is False
+        finally:
+            daemon._stop_event.set()
+            await task
+
+    asyncio.run(_run())
+
+
 def test_daemon_malformed_and_empty_requests(cfg, tmp_path):
     async def _run():
         daemon, task, sock, _ = await _start_daemon(cfg, tmp_path)

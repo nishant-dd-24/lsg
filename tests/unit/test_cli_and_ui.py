@@ -81,8 +81,8 @@ def test_cli_config_status_and_export_isolated(tmp_path, monkeypatch, capsys):
 
 
 def test_ui_modules_import_without_pygi_warnings():
-    """Verify dashboard (GTK4) and tray (GTK3) each import with zero PyGI warnings."""
-    for mod in ("lsg.ui.dashboard", "lsg.ui.tray"):
+    """Verify GTK4 dashboard/charts/widgets/pages and GTK3 tray import with zero warnings."""
+    for mod in ("lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.dashboard", "lsg.ui.tray"):
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],
             capture_output=True,
@@ -90,6 +90,93 @@ def test_ui_modules_import_without_pygi_warnings():
             timeout=10,
         )
         assert proc.returncode == 0, f"Unexpected warning/error importing {mod}:\n{proc.stderr}"
+
+
+def test_ui_css_and_cairo_charts_render_cleanly():
+    """Verify default.css parses cleanly in GTK4 and Cairo charts render without error."""
+    code = (
+        "from pathlib import Path\n"
+        "import cairo\n"
+        "import gi\n"
+        "gi.require_version('Gtk', '4.0')\n"
+        "from gi.repository import Gtk\n"
+        "from lsg.ui.charts import SparklineChart, MultiSeriesChart, ChartSeries, RGB_CRIMSON, RGB_OK\n"
+        "if not Gtk.init_check():\n"
+        "    raise SystemExit(0)\n"
+        "p = Gtk.CssProvider()\n"
+        "errs = []\n"
+        "p.connect('parsing-error', lambda _p, s, e: errs.append(e.message))\n"
+        "p.load_from_path('src/lsg/ui/default.css')\n"
+        "assert not errs, errs\n"
+        "surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 120)\n"
+        "cr = cairo.Context(surf)\n"
+        "sp = SparklineChart(warn_threshold=80, crit_threshold=90)\n"
+        "sp._on_draw(sp, cr, 320, 120)\n"
+        "sp.set_series([40, 55, 82, 93])\n"
+        "sp._on_draw(sp, cr, 320, 120)\n"
+        "ms = MultiSeriesChart()\n"
+        "ms._on_draw(ms, cr, 320, 120)\n"
+        "ms.set_series_list([ChartSeries('CPU', [40, 50, 60], RGB_CRIMSON, fill=True), ChartSeries('Util', [10, 20, 30], RGB_OK)])\n"
+        "ms._on_draw(ms, cr, 320, 120)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"UI CSS/Cairo test failed:\n{proc.stderr}"
+
+
+def test_ui_pages_update_in_place_without_errors():
+    """Verify persistent page controllers instantiate and update cleanly with sample telemetry."""
+    code = (
+        "import gi\n"
+        "gi.require_version('Gtk', '4.0')\n"
+        "from gi.repository import Gtk\n"
+        "if not Gtk.init_check():\n"
+        "    raise SystemExit(0)\n"
+        "from lsg.common.config import load_config\n"
+        "from lsg.ui.pages import OverviewPage, HardwarePage, ProtectionPage, WorkloadsPage, RecoveryPage, EventsPage, SettingsPage\n"
+        "cfg = load_config()\n"
+        "data = {\n"
+        "  'daemon_up': True, 'paused': False,\n"
+        "  'readings': {\n"
+        "    'cpu.temp_c': {'value': 58.0, 'status': 'OK', 'unit': '°C'},\n"
+        "    'cpu.util_pct': {'value': 8.2, 'status': 'OK', 'unit': '%'},\n"
+        "    'gpu.temp_c': {'value': None, 'status': 'SUSPENDED', 'unit': '°C'},\n"
+        "    'memory.used_pct': {'value': 42.0, 'status': 'OK', 'unit': '%'},\n"
+        "    'memory.used_gib': {'value': 6.4, 'status': 'OK', 'unit': 'GiB'},\n"
+        "    'memory.total_gib': {'value': 15.3, 'status': 'OK', 'unit': 'GiB'},\n"
+        "    'nvme.temp_c': {'value': 45.0, 'status': 'OK', 'unit': '°C'},\n"
+        "    'system.load_1m': {'value': 0.5, 'status': 'OK', 'unit': ''},\n"
+        "    'system.uptime_sec': {'value': 3660, 'status': 'OK', 'unit': 's'},\n"
+        "    'fs.root.state': {'value': {'mountpoint': '/', 'mounted': True, 'fstype': 'ext4', 'mode': 'rw', 'used_pct': 22.8, 'free_gib': 459.0}, 'status': 'OK'},\n"
+        "    'services.summary': {'value': {'ollama': 'active', 'docker': 'inactive'}, 'status': 'OK'},\n"
+        "    'gpu.processes': {'value': [{'pid': 100, 'name': 'gnome-shell', 'type': 'G', 'mib': 1}], 'status': 'OK'},\n"
+        "  },\n"
+        "  'series': {'cpu.temp_c': [{'ts': 't1', 'value': 55.0, 'status': 'OK'}, {'ts': 't2', 'value': 58.0, 'status': 'OK'}]},\n"
+        "  'events': [{'id': 1, 'ts': '2026-11-24T21:00:00+00:00', 'severity': 'INFO', 'category': 'daemon', 'message': 'started'}],\n"
+        "  'recovery': None,\n"
+        "  'audit': {'sysrq': {'value': 176, 'flags': ['sync(S)'], 'persistent_source': 'test', 'reisub_ready': False}, 'writeback': {'dirty_expire_sec': 30.0, 'dirty_writeback_sec': 5.0}, 'ntfs_shared': {'mounted': True, 'fstype': 'ntfs3', 'mode': 'rw', 'dirty_warning': False}},\n"
+        "  'workloads': {'ollama_models': [], 'docker': {'available': False, 'containers': []}, 'vms': {'available': False, 'vms': []}},\n"
+        "}\n"
+        "ov = OverviewPage(cfg); ov.update(data, cfg); ov.update(data, cfg)\n"
+        "hw = HardwarePage(cfg); hw.update(data, cfg); hw.update(data, cfg)\n"
+        "pr = ProtectionPage(); pr.update(data); pr.update(data)\n"
+        "wk = WorkloadsPage(lambda f, l: None, lambda m: (True, ''), lambda p, f: (True, '')); wk.update(data, lambda p, n, t: {'tag': 'Graphics', 'protected': True})\n"
+        "rc = RecoveryPage(); rc.update(data)\n"
+        "ev = EventsPage(lambda: None); ev.update(data)\n"
+        "st = SettingsPage(cfg, lambda c, m: None)\n"
+        "assert st.collect_config()['protection']['observe_only'] == cfg['protection']['observe_only']\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"Page update test failed:\n{proc.stderr}"
 
 
 def test_ui_tray_and_dashboard_headless_degrade_cleanly():

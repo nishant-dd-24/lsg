@@ -1,5 +1,6 @@
+import copy
 import pytest
-from lsg.common.config import ConfigError, load_config
+from lsg.common.config import ConfigError, load_config, save_user_config, serialize_toml
 
 
 def test_defaults_load_cleanly(tmp_path):
@@ -47,3 +48,38 @@ def test_invalid_toml_rejected(tmp_path):
     p.write_text("[logging\nlevel = 'INFO'\n")
     with pytest.raises(ConfigError, match="Invalid TOML"):
         load_config(user_path=p)
+
+
+def test_save_user_config_roundtrip_and_atomic_validation(tmp_path):
+    target = tmp_path / "nested" / "config.toml"
+    cfg = load_config(user_path=target)
+    cfg["thresholds"]["cpu"]["warn_temp_c"] = 84
+    cfg["thresholds"]["cpu"]["crit_temp_c"] = 95
+    cfg["protection"]["observe_only"] = True
+
+    saved = save_user_config(cfg, user_path=target)
+    assert saved == target
+    assert target.is_file()
+
+    reloaded = load_config(user_path=target)
+    assert reloaded["thresholds"]["cpu"]["warn_temp_c"] == 84
+    assert reloaded["thresholds"]["cpu"]["crit_temp_c"] == 95
+
+    # Attempting to save invalid config must fail and NOT corrupt existing file
+    bad = copy.deepcopy(reloaded)
+    bad["thresholds"]["cpu"]["warn_temp_c"] = 99
+    bad["thresholds"]["cpu"]["crit_temp_c"] = 90
+    with pytest.raises(ConfigError, match="thresholds.cpu.warn_temp_c"):
+        save_user_config(bad, user_path=target)
+
+    still_valid = load_config(user_path=target)
+    assert still_valid["thresholds"]["cpu"]["warn_temp_c"] == 84
+
+    # Unknown key rejected before touching file
+    unknown = copy.deepcopy(reloaded)
+    unknown["extra_bad_key"] = 1
+    with pytest.raises(ConfigError, match="extra_bad_key"):
+        save_user_config(unknown, user_path=target)
+
+    # Check serialize_toml output is valid TOML
+    assert "[thresholds.cpu]" in serialize_toml(reloaded)
