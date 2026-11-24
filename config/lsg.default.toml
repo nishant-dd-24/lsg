@@ -1,0 +1,52 @@
+# Linux System Guard (LSG) — Default Configuration (Observe-Only by Default)
+
+[logging]
+level = "INFO" # DEBUG | INFO | WARNING | ERROR
+
+[polling]
+system_interval_sec = 5
+gpu_interval_sec = 5
+service_interval_sec = 20
+filesystem_interval_sec = 60
+smart_interval_sec = 3600
+
+[thresholds.cpu]
+warn_temp_c = 82
+crit_temp_c = 92
+hysteresis_c = 4
+
+[thresholds.gpu]
+warn_temp_c = 80
+crit_temp_c = 86
+hysteresis_c = 4
+warn_vram_pct = 88
+crit_vram_pct = 95
+
+[thresholds.memory]
+warn_used_pct = 85
+crit_used_pct = 94
+
+[thresholds.filesystem]
+warn_used_pct = 85
+crit_used_pct = 93
+
+[notifications]
+enabled = true
+dwell_checks = 2
+cooldown_sec = 300
+
+[protection]
+observe_only = true
+dry_run = false
+target_sysrq = 244
+watch_mounts = ["/", "/mnt/shared"]
+
+[workloads]
+allow_gpu_power_limit = false
+allow_ollama_unload = false
+docker_allowlist = []
+
+[storage]
+raw_retention_hours = 24
+rollup_retention_days = 14
+event_retention_days = 30
