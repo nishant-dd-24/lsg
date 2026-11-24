@@ -91,15 +91,16 @@ class AnimatedProgressBar(Gtk.ProgressBar):
         self._tick_id: int | None = None
         self._anim_start_us = 0
         self._duration_us = 350_000
-        self.connect("unmap", lambda *_: self.cancel_animation())
-        self.connect("destroy", lambda *_: self.cancel_animation())
+        self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
+        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
         self.set_animated(0.0, status)
 
-    def cancel_animation(self) -> None:
+    def cancel_animation(self, snap: bool = True) -> None:
         if self._tick_id is not None:
             self.remove_tick_callback(self._tick_id)
             self._tick_id = None
-        self.set_fraction(self._target_frac)
+        if snap:
+            self.set_fraction(self._target_frac)
 
     def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
         if not self.get_mapped():
@@ -154,24 +155,25 @@ class AnimatedNumberLabel(Gtk.Label):
         self._tick_id: int | None = None
         self._anim_start_us: int = 0
         self._duration_us: int = 250_000
-        self.connect("unmap", lambda *_: self.cancel_animation())
-        self.connect("destroy", lambda *_: self.cancel_animation())
+        self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
+        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
 
     def _format_num(self, val: float) -> str:
         if self._decimals <= 0:
             return f"{int(round(val))}{self._unit}"
         return f"{val:.{self._decimals}f}{self._unit}"
 
-    def cancel_animation(self) -> None:
+    def cancel_animation(self, snap: bool = True) -> None:
         if self._tick_id is not None:
             self.remove_tick_callback(self._tick_id)
             self._tick_id = None
-        if self._target_val is not None:
-            self._current_val = self._target_val
-            self.set_text(self._format_num(self._target_val))
-        else:
-            self._current_val = None
-            self.set_text(self._fallback_text)
+        if snap:
+            if self._target_val is not None:
+                self._current_val = self._target_val
+                self.set_text(self._format_num(self._target_val))
+            else:
+                self._current_val = None
+                self.set_text(self._fallback_text)
 
     def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
         if not self.get_mapped() or self._target_val is None:

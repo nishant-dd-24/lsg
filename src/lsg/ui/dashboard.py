@@ -282,10 +282,19 @@ class LsgDashboardApp(Gtk.Application):
         outer.append(right)
         self.win.set_child(outer)
         self.win.connect("notify::visible", self._on_visibility_changed)
+        self.win.connect("close-request", self._on_close_request)
         self.win.present()
 
         self.trigger_refresh()
         self._ensure_timer()
+
+    def _on_close_request(self, _win: Gtk.ApplicationWindow) -> bool:
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        self._pause_animations()
+        self.win = None
+        return False
 
     def _on_visibility_changed(self, win: Gtk.ApplicationWindow, _pspec: Any) -> None:
         if win.get_visible():

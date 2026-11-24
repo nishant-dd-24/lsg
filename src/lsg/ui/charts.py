@@ -235,18 +235,18 @@ class SparklineChart(Gtk.DrawingArea):
         self.set_content_height(height)
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
-        self.connect("unmap", lambda *_: self.cancel_animation())
-        self.connect("destroy", lambda *_: self.cancel_animation())
+        self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
+        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
 
-    def cancel_animation(self) -> None:
-        """Stop VSync tick callback and snap to target values (0% idle CPU)."""
+    def cancel_animation(self, snap: bool = True) -> None:
+        """Stop VSync tick callback and optionally snap to target values (0% idle CPU)."""
         if self._tick_id is not None:
             self.remove_tick_callback(self._tick_id)
             self._tick_id = None
         self._slide_shift = 0
         self._slide_prev = []
         self._eased = 1.0
-        if self._target_values:
+        if snap and self._target_values:
             self._values = list(self._target_values)
 
     def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
@@ -451,16 +451,16 @@ class MultiSeriesChart(Gtk.DrawingArea):
         self.set_content_height(height)
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
-        self.connect("unmap", lambda *_: self.cancel_animation())
-        self.connect("destroy", lambda *_: self.cancel_animation())
+        self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
+        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
 
-    def cancel_animation(self) -> None:
+    def cancel_animation(self, snap: bool = True) -> None:
         if self._tick_id is not None:
             self.remove_tick_callback(self._tick_id)
             self._tick_id = None
         self._slide_info = []
         self._eased = 1.0
-        if self._target_series:
+        if snap and self._target_series:
             self._series = [
                 ChartSeries(
                     label=s.label,
