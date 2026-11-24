@@ -59,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="Show LSG daemon status and latest readings")
     sub.add_parser("doctor", help="Run Protection Center and Workload audit")
+    sub.add_parser("dashboard", help="Open the Crimson Nocturne GTK4 dashboard")
+    sub.add_parser("tray", help="Run the lightweight GNOME AppIndicator tray")
 
     exp_p = sub.add_parser("export", help="Export diagnostic bundle as JSON")
     exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
@@ -102,6 +104,14 @@ def main(argv: list[str] | None = None) -> int:
         st.close()
         print(json.dumps(out, indent=2))
         return 0
+
+    if args.command == "dashboard":
+        from lsg.ui.dashboard import run_dashboard
+        return run_dashboard()
+
+    if args.command == "tray":
+        from lsg.ui.tray import run_tray
+        return run_tray()
 
     if args.command == "doctor":
         audit = run_protection_audit()

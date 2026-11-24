@@ -17,6 +17,7 @@ from lsg.common.logging import configure_logging
 from lsg.common.models import Reading
 from lsg.daemon.notifier import Notifier
 from lsg.daemon.policy import PolicyEngine, Severity, ThresholdRule
+from lsg.recovery.tracker import check_and_update_boot_session, mark_clean_shutdown
 from lsg.storage.db import Storage
 
 
@@ -184,6 +185,9 @@ class LSGDaemon:
             except NotImplementedError:
                 pass
 
+        rec = check_and_update_boot_session(self.storage)
+        if rec["unclean_shutdown"]:
+            self.notifier.send("LSG Recovery Notice", "Previous session ended uncleanly. Open LSG Recovery tab for details.", urgency="normal")
         self.storage.record_event("daemon", "INFO", f"LSG daemon v{__version__} started")
         self.logger.info("daemon_started", extra={"lsg_extra": {"socket": str(self.socket_path)}})
         interval = self.cfg["polling"]["system_interval_sec"]
@@ -199,5 +203,6 @@ class LSGDaemon:
             server.close()
             await server.wait_closed()
             self.socket_path.unlink(missing_ok=True)
+            mark_clean_shutdown(self.storage)
             self.storage.record_event("daemon", "INFO", "LSG daemon stopped cleanly")
             self.storage.close()
