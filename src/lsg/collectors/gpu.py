@@ -83,7 +83,7 @@ class GpuCollector:
             v_pct = round(v_used / v_total * 100.0, 1) if (v_used is not None and v_total and v_total > 0) else None
 
             pwr_node = gpu.find("gpu_power_readings") or gpu.find("power_readings")
-            pwr_draw = _parse_float(pwr_node.findtext("power_draw")) if pwr_node is not None else None
+            pwr_draw = _parse_float((pwr_node.findtext("instant_power_draw") or pwr_node.findtext("average_power_draw") or pwr_node.findtext("power_draw"))) if pwr_node is not None else None
             pwr_lim = _parse_float(pwr_node.findtext("current_power_limit") or (pwr_node.findtext("power_limit") if pwr_node is not None else None)) if pwr_node is not None else None
 
             procs: list[dict[str, Any]] = []

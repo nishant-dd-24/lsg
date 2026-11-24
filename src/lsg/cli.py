@@ -5,15 +5,18 @@ import asyncio
 import json
 import socket
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lsg import __version__
 from lsg.common.config import ConfigError, load_config
 from lsg.daemon.service import LSGDaemon, default_socket_path
+from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
+from lsg.workloads.manager import snapshot_workloads
 
 
-def _query_socket(cmd: str) -> dict | None:
+def _query_socket(cmd: str, extra: dict | None = None) -> dict | None:
     sock_path = default_socket_path()
     if not sock_path.exists():
         return None
@@ -21,9 +24,18 @@ def _query_socket(cmd: str) -> dict | None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(2.0)
             s.connect(str(sock_path))
-            s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
-            data = s.recv(65536).decode()
-            return json.loads(data) if data else None
+            payload = {"cmd": cmd, **(extra or {})}
+            s.sendall((json.dumps(payload) + "\n").encode())
+            chunks = []
+            while True:
+                buf = s.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+            raw = b"".join(chunks).decode().strip()
+            return json.loads(raw) if raw else None
     except OSError:
         return None
 
@@ -46,6 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     daemon_p.add_argument("--config", type=Path, default=None)
 
     sub.add_parser("status", help="Show LSG daemon status and latest readings")
+    sub.add_parser("doctor", help="Run Protection Center and Workload audit")
+
+    exp_p = sub.add_parser("export", help="Export diagnostic bundle as JSON")
+    exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
 
     args = parser.parse_args(argv)
 
@@ -85,6 +101,32 @@ def main(argv: list[str] | None = None) -> int:
         }
         st.close()
         print(json.dumps(out, indent=2))
+        return 0
+
+    if args.command == "doctor":
+        audit = run_protection_audit()
+        wl = snapshot_workloads()
+        print(json.dumps({"protection": audit, "workloads": wl}, indent=2))
+        return 0
+
+    if args.command == "export":
+        st = Storage()
+        bundle = {
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "version": __version__,
+            "readings": st.latest_readings(),
+            "events": st.recent_events(limit=100),
+            "last_recovery_report": st.get_state("last_recovery_report"),
+            "protection": run_protection_audit(),
+            "workloads": snapshot_workloads(),
+        }
+        st.close()
+        text = json.dumps(bundle, indent=2)
+        if args.out:
+            args.out.write_text(text + "\n")
+            print(f"Exported diagnostic report to {args.out}")
+        else:
+            print(text)
         return 0
 
     parser.print_help()
