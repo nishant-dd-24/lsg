@@ -257,10 +257,29 @@ class LsgDashboardApp(Gtk.Application):
 
         outer.append(right)
         self.win.set_child(outer)
+        self.win.connect("notify::visible", self._on_visibility_changed)
         self.win.present()
 
         self.trigger_refresh()
         self._ensure_timer()
+
+    def _on_visibility_changed(self, win: Gtk.ApplicationWindow, _pspec: Any) -> None:
+        if win.get_visible():
+            self._ensure_timer()
+            self.trigger_refresh()
+        else:
+            if self._timer_id is not None:
+                GLib.source_remove(self._timer_id)
+                self._timer_id = None
+            self._pause_animations()
+
+    def _pause_animations(self) -> None:
+        if self.page_overview:
+            for ch in (self.page_overview.cpu_chart, self.page_overview.gpu_chart, self.page_overview.mem_chart, self.page_overview.history_chart):
+                ch.cancel_animation()
+        if self.page_hardware:
+            for ch in (self.page_hardware.chart_cpu, self.page_hardware.chart_gpu, self.page_hardware.chart_mem):
+                ch.cancel_animation()
 
     def _periodic(self) -> bool:
         if self.win and self.win.get_visible():

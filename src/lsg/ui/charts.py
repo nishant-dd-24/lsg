@@ -8,7 +8,8 @@ import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib, Gtk
 
 # Crimson Nocturne palette (normalized RGB tuples)
 RGB_BG = (0x12 / 255.0, 0x14 / 255.0, 0x1A / 255.0)
@@ -21,6 +22,8 @@ RGB_WARN = (0xE0 / 255.0, 0xA4 / 255.0, 0x58 / 255.0)
 RGB_CRIT = (0xE0 / 255.0, 0x4F / 255.0, 0x5F / 255.0)
 RGB_STEEL = (0x6E / 255.0, 0xA8 / 255.0, 0xE0 / 255.0)
 
+_ANIM_DURATION_US = 200_000  # 200 ms eased update transition
+
 
 @dataclass
 class ChartSeries:
@@ -31,6 +34,39 @@ class ChartSeries:
     min_val: float = 0.0
     max_val: float = 100.0
     fill: bool = False
+
+
+def ease_out_cubic(t: float) -> float:
+    clamped = max(0.0, min(1.0, t))
+    return 1.0 - (1.0 - clamped) ** 3
+
+
+def align_series(prev: list[float], target: list[float]) -> list[float]:
+    """Align a previous sample series to target length for smooth tick interpolation."""
+    if not prev or not target:
+        return list(target)
+    if len(prev) == len(target):
+        if len(prev) >= 2 and prev[1:] == target[:-1]:
+            return prev[1:] + [prev[-1]]
+        return list(prev)
+    if len(target) == len(prev) + 1 and target[:-1] == prev:
+        return prev + [prev[-1]]
+    n_prev = len(prev)
+    n_tgt = len(target)
+    if n_prev == 1:
+        return [prev[0]] * n_tgt
+    out: list[float] = []
+    for i in range(n_tgt):
+        pos = (i / max(1, n_tgt - 1)) * (n_prev - 1)
+        lo = int(pos)
+        hi = min(n_prev - 1, lo + 1)
+        frac = pos - lo
+        out.append(prev[lo] + (prev[hi] - prev[lo]) * frac)
+    return out
+
+
+def interpolate_series(start: list[float], target: list[float], eased: float) -> list[float]:
+    return [s + (t - s) * eased for s, t in zip(start, target)]
 
 
 def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -119,7 +155,7 @@ def _draw_surface_and_grid(
 
 
 class SparklineChart(Gtk.DrawingArea):
-    """Smooth anti-aliased single-metric sparkline area chart."""
+    """Smooth anti-aliased single-metric sparkline area chart with ~200ms tick easing."""
 
     def __init__(
         self,
@@ -140,12 +176,43 @@ class SparklineChart(Gtk.DrawingArea):
         self.unit = unit
         self.show_labels = show_labels
         self.base_color = base_color
+
         self._values: list[float] = []
+        self._start_values: list[float] = []
+        self._target_values: list[float] = []
+        self._anim_id: int | None = None
+        self._anim_start_us: int = 0
         self._empty_text = "Collecting samples..."
 
         self.set_content_height(height)
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
+        self.connect("unmap", lambda *_: self.cancel_animation())
+        self.connect("destroy", lambda *_: self.cancel_animation())
+
+    def cancel_animation(self) -> None:
+        """Stop active animation timer and snap to target values (0% idle CPU)."""
+        if self._anim_id is not None:
+            GLib.source_remove(self._anim_id)
+            self._anim_id = None
+        if self._target_values:
+            self._values = list(self._target_values)
+
+    def _step_animation(self) -> bool:
+        if not self.get_mapped():
+            self._anim_id = None
+            self._values = list(self._target_values)
+            return False
+        elapsed = GLib.get_monotonic_time() - self._anim_start_us
+        progress = min(1.0, max(0.0, elapsed / _ANIM_DURATION_US))
+        eased = ease_out_cubic(progress)
+        self._values = interpolate_series(self._start_values, self._target_values, eased)
+        self.queue_draw()
+        if progress >= 1.0:
+            self._values = list(self._target_values)
+            self._anim_id = None
+            return False
+        return True
 
     def set_series(
         self,
@@ -154,15 +221,37 @@ class SparklineChart(Gtk.DrawingArea):
         warn_threshold: float | None = None,
         crit_threshold: float | None = None,
     ) -> None:
+        thr_changed = (
+            (warn_threshold is not None and warn_threshold != self.warn_threshold)
+            or (crit_threshold is not None and crit_threshold != self.crit_threshold)
+        )
         if warn_threshold is not None:
             self.warn_threshold = warn_threshold
         if crit_threshold is not None:
             self.crit_threshold = crit_threshold
-        cleaned = [float(v) for v in values if isinstance(v, (int, float))]
-        self._values = cleaned[-60:]
+
+        cleaned = [float(v) for v in values if isinstance(v, (int, float))][-60:]
+        text_changed = empty_text is not None and empty_text != self._empty_text
         if empty_text is not None:
             self._empty_text = empty_text
-        self.queue_draw()
+
+        if cleaned == self._target_values and not thr_changed and not text_changed:
+            return
+
+        prev = list(self._values)
+        self._target_values = cleaned
+
+        if len(prev) < 2 or len(cleaned) < 2 or not self.get_mapped():
+            self.cancel_animation()
+            self._values = list(cleaned)
+            if self.get_mapped() or len(cleaned) < 2:
+                self.queue_draw()
+            return
+
+        self.cancel_animation()
+        self._start_values = align_series(prev, cleaned)
+        self._anim_start_us = GLib.get_monotonic_time()
+        self._anim_id = GLib.timeout_add(16, self._step_animation)
 
     def _active_color(self) -> tuple[float, float, float]:
         if not self._values:
@@ -205,7 +294,6 @@ class SparklineChart(Gtk.DrawingArea):
                 cr.restore()
 
         if len(self._values) < 2:
-            # Calm flat baseline + status message
             mid_y = round(py + ph * 0.65) + 0.5
             cr.set_source_rgba(*RGB_MUTED, 0.25)
             cr.set_line_width(1.2)
@@ -232,7 +320,6 @@ class SparklineChart(Gtk.DrawingArea):
 
         color = self._active_color()
 
-        # Translucent area fill under curve
         cr.save()
         _trace_smooth_points(cr, pts, py, py + ph)
         cr.line_to(pts[-1][0], py + ph)
@@ -245,7 +332,6 @@ class SparklineChart(Gtk.DrawingArea):
         cr.fill()
         cr.restore()
 
-        # Primary anti-aliased curve stroke
         _trace_smooth_points(cr, pts, py, py + ph)
         cr.set_source_rgb(*color)
         cr.set_line_width(2.0)
@@ -253,7 +339,6 @@ class SparklineChart(Gtk.DrawingArea):
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
         cr.stroke()
 
-        # Latest point glow + dot
         lx, ly = pts[-1]
         cr.set_source_rgba(*color, 0.28)
         cr.arc(lx, ly, 5.5, 0.0, 6.28318530718)
@@ -264,23 +349,121 @@ class SparklineChart(Gtk.DrawingArea):
 
 
 class MultiSeriesChart(Gtk.DrawingArea):
-    """Multi-line real-time Cairo history chart with normalized 0-100 scale."""
+    """Multi-line real-time Cairo history chart with ~200ms eased tick updates."""
 
     def __init__(self, height: int = 190, unit: str = "%") -> None:
         super().__init__()
         self.unit = unit
         self._series: list[ChartSeries] = []
+        self._target_series: list[ChartSeries] = []
+        self._start_values: list[list[float]] = []
+        self._anim_id: int | None = None
+        self._anim_start_us: int = 0
         self._empty_text = "Waiting for daemon telemetry history..."
 
         self.set_content_height(height)
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
+        self.connect("unmap", lambda *_: self.cancel_animation())
+        self.connect("destroy", lambda *_: self.cancel_animation())
+
+    def cancel_animation(self) -> None:
+        if self._anim_id is not None:
+            GLib.source_remove(self._anim_id)
+            self._anim_id = None
+        if self._target_series:
+            self._series = [
+                ChartSeries(
+                    label=s.label,
+                    values=list(s.values),
+                    color=s.color,
+                    unit=s.unit,
+                    min_val=s.min_val,
+                    max_val=s.max_val,
+                    fill=s.fill,
+                )
+                for s in self._target_series
+            ]
+
+    def _step_animation(self) -> bool:
+        if not self.get_mapped():
+            self._anim_id = None
+            self.cancel_animation()
+            return False
+        elapsed = GLib.get_monotonic_time() - self._anim_start_us
+        progress = min(1.0, max(0.0, elapsed / _ANIM_DURATION_US))
+        eased = ease_out_cubic(progress)
+
+        updated: list[ChartSeries] = []
+        for idx, tgt in enumerate(self._target_series):
+            st = self._start_values[idx] if idx < len(self._start_values) else tgt.values
+            vals = interpolate_series(st, tgt.values, eased) if len(st) == len(tgt.values) else list(tgt.values)
+            updated.append(
+                ChartSeries(
+                    label=tgt.label,
+                    values=vals,
+                    color=tgt.color,
+                    unit=tgt.unit,
+                    min_val=tgt.min_val,
+                    max_val=tgt.max_val,
+                    fill=tgt.fill,
+                )
+            )
+        self._series = updated
+        self.queue_draw()
+        if progress >= 1.0:
+            self.cancel_animation()
+            return False
+        return True
 
     def set_series_list(self, series_list: list[ChartSeries], empty_text: str | None = None) -> None:
-        self._series = series_list
+        normalized = [
+            ChartSeries(
+                label=s.label,
+                values=[float(v) for v in s.values[-60:]],
+                color=s.color,
+                unit=s.unit,
+                min_val=s.min_val,
+                max_val=s.max_val,
+                fill=s.fill,
+            )
+            for s in series_list
+        ]
+        text_changed = empty_text is not None and empty_text != self._empty_text
         if empty_text is not None:
             self._empty_text = empty_text
-        self.queue_draw()
+
+        same = (
+            len(normalized) == len(self._target_series)
+            and all(
+                a.label == b.label and a.values == b.values and a.color == b.color
+                for a, b in zip(normalized, self._target_series)
+            )
+        )
+        if same and not text_changed:
+            return
+
+        prev_by_label = {s.label: s.values for s in self._series if len(s.values) >= 2}
+        self._target_series = normalized
+
+        any_animatable = any(len(s.values) >= 2 and s.label in prev_by_label for s in normalized)
+        if not any_animatable or not self.get_mapped():
+            self.cancel_animation()
+            self._series = [
+                ChartSeries(s.label, list(s.values), s.color, s.unit, s.min_val, s.max_val, s.fill)
+                for s in normalized
+            ]
+            if self.get_mapped() or not any_animatable:
+                self.queue_draw()
+            return
+
+        self.cancel_animation()
+        self._start_values = [
+            align_series(prev_by_label[s.label], s.values) if (s.label in prev_by_label and len(s.values) >= 2) else list(s.values)
+            for s in normalized
+        ]
+        self._anim_start_us = GLib.get_monotonic_time()
+        self._anim_id = GLib.timeout_add(16, self._step_animation)
 
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         px, py, pw, ph = _draw_surface_and_grid(

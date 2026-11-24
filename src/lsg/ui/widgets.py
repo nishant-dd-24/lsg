@@ -7,7 +7,10 @@ from typing import Any
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk, Pango
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib, Gtk, Pango
+
+from lsg.ui.charts import ease_out_cubic
 
 
 def clear_box(box: Gtk.Box) -> None:
@@ -75,16 +78,73 @@ def update_dot(dot: Gtk.Box, status: str) -> None:
     _swap_prefixed_class(dot, "lsg-dot-", status_slug(status))
 
 
-def make_progress_bar(status: str = "crimson") -> Gtk.ProgressBar:
-    bar = Gtk.ProgressBar()
-    bar.add_css_class("lsg-bar")
-    bar.set_hexpand(True)
-    bar.set_valign(Gtk.Align.CENTER)
-    update_progress_bar(bar, 0.0, status)
-    return bar
+class AnimatedProgressBar(Gtk.ProgressBar):
+    """ProgressBar with ~200ms cubic ease-out transitions that sleeps at 0% CPU between ticks."""
+
+    def __init__(self, status: str = "crimson") -> None:
+        super().__init__()
+        self.add_css_class("lsg-bar")
+        self.set_hexpand(True)
+        self.set_valign(Gtk.Align.CENTER)
+        self._start_frac = 0.0
+        self._target_frac = 0.0
+        self._anim_id: int | None = None
+        self._anim_start_us = 0
+        self._duration_us = 200_000
+        self.connect("unmap", lambda *_: self.cancel_animation())
+        self.connect("destroy", lambda *_: self.cancel_animation())
+        self.set_animated(0.0, status)
+
+    def cancel_animation(self) -> None:
+        if self._anim_id is not None:
+            GLib.source_remove(self._anim_id)
+            self._anim_id = None
+        self.set_fraction(self._target_frac)
+
+    def _step(self) -> bool:
+        if not self.get_mapped():
+            self._anim_id = None
+            self.set_fraction(self._target_frac)
+            return False
+        elapsed = GLib.get_monotonic_time() - self._anim_start_us
+        progress = min(1.0, max(0.0, elapsed / self._duration_us))
+        eased = ease_out_cubic(progress)
+        val = self._start_frac + (self._target_frac - self._start_frac) * eased
+        self.set_fraction(val)
+        if progress >= 1.0:
+            self.set_fraction(self._target_frac)
+            self._anim_id = None
+            return False
+        return True
+
+    def set_animated(self, fraction: float, status: str) -> None:
+        clamped = max(0.0, min(1.0, fraction))
+        for suf in ("ok", "warn", "crit"):
+            self.remove_css_class(f"lsg-bar-{suf}")
+        slug = status_slug(status)
+        if slug in ("ok", "warn", "crit"):
+            self.add_css_class(f"lsg-bar-{slug}")
+
+        cur = self.get_fraction()
+        self._target_frac = clamped
+        if abs(clamped - cur) < 1e-4 or not self.get_mapped():
+            self.cancel_animation()
+            return
+
+        self.cancel_animation()
+        self._start_frac = cur
+        self._anim_start_us = GLib.get_monotonic_time()
+        self._anim_id = GLib.timeout_add(16, self._step)
+
+
+def make_progress_bar(status: str = "crimson") -> AnimatedProgressBar:
+    return AnimatedProgressBar(status=status)
 
 
 def update_progress_bar(bar: Gtk.ProgressBar, fraction: float, status: str) -> None:
+    if isinstance(bar, AnimatedProgressBar):
+        bar.set_animated(fraction, status)
+        return
     bar.set_fraction(max(0.0, min(1.0, fraction)))
     for suf in ("ok", "warn", "crit"):
         bar.remove_css_class(f"lsg-bar-{suf}")

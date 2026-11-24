@@ -67,6 +67,7 @@ button.lsg-nav-btn {
     padding: 9px 11px;
     font-weight: 500;
     box-shadow: none;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
 }
 
 button.lsg-nav-btn:hover {
@@ -97,6 +98,7 @@ button.lsg-nav-btn.active {
     border: 1px solid #252834;
     border-radius: 10px;
     padding: 14px 16px;
+    transition: border-color 150ms ease-out, background-color 150ms ease-out;
 }
 
 .lsg-card-hero,
@@ -105,6 +107,13 @@ button.lsg-nav-btn.active {
     border: 1px solid #252834;
     border-radius: 10px;
     padding: 15px 18px;
+    transition: border-color 150ms ease-out, background-color 150ms ease-out;
+}
+
+.lsg-card:hover,
+.lsg-card-hero:hover,
+.lsg-card-elevated:hover {
+    border-color: #5A1A26;
 }
 
 .lsg-chart-surface {
@@ -269,11 +278,12 @@ button.lsg-btn {
     padding: 6px 12px;
     font-weight: 600;
     box-shadow: none;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
 }
 
 button.lsg-btn:hover {
     background-color: #202330;
-    border-color: #363B4D;
+    border-color: #5A1A26;
 }
 
 button.lsg-btn-primary {
@@ -285,6 +295,7 @@ button.lsg-btn-primary {
     padding: 6px 14px;
     font-weight: 600;
     box-shadow: none;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
 }
 
 button.lsg-btn-primary:hover {
@@ -300,6 +311,7 @@ button.lsg-btn-danger {
     padding: 5px 11px;
     font-weight: 600;
     box-shadow: none;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
 }
 
 button.lsg-btn-danger:hover {
@@ -316,6 +328,7 @@ button.lsg-filter-btn {
     font-size: 11px;
     font-weight: 600;
     box-shadow: none;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
 }
 
 button.lsg-filter-btn:hover {
@@ -372,6 +385,7 @@ switch.lsg-switch {
     background-color: #12141A;
     border: 1px solid #252834;
     border-radius: 999px;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out;
 }
 
 switch.lsg-switch:checked {

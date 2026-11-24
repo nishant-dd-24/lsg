@@ -179,6 +179,63 @@ def test_ui_pages_update_in_place_without_errors():
     assert proc.returncode == 0, f"Page update test failed:\n{proc.stderr}"
 
 
+def test_ui_micro_animations_easing_and_zero_idle_cpu():
+    """Verify 200ms chart/progress easing, hidden/unmapped snapping, and timer cleanup."""
+    code = (
+        "from unittest.mock import patch\n"
+        "import gi\n"
+        "gi.require_version('Gtk', '4.0')\n"
+        "gi.require_version('GLib', '2.0')\n"
+        "from gi.repository import GLib, Gtk\n"
+        "if not Gtk.init_check():\n"
+        "    raise SystemExit(0)\n"
+        "from lsg.ui.charts import SparklineChart, MultiSeriesChart, ChartSeries, RGB_CRIMSON, ease_out_cubic, align_series, interpolate_series\n"
+        "from lsg.ui.widgets import AnimatedProgressBar\n"
+        "assert ease_out_cubic(0.0) == 0.0\n"
+        "assert ease_out_cubic(1.0) == 1.0\n"
+        "assert 0.8 < ease_out_cubic(0.5) < 0.95\n"
+        "assert align_series([10.0, 20.0, 30.0], [20.0, 30.0, 40.0]) == [20.0, 30.0, 30.0]\n"
+        "assert interpolate_series([0.0, 10.0], [10.0, 20.0], 0.5) == [5.0, 15.0]\n"
+        "# Unmapped widgets must snap immediately with zero timer scheduled\n"
+        "sp = SparklineChart()\n"
+        "sp.set_series([40.0, 50.0])\n"
+        "sp.set_series([50.0, 60.0])\n"
+        "assert sp._anim_id is None\n"
+        "assert sp._values == [50.0, 60.0]\n"
+        "# Simulated mapped tick progression stops cleanly at >= 200ms\n"
+        "with patch.object(sp, 'get_mapped', return_value=True), patch.object(GLib, 'get_monotonic_time', side_effect=[1_000_000, 1_100_000, 1_250_000]):\n"
+        "    sp.set_series([60.0, 80.0])\n"
+        "    assert sp._anim_id is not None\n"
+        "    assert sp._step_animation() is True\n"
+        "    assert sp._values[-1] > 70.0 and sp._values[-1] < 80.0\n"
+        "    assert sp._step_animation() is False\n"
+        "    assert sp._anim_id is None\n"
+        "    assert sp._values == [60.0, 80.0]\n"
+        "# ProgressBar easing + unmap cancellation\n"
+        "bar = AnimatedProgressBar()\n"
+        "bar.set_animated(0.2, 'OK')\n"
+        "assert bar._anim_id is None\n"
+        "with patch.object(bar, 'get_mapped', return_value=True), patch.object(GLib, 'get_monotonic_time', side_effect=[2_000_000, 2_100_000]):\n"
+        "    bar.set_animated(0.8, 'WARN')\n"
+        "    assert bar._anim_id is not None\n"
+        "    assert bar._step() is True\n"
+        "    assert 0.5 < bar.get_fraction() < 0.8\n"
+        "    bar.cancel_animation()\n"
+        "    assert bar._anim_id is None\n"
+        "    assert abs(bar.get_fraction() - 0.8) < 1e-6\n"
+        "ms = MultiSeriesChart()\n"
+        "ms.set_series_list([ChartSeries('CPU', [40.0, 50.0], RGB_CRIMSON)])\n"
+        "assert ms._anim_id is None\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"Animation test failed:\n{proc.stderr}"
+
+
 def test_ui_tray_and_dashboard_headless_degrade_cleanly():
     """Verify tray and dashboard return exit code 1 cleanly when display is absent."""
     tray_code = (
