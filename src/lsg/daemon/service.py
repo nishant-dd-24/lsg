@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from lsg import __version__
+from lsg.collectors.filesystems import FilesystemCollector
+from lsg.collectors.gpu import GpuCollector
+from lsg.collectors.services import ServiceCollector
+from lsg.collectors.system import SystemCollector
 from lsg.common.logging import configure_logging
 from lsg.common.models import Reading
 from lsg.daemon.notifier import Notifier
@@ -60,6 +64,14 @@ def build_rules_from_config(cfg: dict[str, Any]) -> list[ThresholdRule]:
     ]
 
 
+def build_default_collectors(cfg: dict[str, Any]) -> list[Callable[[], list[Reading]]]:
+    sys_c = SystemCollector()
+    gpu_c = GpuCollector()
+    fs_c = FilesystemCollector(cfg["protection"]["watch_mounts"])
+    svc_c = ServiceCollector()
+    return [sys_c.collect, gpu_c.collect, fs_c.collect, svc_c.collect]
+
+
 class LSGDaemon:
     def __init__(
         self,
@@ -77,7 +89,7 @@ class LSGDaemon:
             enabled=cfg["notifications"]["enabled"],
             dry_run=cfg["protection"]["dry_run"],
         )
-        self.collectors = collectors or []
+        self.collectors = collectors if collectors is not None else build_default_collectors(cfg)
         self.paused = False
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._stop_event = asyncio.Event()
