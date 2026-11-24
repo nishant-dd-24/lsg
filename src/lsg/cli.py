@@ -3,41 +3,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import socket
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from lsg import __version__
 from lsg.common.config import ConfigError, load_config
-from lsg.daemon.service import LSGDaemon, default_socket_path
+from lsg.daemon.service import LSGDaemon
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
+from lsg.ui.client import query_daemon
 from lsg.workloads.manager import snapshot_workloads
-
-
-def _query_socket(cmd: str, extra: dict | None = None) -> dict | None:
-    sock_path = default_socket_path()
-    if not sock_path.exists():
-        return None
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(2.0)
-            s.connect(str(sock_path))
-            payload = {"cmd": cmd, **(extra or {})}
-            s.sendall((json.dumps(payload) + "\n").encode())
-            chunks = []
-            while True:
-                buf = s.recv(65536)
-                if not buf:
-                    break
-                chunks.append(buf)
-                if b"\n" in buf:
-                    break
-            raw = b"".join(chunks).decode().strip()
-            return json.loads(raw) if raw else None
-    except OSError:
-        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,7 +56,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "daemon":
-        cfg = load_config(user_path=args.config)
+        try:
+            cfg = load_config(user_path=args.config)
+        except ConfigError as exc:
+            print(f"Config error: {exc}", file=sys.stderr)
+            return 2
         daemon = LSGDaemon(cfg)
         if args.once:
             daemon.run_cycle()
@@ -91,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "status":
-        live = _query_socket("status")
+        live = query_daemon("status")
         if live:
             print(json.dumps({"daemon_running": True, **live}, indent=2))
             return 0
@@ -133,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         st.close()
         text = json.dumps(bundle, indent=2)
         if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(text + "\n")
             print(f"Exported diagnostic report to {args.out}")
         else:

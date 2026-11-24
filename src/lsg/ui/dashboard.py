@@ -1,20 +1,22 @@
 from __future__ import annotations
 
-import json
-import subprocess
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import gi
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GLib", "2.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from lsg import __version__
-from lsg.common.config import load_config
+from lsg.common.config import ConfigError, load_config
+from lsg.common.logging import configure_logging
 from lsg.common.paths import user_config_file, user_css_file
+from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.recovery.tracker import read_boot_id
 from lsg.storage.db import Storage
@@ -25,6 +27,15 @@ from lsg.workloads.manager import (
     snapshot_workloads,
     unload_ollama_model,
 )
+
+
+def _status_css_class(status: str) -> str:
+    low = status.lower()
+    if low == "error":
+        return "lsg-status-crit"
+    if low == "stale":
+        return "lsg-status-warn"
+    return f"lsg-status-{low}"
 
 
 def _clear_box(box: Gtk.Box) -> None:
@@ -67,19 +78,26 @@ class LsgDashboardApp(Gtk.Application):
         self.status_bar: Gtk.Label | None = None
         self.btn_pause: Gtk.Button | None = None
         self._busy = False
+        self._timer_id: int | None = None
+
+    def _ensure_timer(self) -> None:
+        if self._timer_id is None:
+            self._timer_id = GLib.timeout_add_seconds(3, self._periodic)
 
     def do_activate(self) -> None:
         if self.win:
             self.win.present()
+            self._ensure_timer()
             self.trigger_refresh()
             return
 
         css_path = user_css_file()
-        if css_path.is_file():
+        display = Gdk.Display.get_default()
+        if css_path.is_file() and display is not None:
             provider = Gtk.CssProvider()
             provider.load_from_path(str(css_path))
             Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
             )
 
         self.win = Gtk.ApplicationWindow(application=self, title=f"Linux System Guard · v{__version__}")
@@ -147,27 +165,36 @@ class LsgDashboardApp(Gtk.Application):
         self.win.present()
 
         self.trigger_refresh()
-        GLib.timeout_add_seconds(3, self._periodic)
+        self._ensure_timer()
 
     def _periodic(self) -> bool:
         if self.win and self.win.get_visible():
             self.trigger_refresh()
             return True
+        self._timer_id = None
         return False
 
     def on_toggle_pause(self, *_: Any) -> None:
-        live = query_daemon("status")
-        if not live:
-            return
-        cmd = "resume" if live.get("paused") else "pause"
-        query_daemon(cmd)
-        self.trigger_refresh()
+        def toggle() -> tuple[bool, str]:
+            live = query_daemon("status")
+            if not live:
+                return False, "Daemon offline"
+            cmd = "resume" if live.get("paused") else "pause"
+            resp = query_daemon(cmd)
+            if not resp or not resp.get("ok"):
+                return False, f"Failed to {cmd} monitoring"
+            return True, "Monitoring paused" if cmd == "pause" else "Monitoring resumed"
+
+        self._run_action(toggle, "Updating daemon state...")
 
     def _run_action(self, fn, label: str) -> None:
         if self.status_bar:
             self.status_bar.set_text(label)
         def worker():
-            _, msg = fn()
+            try:
+                _, msg = fn()
+            except Exception as exc:
+                msg = f"Action error: {exc}"
             GLib.idle_add(self._after_action, msg)
         threading.Thread(target=worker, daemon=True).start()
 
@@ -181,38 +208,47 @@ class LsgDashboardApp(Gtk.Application):
         if self._busy:
             return
         self._busy = True
+
         def worker():
-            live = query_daemon("status")
-            if live:
-                daemon_up = True
-                paused = bool(live.get("paused", False))
-                readings = live.get("readings", {})
-                ev_resp = query_daemon("events", {"limit": 40}) or {}
-                events = ev_resp.get("events", [])
-                st = Storage()
-                recovery = st.get_state("last_recovery_report")
-                st.close()
-            else:
-                daemon_up = False
-                paused = False
-                st = Storage()
-                readings = st.latest_readings()
-                events = st.recent_events(limit=40)
-                recovery = st.get_state("last_recovery_report")
-                st.close()
-            audit = run_protection_audit()
-            workloads = snapshot_workloads()
-            data = {
-                "daemon_up": daemon_up,
-                "paused": paused,
-                "readings": readings,
-                "events": events,
-                "recovery": recovery,
-                "audit": audit,
-                "workloads": workloads,
-            }
-            GLib.idle_add(self._render_all, data)
+            try:
+                live = query_daemon("status")
+                if live:
+                    daemon_up = True
+                    paused = bool(live.get("paused", False))
+                    readings = live.get("readings", {})
+                    ev_resp = query_daemon("events", {"limit": 40}) or {}
+                    events = ev_resp.get("events", [])
+                    with Storage() as st:
+                        recovery = st.get_state("last_recovery_report")
+                else:
+                    daemon_up = False
+                    paused = False
+                    with Storage() as st:
+                        readings = st.latest_readings()
+                        events = st.recent_events(limit=40)
+                        recovery = st.get_state("last_recovery_report")
+                audit = run_protection_audit()
+                workloads = snapshot_workloads()
+                data: dict[str, Any] = {
+                    "daemon_up": daemon_up,
+                    "paused": paused,
+                    "readings": readings,
+                    "events": events,
+                    "recovery": recovery,
+                    "audit": audit,
+                    "workloads": workloads,
+                }
+                GLib.idle_add(self._render_all, data)
+            except Exception as exc:
+                GLib.idle_add(self._render_error, str(exc))
+
         threading.Thread(target=worker, daemon=True).start()
+
+    def _render_error(self, msg: str) -> bool:
+        self._busy = False
+        if self.status_bar:
+            self.status_bar.set_text(f"Refresh error: {msg}")
+        return False
 
     def _render_all(self, data: dict[str, Any]) -> bool:
         self._busy = False
@@ -271,7 +307,7 @@ class LsgDashboardApp(Gtk.Application):
             t.set_xalign(0.0)
             v = Gtk.Label(label=val)
             v.add_css_class("lsg-big")
-            v.add_css_class(f"lsg-status-{st.lower()}")
+            v.add_css_class(_status_css_class(st))
             v.set_xalign(0.0)
             d = Gtk.Label(label=detail)
             d.add_css_class("lsg-muted")
@@ -309,7 +345,7 @@ class LsgDashboardApp(Gtk.Application):
             l.set_hexpand(True)
             v = Gtk.Label(label=val)
             v.add_css_class("lsg-mono")
-            v.add_css_class(f"lsg-status-{st.lower()}")
+            v.add_css_class(_status_css_class(st))
             rbox.append(l)
             rbox.append(v)
             card.append(rbox)
@@ -514,9 +550,14 @@ class LsgDashboardApp(Gtk.Application):
 
     def _export_report(self, *_: Any) -> None:
         out = Path.home() / "lsg-diagnostic-report.json"
-        subprocess.Popen([sys.executable, "-m", "lsg.cli", "export", "--out", str(out)])
-        if self.status_bar:
-            self.status_bar.set_text(f"Exported diagnostic report to {out}")
+
+        def do_export() -> tuple[bool, str]:
+            res = run_command([sys.executable, "-m", "lsg.cli", "export", "--out", str(out)], timeout=10.0)
+            if res.ok:
+                return True, f"Exported diagnostic report to {out}"
+            return False, f"Export failed: {res.error or res.stderr.strip() or f'exit={res.returncode}'}"
+
+        self._run_action(do_export, "Exporting diagnostic report...")
 
     def _render_settings(self) -> None:
         box = self.pages["settings"]
@@ -541,5 +582,13 @@ class LsgDashboardApp(Gtk.Application):
 
 
 def run_dashboard() -> int:
-    app = LsgDashboardApp()
+    logger = configure_logging("INFO")
+    if not Gtk.init_check():
+        logger.error("dashboard_display_unavailable", extra={"lsg_extra": {"reason": "Gtk.init_check failed"}})
+        return 1
+    try:
+        app = LsgDashboardApp()
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
     return app.run(sys.argv[:1])

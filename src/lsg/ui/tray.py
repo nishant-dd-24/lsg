@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 
 import gi
 gi.require_version("Gtk", "3.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gio", "2.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3, GLib, Gtk
+from gi.repository import AyatanaAppIndicator3, Gio, GLib, Gtk
 
+from lsg.common.logging import configure_logging
 from lsg.ui.client import query_daemon
 
 
@@ -46,7 +50,8 @@ class LsgTray:
         GLib.timeout_add_seconds(5, self.refresh)
 
     def on_open(self, *_) -> None:
-        subprocess.Popen([sys.executable, "-m", "lsg.cli", "dashboard"], start_new_session=True)
+        proc = subprocess.Popen([sys.executable, "-m", "lsg.cli", "dashboard"], start_new_session=True)
+        GLib.child_watch_add(proc.pid, lambda *_: None)
 
     def on_toggle_pause(self, *_) -> None:
         query_daemon("resume" if self.paused else "pause")
@@ -57,8 +62,10 @@ class LsgTray:
         if not live:
             self.ind.set_label(" LSG off", "")
             self.item_summary.set_label("Daemon offline")
+            self.item_pause.set_sensitive(False)
             return True
 
+        self.item_pause.set_sensitive(True)
         self.paused = bool(live.get("paused", False))
         self.item_pause.set_label("Resume Monitoring" if self.paused else "Pause Monitoring")
         r = live.get("readings", {})
@@ -73,11 +80,25 @@ class LsgTray:
             self.ind.set_label(f" {cpu_lbl} · {gpu_lbl}", "")
 
         mem = (r.get("memory.used_pct") or {}).get("value")
-        self.item_summary.set_label(f"CPU {cpu_lbl} · GPU {gpu_lbl} · RAM {mem or '—'}%")
+        ram_lbl = f"{mem}%" if isinstance(mem, (int, float)) else "—"
+        self.item_summary.set_label(f"CPU {cpu_lbl} · GPU {gpu_lbl} · RAM {ram_lbl}")
         return True
 
 
 def run_tray() -> int:
+    logger = configure_logging("INFO")
+    ok, _ = Gtk.init_check([])
+    if not ok:
+        logger.error("tray_display_unavailable", extra={"lsg_extra": {"reason": "Gtk.init_check failed"}})
+        return 1
+    try:
+        Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as exc:
+        logger.error("tray_dbus_unavailable", extra={"lsg_extra": {"error": str(exc)}})
+        return 1
+
     LsgTray()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: (Gtk.main_quit(), False)[1])
     Gtk.main()
     return 0

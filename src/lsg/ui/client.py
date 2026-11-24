@@ -26,6 +26,9 @@ def query_daemon(cmd: str, extra: dict[str, Any] | None = None, timeout: float =
                 if b"\n" in buf:
                     break
             raw = b"".join(chunks).decode().strip()
-            return json.loads(raw) if raw else None
-    except OSError:
+            if not raw:
+                return None
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
