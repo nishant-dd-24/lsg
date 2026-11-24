@@ -180,6 +180,42 @@ def test_daemon_series_rpc_single_batch_and_invalid(cfg, tmp_path):
     asyncio.run(_run())
 
 
+def test_daemon_ui_active_fast_poll_lease(cfg, tmp_path):
+    """ui_active=True activates a 10s 1.5s fast-poll lease and reverts automatically on expiry."""
+    async def _run():
+        cfg["polling"]["system_interval_sec"] = 5
+        daemon, task, sock, _ = await _start_daemon(cfg, tmp_path)
+        try:
+            # Default polling interval without ui_active
+            r_bg = await _query(sock, "status")
+            assert r_bg["ok"] is True
+            assert r_bg["poll_interval_sec"] == 5.0
+            assert daemon.has_active_ui_lease() is False
+
+            # Dashboard query activates 10s fast-poll lease at 1.5s
+            r_ui = await _query(sock, "status", {"ui_active": True})
+            assert r_ui["ok"] is True
+            assert r_ui["poll_interval_sec"] == 1.5
+            assert daemon.has_active_ui_lease() is True
+
+            # series with ui_active=True also refreshes lease
+            r_ser = await _query(sock, "series", {"metric": "test.metric", "limit": 10, "ui_active": True})
+            assert r_ser["ok"] is True
+            assert daemon.has_active_ui_lease() is True
+
+            # Deterministic expiry check (>10s later reverts to configured 5s interval)
+            lease_until = daemon._ui_lease_until
+            assert daemon.has_active_ui_lease(now=lease_until - 0.1) is True
+            assert daemon.effective_interval_sec(now=lease_until - 0.1) == 1.5
+            assert daemon.has_active_ui_lease(now=lease_until + 0.1) is False
+            assert daemon.effective_interval_sec(now=lease_until + 0.1) == 5.0
+        finally:
+            daemon._stop_event.set()
+            await task
+
+    asyncio.run(_run())
+
+
 def test_daemon_malformed_and_empty_requests(cfg, tmp_path):
     async def _run():
         daemon, task, sock, _ = await _start_daemon(cfg, tmp_path)

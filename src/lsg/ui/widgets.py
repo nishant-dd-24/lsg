@@ -79,7 +79,7 @@ def update_dot(dot: Gtk.Box, status: str) -> None:
 
 
 class AnimatedProgressBar(Gtk.ProgressBar):
-    """ProgressBar with ~200ms cubic ease-out transitions that sleeps at 0% CPU between ticks."""
+    """ProgressBar with VSync ~350ms cubic ease-out transitions (0% CPU when settled)."""
 
     def __init__(self, status: str = "crimson") -> None:
         super().__init__()
@@ -88,34 +88,37 @@ class AnimatedProgressBar(Gtk.ProgressBar):
         self.set_valign(Gtk.Align.CENTER)
         self._start_frac = 0.0
         self._target_frac = 0.0
-        self._anim_id: int | None = None
+        self._tick_id: int | None = None
         self._anim_start_us = 0
-        self._duration_us = 200_000
+        self._duration_us = 350_000
         self.connect("unmap", lambda *_: self.cancel_animation())
         self.connect("destroy", lambda *_: self.cancel_animation())
         self.set_animated(0.0, status)
 
     def cancel_animation(self) -> None:
-        if self._anim_id is not None:
-            GLib.source_remove(self._anim_id)
-            self._anim_id = None
+        if self._tick_id is not None:
+            self.remove_tick_callback(self._tick_id)
+            self._tick_id = None
         self.set_fraction(self._target_frac)
 
-    def _step(self) -> bool:
+    def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
         if not self.get_mapped():
-            self._anim_id = None
+            self._tick_id = None
             self.set_fraction(self._target_frac)
-            return False
-        elapsed = GLib.get_monotonic_time() - self._anim_start_us
-        progress = min(1.0, max(0.0, elapsed / self._duration_us))
+            return GLib.SOURCE_REMOVE
+        now_us = int(frame_clock.get_frame_time())
+        if self._anim_start_us <= 0:
+            self._anim_start_us = now_us
+        elapsed = max(0, now_us - self._anim_start_us)
+        progress = min(1.0, elapsed / self._duration_us)
         eased = ease_out_cubic(progress)
         val = self._start_frac + (self._target_frac - self._start_frac) * eased
         self.set_fraction(val)
         if progress >= 1.0:
             self.set_fraction(self._target_frac)
-            self._anim_id = None
-            return False
-        return True
+            self._tick_id = None
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
 
     def set_animated(self, fraction: float, status: str) -> None:
         clamped = max(0.0, min(1.0, fraction))
@@ -133,8 +136,97 @@ class AnimatedProgressBar(Gtk.ProgressBar):
 
         self.cancel_animation()
         self._start_frac = cur
-        self._anim_start_us = GLib.get_monotonic_time()
-        self._anim_id = GLib.timeout_add(16, self._step)
+        self._anim_start_us = 0
+        self._tick_id = self.add_tick_callback(self._on_tick)
+
+
+class AnimatedNumberLabel(Gtk.Label):
+    """Numeric telemetry label gently interpolated over ~250ms via VSync frame clock."""
+
+    def __init__(self, initial: str = "—") -> None:
+        super().__init__(label=initial)
+        self._current_val: float | None = None
+        self._start_val: float = 0.0
+        self._target_val: float | None = None
+        self._unit: str = ""
+        self._decimals: int = 1
+        self._fallback_text: str = initial
+        self._tick_id: int | None = None
+        self._anim_start_us: int = 0
+        self._duration_us: int = 250_000
+        self.connect("unmap", lambda *_: self.cancel_animation())
+        self.connect("destroy", lambda *_: self.cancel_animation())
+
+    def _format_num(self, val: float) -> str:
+        if self._decimals <= 0:
+            return f"{int(round(val))}{self._unit}"
+        return f"{val:.{self._decimals}f}{self._unit}"
+
+    def cancel_animation(self) -> None:
+        if self._tick_id is not None:
+            self.remove_tick_callback(self._tick_id)
+            self._tick_id = None
+        if self._target_val is not None:
+            self._current_val = self._target_val
+            self.set_text(self._format_num(self._target_val))
+        else:
+            self._current_val = None
+            self.set_text(self._fallback_text)
+
+    def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
+        if not self.get_mapped() or self._target_val is None:
+            self._tick_id = None
+            self.cancel_animation()
+            return GLib.SOURCE_REMOVE
+        now_us = int(frame_clock.get_frame_time())
+        if self._anim_start_us <= 0:
+            self._anim_start_us = now_us
+        elapsed = max(0, now_us - self._anim_start_us)
+        progress = min(1.0, elapsed / self._duration_us)
+        eased = ease_out_cubic(progress)
+        val = self._start_val + (self._target_val - self._start_val) * eased
+        self._current_val = val
+        self.set_text(self._format_num(val))
+        if progress >= 1.0:
+            self._tick_id = None
+            self._current_val = self._target_val
+            self.set_text(self._format_num(self._target_val))
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def set_animated_value(
+        self,
+        target: float | None,
+        unit: str = "",
+        decimals: int = 1,
+        fallback_text: str = "—",
+    ) -> None:
+        self._unit = unit
+        self._decimals = decimals
+        self._fallback_text = fallback_text
+
+        if target is None:
+            self._target_val = None
+            self.cancel_animation()
+            return
+
+        tgt = float(target)
+        if (
+            self._current_val is None
+            or abs(tgt - self._current_val) < 1e-4
+            or not self.get_mapped()
+        ):
+            self._target_val = tgt
+            self.cancel_animation()
+            return
+
+        start = self._current_val
+        self.cancel_animation()
+        self._start_val = start
+        self._current_val = start
+        self._target_val = tgt
+        self._anim_start_us = 0
+        self._tick_id = self.add_tick_callback(self._on_tick)
 
 
 def make_progress_bar(status: str = "crimson") -> AnimatedProgressBar:

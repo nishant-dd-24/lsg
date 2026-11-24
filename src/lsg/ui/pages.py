@@ -24,6 +24,7 @@ from lsg.ui.charts import (
     SparklineChart,
 )
 from lsg.ui.widgets import (
+    AnimatedNumberLabel,
     LegendItem,
     TelemetryRow,
     clear_box,
@@ -132,7 +133,7 @@ class OverviewPage:
         hist_card.append(self.history_chart)
         self.root.append(hist_card)
 
-    def _make_kpi_card(self, title: str, chart: SparklineChart) -> tuple[Gtk.Box, Gtk.Label, Gtk.Label, Gtk.Label, SparklineChart]:
+    def _make_kpi_card(self, title: str, chart: SparklineChart) -> tuple[Gtk.Box, AnimatedNumberLabel, Gtk.Label, Gtk.Label, SparklineChart]:
         card = make_card(elevated=False, spacing=8)
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         tl = make_section_label(title)
@@ -142,7 +143,7 @@ class OverviewPage:
         top.append(tl)
         top.append(pill)
 
-        val = Gtk.Label(label="—")
+        val = AnimatedNumberLabel("—")
         val.add_css_class("lsg-big")
         val.set_xalign(0.0)
 
@@ -197,7 +198,7 @@ class OverviewPage:
         cpu_txt, cpu_raw_st = format_reading(readings, "cpu.temp_c")
         cpu_num = reading_num(readings, "cpu.temp_c")
         cpu_st = metric_status(cpu_num, cpu_raw_st, cfg["thresholds"]["cpu"]["warn_temp_c"], cfg["thresholds"]["cpu"]["crit_temp_c"])
-        self.cpu_val.set_text(cpu_txt)
+        self.cpu_val.set_animated_value(cpu_num, unit="°C", decimals=1, fallback_text=cpu_txt)
         update_status_pill(self.cpu_pill, cpu_st, cpu_st)
         self.cpu_detail.set_text(
             f"Util {format_reading(readings, 'cpu.util_pct')[0]}  ·  Load {format_reading(readings, 'system.load_1m')[0]}"
@@ -212,7 +213,7 @@ class OverviewPage:
         gpu_txt, gpu_raw_st = format_reading(readings, "gpu.temp_c")
         gpu_num = reading_num(readings, "gpu.temp_c")
         gpu_st = metric_status(gpu_num, gpu_raw_st, cfg["thresholds"]["gpu"]["warn_temp_c"], cfg["thresholds"]["gpu"]["crit_temp_c"])
-        self.gpu_val.set_text(gpu_txt)
+        self.gpu_val.set_animated_value(gpu_num, unit="°C", decimals=0, fallback_text=gpu_txt)
         update_status_pill(self.gpu_pill, "SLEEPING" if gpu_raw_st == "SUSPENDED" else gpu_st, gpu_st)
         if gpu_raw_st == "SUSPENDED":
             update_status_pill(self.pill_gpu, "dGPU Sleeping", "SUSPENDED")
@@ -234,7 +235,7 @@ class OverviewPage:
         mem_txt, mem_raw_st = format_reading(readings, "memory.used_pct")
         mem_num = reading_num(readings, "memory.used_pct")
         mem_st = metric_status(mem_num, mem_raw_st, cfg["thresholds"]["memory"]["warn_used_pct"], cfg["thresholds"]["memory"]["crit_used_pct"])
-        self.mem_val.set_text(mem_txt)
+        self.mem_val.set_animated_value(mem_num, unit="%", decimals=1, fallback_text=mem_txt)
         update_status_pill(self.mem_pill, mem_st, mem_st)
         root_fs = (readings.get("fs.root.state") or {}).get("value")
         root_pct = f"{root_fs.get('used_pct')}%" if isinstance(root_fs, dict) else "—"

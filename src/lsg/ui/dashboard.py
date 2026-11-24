@@ -84,7 +84,7 @@ class LsgDashboardApp(Gtk.Application):
 
     def _ensure_timer(self) -> None:
         if self._timer_id is None:
-            self._timer_id = GLib.timeout_add_seconds(3, self._periodic)
+            self._timer_id = GLib.timeout_add(1500, self._periodic)
 
     def _load_css(self) -> None:
         display = Gdk.Display.get_default()
@@ -299,11 +299,22 @@ class LsgDashboardApp(Gtk.Application):
 
     def _pause_animations(self) -> None:
         if self.page_overview:
-            for ch in (self.page_overview.cpu_chart, self.page_overview.gpu_chart, self.page_overview.mem_chart, self.page_overview.history_chart):
-                ch.cancel_animation()
+            for w in (
+                self.page_overview.cpu_val,
+                self.page_overview.gpu_val,
+                self.page_overview.mem_val,
+                self.page_overview.cpu_chart,
+                self.page_overview.gpu_chart,
+                self.page_overview.mem_chart,
+                self.page_overview.history_chart,
+            ):
+                w.cancel_animation()
         if self.page_hardware:
             for ch in (self.page_hardware.chart_cpu, self.page_hardware.chart_gpu, self.page_hardware.chart_mem):
                 ch.cancel_animation()
+            for _, _, bar, _ in self.page_hardware._fs_widgets.values():
+                if hasattr(bar, "cancel_animation"):
+                    bar.cancel_animation()
 
     def _periodic(self) -> bool:
         if self.win and self.win.get_visible():
@@ -370,7 +381,7 @@ class LsgDashboardApp(Gtk.Application):
 
         def worker() -> None:
             try:
-                live = query_daemon("status")
+                live = query_daemon("status", {"ui_active": True})
                 if live:
                     daemon_up = True
                     paused = bool(live.get("paused", False))
@@ -378,7 +389,7 @@ class LsgDashboardApp(Gtk.Application):
                     recovery = live.get("recovery_report")
                     ev_resp = query_daemon("events", {"limit": 80}) or {}
                     events = ev_resp.get("events", [])
-                    sr_resp = query_daemon("series", {"metrics": CHART_METRICS, "limit": 60}) or {}
+                    sr_resp = query_daemon("series", {"metrics": CHART_METRICS, "limit": 60, "ui_active": True}) or {}
                     series = sr_resp.get("series", {})
                 else:
                     daemon_up = False

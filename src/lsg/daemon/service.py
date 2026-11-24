@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -96,16 +97,38 @@ class LSGDaemon:
         self.paused = False
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._cycle_count = 0
         self._cycle_lock = threading.Lock()
+        self._ui_lease_until: float = 0.0
+        self._ui_lease_duration_sec: float = 10.0
+        self._ui_fast_interval_sec: float = 1.5
+
+    def touch_ui_lease(self, now: float | None = None) -> None:
+        """Activate or extend the temporary 1.5s fast-poll lease for an open dashboard."""
+        now_t = time.monotonic() if now is None else now
+        was_active = now_t < self._ui_lease_until
+        self._ui_lease_until = now_t + self._ui_lease_duration_sec
+        if not was_active:
+            self._wake_event.set()
+
+    def has_active_ui_lease(self, now: float | None = None) -> bool:
+        now_t = time.monotonic() if now is None else now
+        return now_t < self._ui_lease_until
+
+    def effective_interval_sec(self, now: float | None = None) -> float:
+        base = float(self.cfg["polling"]["system_interval_sec"])
+        if self.has_active_ui_lease(now=now):
+            return min(base, self._ui_fast_interval_sec)
+        return base
 
     def _should_run_tier(self, tier_key: str) -> bool:
         """Return True when a polling tier is due this cycle."""
-        fast = self.cfg["polling"]["system_interval_sec"]
-        slow = self.cfg["polling"].get(tier_key, fast)
+        fast = self.effective_interval_sec()
+        slow = float(self.cfg["polling"].get(tier_key, fast))
         if slow <= fast:
             return True
-        interval_cycles = max(1, slow // fast)
+        interval_cycles = max(1, round(slow / fast))
         # Bootstrap on cycle 1, then run every interval_cycles cycles
         return (self._cycle_count - 1) % interval_cycles == 0
 
@@ -164,8 +187,8 @@ class LSGDaemon:
             )
 
             # Periodic retention pruning (roughly hourly)
-            fast = self.cfg["polling"]["system_interval_sec"]
-            prune_interval = max(1, 3600 // fast)
+            fast = self.effective_interval_sec()
+            prune_interval = max(1, round(3600.0 / fast))
             if self._cycle_count > 0 and self._cycle_count % prune_interval == 0:
                 try:
                     raw_pruned, evt_pruned = self.storage.prune(
@@ -205,6 +228,8 @@ class LSGDaemon:
                 limit = max(1, min(int(req.get("limit", 30)), 1000))
                 resp = {"ok": True, "events": self.storage.recent_events(limit=limit)}
             elif cmd == "series":
+                if req.get("ui_active") is True:
+                    self.touch_ui_lease()
                 limit = max(1, min(int(req.get("limit", 60)), 1000))
                 metrics = req.get("metrics")
                 metric = req.get("metric")
@@ -216,12 +241,15 @@ class LSGDaemon:
                 else:
                     raise ValueError("series requires 'metric' or 'metrics'")
             else:
+                if req.get("ui_active") is True:
+                    self.touch_ui_lease()
                 resp = {
                     "ok": True,
                     "version": __version__,
                     "paused": self.paused,
                     "started_at": self.started_at,
                     "observe_only": self.cfg["protection"]["observe_only"],
+                    "poll_interval_sec": self.effective_interval_sec(),
                     "readings": self.storage.latest_readings(),
                     "recovery_report": self.storage.get_state("last_recovery_report"),
                 }
@@ -280,15 +308,26 @@ class LSGDaemon:
             )
         self.storage.record_event("daemon", "INFO", f"LSG daemon v{__version__} started")
         self.logger.info("daemon_started", extra={"lsg_extra": {"socket": str(self.socket_path)}})
-        interval = self.cfg["polling"]["system_interval_sec"]
         try:
             while not self._stop_event.is_set():
                 await asyncio.to_thread(self.run_cycle)
                 await asyncio.to_thread(self.notifier.flush)
+                self._wake_event.clear()
+                wait_timeout = self.effective_interval_sec()
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                wake_task = asyncio.create_task(self._wake_event.wait())
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-                except asyncio.TimeoutError:
-                    pass
+                    done, pending = await asyncio.wait(
+                        (stop_task, wake_task),
+                        timeout=wait_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in pending:
+                        t.cancel()
+                except asyncio.CancelledError:
+                    stop_task.cancel()
+                    wake_task.cancel()
+                    raise
         finally:
             try:
                 server.close()
