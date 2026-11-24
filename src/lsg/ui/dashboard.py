@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 import threading
 from datetime import datetime
@@ -7,16 +8,14 @@ from pathlib import Path
 from typing import Any
 
 import gi
-gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GLib", "2.0")
+gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from lsg import __version__
-from lsg.common.config import ConfigError, load_config
-from lsg.common.logging import configure_logging
+from lsg.common.config import load_config
 from lsg.common.paths import user_config_file, user_css_file
-from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.recovery.tracker import read_boot_id
 from lsg.storage.db import Storage
@@ -29,44 +28,94 @@ from lsg.workloads.manager import (
 )
 
 
-def _status_css_class(status: str) -> str:
-    low = status.lower()
-    if low == "error":
-        return "lsg-status-crit"
-    if low == "stale":
-        return "lsg-status-warn"
-    return f"lsg-status-{low}"
-
-
 def _clear_box(box: Gtk.Box) -> None:
     while (child := box.get_first_child()) is not None:
         box.remove(child)
 
 
-def _card() -> Gtk.Box:
-    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    b.add_css_class("lsg-card")
+def _card(hero: bool = False, spacing: int = 8) -> Gtk.Box:
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    b.add_css_class("lsg-hero" if hero else "lsg-card")
     return b
 
 
-def _section_label(text: str) -> Gtk.Label:
+def _section(text: str) -> Gtk.Label:
     lbl = Gtk.Label(label=text.upper())
     lbl.add_css_class("lsg-section")
     lbl.set_xalign(0.0)
+    lbl.set_margin_top(4)
     return lbl
 
 
-def _fmt_reading(readings: dict[str, Any], key: str, fallback: str = "—") -> tuple[str, str]:
+def _pill(text: str, variant: str = "") -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.add_css_class("lsg-pill")
+    if variant:
+        lbl.add_css_class(f"lsg-pill-{variant}")
+    return lbl
+
+
+def _bar(fraction: float, level: str = "crimson") -> Gtk.ProgressBar:
+    pb = Gtk.ProgressBar()
+    pb.set_fraction(min(max(fraction, 0.0), 1.0))
+    if level in ("ok", "warn", "crit"):
+        pb.add_css_class(f"lsg-bar-{level}")
+    return pb
+
+
+def _fmt_local_time(iso_ts: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_ts).astimezone()
+        return dt.strftime("%H:%M:%S")
+    except Exception:
+        return str(iso_ts)[11:19]
+
+
+def _fmt_uptime(secs: int | float | None) -> str:
+    if not isinstance(secs, (int, float)):
+        return "—"
+    s = int(secs)
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d > 0:
+        return f"{d}d {h}h {m}m"
+    if h > 0:
+        return f"{h}h {m}m"
+    return f"{m}m"
+
+
+def _val(readings: dict[str, Any], key: str) -> tuple[Any, str, str]:
     r = readings.get(key)
     if not r:
-        return fallback, "UNAVAILABLE"
-    st = r.get("status", "UNAVAILABLE")
-    if st == "SUSPENDED":
-        return "Sleeping", "SUSPENDED"
-    if st != "OK" or r.get("value") is None:
-        return st.title(), st
-    unit = r.get("unit", "")
-    return f"{r['value']}{unit}", "OK"
+        return None, "UNAVAILABLE", ""
+    return r.get("value"), r.get("status", "UNAVAILABLE"), r.get("unit", "")
+
+
+def _level_for_temp(val: float | None, warn: float, crit: float) -> str:
+    if val is None:
+        return ""
+    if val >= crit:
+        return "crit"
+    if val >= warn:
+        return "warn"
+    return "ok"
+
+
+def _kv_row(label: str, value: str, pill_variant: str = "") -> Gtk.Box:
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    l = Gtk.Label(label=label)
+    l.add_css_class("lsg-muted")
+    l.set_xalign(0.0)
+    l.set_hexpand(True)
+    row.append(l)
+    if pill_variant:
+        row.append(_pill(value, pill_variant))
+    else:
+        v = Gtk.Label(label=value)
+        v.add_css_class("lsg-mono")
+        row.append(v)
+    return row
 
 
 class LsgDashboardApp(Gtk.Application):
@@ -80,14 +129,9 @@ class LsgDashboardApp(Gtk.Application):
         self._busy = False
         self._timer_id: int | None = None
 
-    def _ensure_timer(self) -> None:
-        if self._timer_id is None:
-            self._timer_id = GLib.timeout_add_seconds(3, self._periodic)
-
     def do_activate(self) -> None:
         if self.win:
             self.win.present()
-            self._ensure_timer()
             self.trigger_refresh()
             return
 
@@ -102,7 +146,7 @@ class LsgDashboardApp(Gtk.Application):
 
         self.win = Gtk.ApplicationWindow(application=self, title=f"Linux System Guard · v{__version__}")
         self.win.add_css_class("lsg-window")
-        self.win.set_default_size(920, 620)
+        self.win.set_default_size(1060, 680)
 
         header = Gtk.HeaderBar()
         btn_ref = Gtk.Button(label="Refresh")
@@ -139,11 +183,11 @@ class LsgDashboardApp(Gtk.Application):
             scroll = Gtk.ScrolledWindow()
             scroll.set_hexpand(True)
             scroll.set_vexpand(True)
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            box.set_margin_top(16)
-            box.set_margin_bottom(16)
-            box.set_margin_start(18)
-            box.set_margin_end(18)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            box.set_margin_top(20)
+            box.set_margin_bottom(24)
+            box.set_margin_start(24)
+            box.set_margin_end(24)
             scroll.set_child(box)
             stack.add_titled(scroll, key, title)
             self.pages[key] = box
@@ -152,20 +196,20 @@ class LsgDashboardApp(Gtk.Application):
         right.set_hexpand(True)
         right.append(stack)
 
+        sb_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sb_wrap.add_css_class("lsg-statusbar")
         self.status_bar = Gtk.Label(label="Connecting to LSG daemon...")
         self.status_bar.add_css_class("lsg-muted")
         self.status_bar.set_xalign(0.0)
-        self.status_bar.set_margin_top(6)
-        self.status_bar.set_margin_bottom(8)
-        self.status_bar.set_margin_start(18)
-        right.append(self.status_bar)
+        sb_wrap.append(self.status_bar)
+        right.append(sb_wrap)
 
         outer.append(right)
         self.win.set_child(outer)
         self.win.present()
 
         self.trigger_refresh()
-        self._ensure_timer()
+        self._timer_id = GLib.timeout_add_seconds(3, self._periodic)
 
     def _periodic(self) -> bool:
         if self.win and self.win.get_visible():
@@ -175,17 +219,14 @@ class LsgDashboardApp(Gtk.Application):
         return False
 
     def on_toggle_pause(self, *_: Any) -> None:
-        def toggle() -> tuple[bool, str]:
+        def task() -> tuple[bool, str]:
             live = query_daemon("status")
             if not live:
-                return False, "Daemon offline"
+                return False, "Daemon offline."
             cmd = "resume" if live.get("paused") else "pause"
-            resp = query_daemon(cmd)
-            if not resp or not resp.get("ok"):
-                return False, f"Failed to {cmd} monitoring"
-            return True, "Monitoring paused" if cmd == "pause" else "Monitoring resumed"
-
-        self._run_action(toggle, "Updating daemon state...")
+            query_daemon(cmd)
+            return True, f"Monitoring {'resumed' if cmd == 'resume' else 'paused'}."
+        self._run_action(task, "Updating daemon state...")
 
     def _run_action(self, fn, label: str) -> None:
         if self.status_bar:
@@ -194,7 +235,7 @@ class LsgDashboardApp(Gtk.Application):
             try:
                 _, msg = fn()
             except Exception as exc:
-                msg = f"Action error: {exc}"
+                msg = f"Action failed: {exc}"
             GLib.idle_add(self._after_action, msg)
         threading.Thread(target=worker, daemon=True).start()
 
@@ -208,7 +249,6 @@ class LsgDashboardApp(Gtk.Application):
         if self._busy:
             return
         self._busy = True
-
         def worker():
             try:
                 live = query_daemon("status")
@@ -229,7 +269,7 @@ class LsgDashboardApp(Gtk.Application):
                         recovery = st.get_state("last_recovery_report")
                 audit = run_protection_audit()
                 workloads = snapshot_workloads()
-                data: dict[str, Any] = {
+                data = {
                     "daemon_up": daemon_up,
                     "paused": paused,
                     "readings": readings,
@@ -238,20 +278,18 @@ class LsgDashboardApp(Gtk.Application):
                     "audit": audit,
                     "workloads": workloads,
                 }
-                GLib.idle_add(self._render_all, data)
             except Exception as exc:
-                GLib.idle_add(self._render_error, str(exc))
-
+                data = {"error": str(exc)}
+            GLib.idle_add(self._render_all, data)
         threading.Thread(target=worker, daemon=True).start()
-
-    def _render_error(self, msg: str) -> bool:
-        self._busy = False
-        if self.status_bar:
-            self.status_bar.set_text(f"Refresh error: {msg}")
-        return False
 
     def _render_all(self, data: dict[str, Any]) -> bool:
         self._busy = False
+        if "error" in data:
+            if self.status_bar:
+                self.status_bar.set_text(f"Refresh error: {data['error']}")
+            return False
+
         readings = data["readings"]
         daemon_up = data["daemon_up"]
         paused = data["paused"]
@@ -277,143 +315,282 @@ class LsgDashboardApp(Gtk.Application):
         box = self.pages["overview"]
         _clear_box(box)
         readings = data["readings"]
+        audit = data["audit"]
 
-        box.append(_section_label("System Health Overview"))
-        banner = _card()
-        state_txt = "Monitoring Paused" if data["paused"] else ("Healthy · Daemon Active" if data["daemon_up"] else "Daemon Not Running")
-        lbl = Gtk.Label(label=state_txt)
-        lbl.add_css_class("lsg-title")
-        lbl.add_css_class("lsg-status-ok" if (data["daemon_up"] and not data["paused"]) else "lsg-status-warn")
-        lbl.set_xalign(0.0)
-        sub = Gtk.Label(label=f"Observe-only: {'Yes' if self.cfg['protection']['observe_only'] else 'No'}  ·  SysRq: {data['audit']['sysrq'].get('value')}  ·  /mnt/shared: {data['audit']['ntfs_shared'].get('mode', 'unmounted')}")
+        # Hero banner
+        hero = _card(hero=True, spacing=8)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        state_txt = "Monitoring Paused" if data["paused"] else ("System Healthy" if data["daemon_up"] else "Daemon Offline")
+        title = Gtk.Label(label=state_txt)
+        title.add_css_class("lsg-title")
+        title.set_xalign(0.0)
+        title.set_hexpand(True)
+        top.append(title)
+        top.append(_pill("OBSERVE-ONLY" if self.cfg["protection"]["observe_only"] else "ACTIVE", "crimson"))
+        top.append(_pill("REISUB 244" if audit["sysrq"].get("reisub_ready") else f"SYSRQ {audit['sysrq'].get('value')}", "ok" if audit["sysrq"].get("reisub_ready") else "warn"))
+        ntfs_mode = audit["ntfs_shared"].get("mode", "unmounted")
+        top.append(_pill(f"/mnt/shared {ntfs_mode}", "ok" if ntfs_mode == "rw" else "warn"))
+        hero.append(top)
+
+        up_v, _, _ = _val(readings, "system.uptime_sec")
+        load_v, _, _ = _val(readings, "system.load_1m")
+        sub = Gtk.Label(label=f"Dell G15 5530 · Uptime {_fmt_uptime(up_v)} · 1m Load {load_v if load_v is not None else '—'} · Writeback {audit['writeback'].get('dirty_expire_sec')}s/{audit['writeback'].get('dirty_writeback_sec')}s")
         sub.add_css_class("lsg-muted")
         sub.set_xalign(0.0)
-        banner.append(lbl)
-        banner.append(sub)
-        box.append(banner)
+        hero.append(sub)
+        box.append(hero)
 
-        grid = Gtk.Grid(column_spacing=12, row_spacing=12)
+        # 4-card live metric grid with progress bars
+        box.append(_section("Live Telemetry"))
+        grid = Gtk.Grid(column_spacing=14, row_spacing=14)
         grid.set_column_homogeneous(True)
-        cards = [
-            ("CPU Temp", *_fmt_reading(readings, "cpu.temp_c"), f"Load {_fmt_reading(readings, 'system.load_1m')[0]} · Util {_fmt_reading(readings, 'cpu.util_pct')[0]}"),
-            ("RTX 3050", *_fmt_reading(readings, "gpu.temp_c"), f"VRAM {_fmt_reading(readings, 'gpu.vram_used_mib')[0]} / {_fmt_reading(readings, 'gpu.vram_total_mib')[0]}"),
-            ("Memory", *_fmt_reading(readings, "memory.used_pct"), f"{_fmt_reading(readings, 'memory.used_gib')[0]} / {_fmt_reading(readings, 'memory.total_gib')[0]}"),
-            ("NVMe Temp", *_fmt_reading(readings, "nvme.temp_c"), f"Root {_fmt_reading(readings, 'fs.root.state')[1]}"),
+
+        cpu_t, _, _ = _val(readings, "cpu.temp_c")
+        cpu_u, _, _ = _val(readings, "cpu.util_pct")
+        gpu_t, gpu_st, _ = _val(readings, "gpu.temp_c")
+        gpu_vu, _, _ = _val(readings, "gpu.vram_used_mib")
+        gpu_vt, _, _ = _val(readings, "gpu.vram_total_mib")
+        gpu_vp, _, _ = _val(readings, "gpu.vram_pct")
+        mem_p, _, _ = _val(readings, "memory.used_pct")
+        mem_u, _, _ = _val(readings, "memory.used_gib")
+        mem_t, _, _ = _val(readings, "memory.total_gib")
+        nvme_t, _, _ = _val(readings, "nvme.temp_c")
+        root_fs, _, _ = _val(readings, "fs.root.state")
+
+        cpu_lvl = _level_for_temp(cpu_t, self.cfg["thresholds"]["cpu"]["warn_temp_c"], self.cfg["thresholds"]["cpu"]["crit_temp_c"])
+        gpu_lvl = "ok" if gpu_st == "SUSPENDED" else _level_for_temp(gpu_t, self.cfg["thresholds"]["gpu"]["warn_temp_c"], self.cfg["thresholds"]["gpu"]["crit_temp_c"])
+        mem_lvl = "crit" if (mem_p or 0) >= 94 else ("warn" if (mem_p or 0) >= 85 else "crimson")
+
+        tiles = [
+            (
+                "Processor (i5-13450HX)",
+                f"{cpu_t:.0f}°C" if isinstance(cpu_t, (int, float)) else "—",
+                f"Util {cpu_u}%" if cpu_u is not None else "—",
+                (cpu_t / 100.0) if isinstance(cpu_t, (int, float)) else 0.0,
+                cpu_lvl,
+                f"Utilization {cpu_u}% · Load {load_v}",
+            ),
+            (
+                "NVIDIA RTX 3050 6GB",
+                "Sleeping" if gpu_st == "SUSPENDED" else (f"{gpu_t}°C" if gpu_t is not None else "—"),
+                "D3cold" if gpu_st == "SUSPENDED" else (f"{gpu_vp}% VRAM" if gpu_vp is not None else "—"),
+                0.0 if gpu_st == "SUSPENDED" else ((gpu_vp or 0) / 100.0),
+                gpu_lvl,
+                "Runtime-suspended (0W wake)" if gpu_st == "SUSPENDED" else f"VRAM {gpu_vu} / {gpu_vt} MiB",
+            ),
+            (
+                "System Memory",
+                f"{mem_p}%" if mem_p is not None else "—",
+                f"{mem_u} / {mem_t} GiB" if mem_u is not None else "—",
+                (mem_p or 0) / 100.0,
+                mem_lvl,
+                f"{mem_u} GiB used of {mem_t} GiB",
+            ),
+            (
+                "NVMe Storage",
+                f"{nvme_t:.0f}°C" if isinstance(nvme_t, (int, float)) else "—",
+                f"{root_fs.get('used_pct')}% root" if isinstance(root_fs, dict) else "—",
+                (root_fs.get("used_pct", 0) / 100.0) if isinstance(root_fs, dict) else 0.0,
+                "ok",
+                f"Root {root_fs.get('free_gib')} GiB free" if isinstance(root_fs, dict) else "—",
+            ),
         ]
-        for idx, (title, val, st, detail) in enumerate(cards):
-            c = _card()
-            t = Gtk.Label(label=title)
-            t.add_css_class("lsg-section")
-            t.set_xalign(0.0)
-            v = Gtk.Label(label=val)
-            v.add_css_class("lsg-big")
-            v.add_css_class(_status_css_class(st))
-            v.set_xalign(0.0)
-            d = Gtk.Label(label=detail)
-            d.add_css_class("lsg-muted")
-            d.set_xalign(0.0)
-            c.append(t)
-            c.append(v)
-            c.append(d)
+        for idx, (label, big, badge_txt, frac, lvl, foot) in enumerate(tiles):
+            c = _card(spacing=8)
+            h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            tl = Gtk.Label(label=label)
+            tl.add_css_class("lsg-card-label")
+            tl.set_xalign(0.0)
+            tl.set_hexpand(True)
+            h.append(tl)
+            h.append(_pill(badge_txt, lvl if lvl in ("ok", "warn", "crit") else ""))
+            c.append(h)
+
+            bv = Gtk.Label(label=big)
+            bv.add_css_class("lsg-big")
+            bv.set_xalign(0.0)
+            c.append(bv)
+            c.append(_bar(frac, lvl))
+
+            fl = Gtk.Label(label=foot)
+            fl.add_css_class("lsg-muted")
+            fl.set_xalign(0.0)
+            c.append(fl)
             grid.attach(c, idx % 2, idx // 2, 1, 1)
         box.append(grid)
+
+        # Quick Services Strip right on Overview
+        svcs = (readings.get("services.summary") or {}).get("value") or {}
+        if svcs:
+            box.append(_section("Detected Dev Services"))
+            sc = _card(spacing=8)
+            flow = Gtk.FlowBox()
+            flow.set_selection_mode(Gtk.SelectionMode.NONE)
+            flow.set_column_spacing(8)
+            flow.set_row_spacing(8)
+            for name, st in sorted(svcs.items()):
+                dot = "●" if st == "active" else "○"
+                flow.append(_pill(f"{dot} {name}", "ok" if st == "active" else ""))
+            sc.append(flow)
+            box.append(sc)
 
     def _render_hardware(self, readings: dict[str, Any]) -> None:
         box = self.pages["hardware"]
         _clear_box(box)
-        box.append(_section_label("Live Hardware Telemetry"))
+        box.append(_section("Compute & Graphics"))
 
-        rows = [
-            ("CPU Utilization", "cpu.util_pct"),
-            ("CPU Package Temp", "cpu.temp_c"),
-            ("GPU Temperature", "gpu.temp_c"),
-            ("GPU Utilization", "gpu.util_pct"),
-            ("GPU VRAM Used", "gpu.vram_used_mib"),
-            ("GPU Power Draw", "gpu.power_w"),
-            ("GPU Power Limit", "gpu.power_limit_w"),
-            ("Memory Used", "memory.used_gib"),
-            ("Swap Used", "swap.used_pct"),
-            ("NVMe Temperature", "nvme.temp_c"),
-            ("1-Min Load Avg", "system.load_1m"),
-        ]
-        card = _card()
-        for label, key in rows:
-            val, st = _fmt_reading(readings, key)
-            rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            l = Gtk.Label(label=label)
-            l.set_xalign(0.0)
-            l.set_hexpand(True)
-            v = Gtk.Label(label=val)
-            v.add_css_class("lsg-mono")
-            v.add_css_class(_status_css_class(st))
-            rbox.append(l)
-            rbox.append(v)
-            card.append(rbox)
-        box.append(card)
+        grid = Gtk.Grid(column_spacing=14, row_spacing=14)
+        grid.set_column_homogeneous(True)
 
-        box.append(_section_label("Filesystems"))
-        fcard = _card()
+        # Left card: CPU & Memory
+        c_cpu = _card(spacing=10)
+        h1 = Gtk.Label(label="CPU & Memory")
+        h1.add_css_class("lsg-title")
+        h1.set_xalign(0.0)
+        c_cpu.append(h1)
+
+        cpu_u, _, _ = _val(readings, "cpu.util_pct")
+        cpu_t, _, _ = _val(readings, "cpu.temp_c")
+        mem_p, _, _ = _val(readings, "memory.used_pct")
+        mem_u, _, _ = _val(readings, "memory.used_gib")
+        mem_t, _, _ = _val(readings, "memory.total_gib")
+        swap_p, _, _ = _val(readings, "swap.used_pct")
+        load1, _, _ = _val(readings, "system.load_1m")
+
+        c_cpu.append(_kv_row("CPU Utilization", f"{cpu_u}%" if cpu_u is not None else "—"))
+        c_cpu.append(_bar((cpu_u or 0) / 100.0, "crimson"))
+        c_cpu.append(_kv_row("Package Temperature", f"{cpu_t}°C" if cpu_t is not None else "—"))
+        c_cpu.append(_kv_row("RAM Usage", f"{mem_u} / {mem_t} GiB ({mem_p}%)" if mem_u is not None else "—"))
+        c_cpu.append(_bar((mem_p or 0) / 100.0, "crimson"))
+        c_cpu.append(_kv_row("Swap Usage", f"{swap_p}%" if swap_p is not None else "—"))
+        c_cpu.append(_kv_row("1-Min Load Average", f"{load1}" if load1 is not None else "—"))
+        grid.attach(c_cpu, 0, 0, 1, 1)
+
+        # Right card: RTX 3050
+        c_gpu = _card(spacing=10)
+        h2 = Gtk.Label(label="NVIDIA RTX 3050 6GB")
+        h2.add_css_class("lsg-title")
+        h2.set_xalign(0.0)
+        c_gpu.append(h2)
+
+        gt, gst, _ = _val(readings, "gpu.temp_c")
+        gu, _, _ = _val(readings, "gpu.util_pct")
+        vu, _, _ = _val(readings, "gpu.vram_used_mib")
+        vt, _, _ = _val(readings, "gpu.vram_total_mib")
+        vp, _, _ = _val(readings, "gpu.vram_pct")
+        pw, _, _ = _val(readings, "gpu.power_w")
+        pl, _, _ = _val(readings, "gpu.power_limit_w")
+
+        if gst == "SUSPENDED":
+            c_gpu.append(_kv_row("State", "Runtime Suspended (D3cold)", "ok"))
+        else:
+            c_gpu.append(_kv_row("Temperature", f"{gt}°C" if gt is not None else "—"))
+            c_gpu.append(_bar((gt or 0) / 100.0, _level_for_temp(gt, 80, 86)))
+            c_gpu.append(_kv_row("VRAM", f"{vu} / {vt} MiB ({vp}%)" if vu is not None else "—"))
+            c_gpu.append(_bar((vp or 0) / 100.0, "crimson"))
+            c_gpu.append(_kv_row("GPU Utilization", f"{gu}%" if gu is not None else "—"))
+            c_gpu.append(_kv_row("Power Draw / Limit", f"{pw if pw is not None else '—'}W / {pl if pl is not None else '—'}W"))
+        grid.attach(c_gpu, 1, 0, 1, 1)
+        box.append(grid)
+
+        # Storage & Filesystems
+        box.append(_section("Storage & Filesystems"))
+        fgrid = Gtk.Grid(column_spacing=14, row_spacing=14)
+        fgrid.set_column_homogeneous(True)
+        col_i = 0
         for k, r in sorted(readings.items()):
             if k.startswith("fs.") and isinstance(r.get("value"), dict):
                 v = r["value"]
-                txt = f"{v.get('mountpoint')}  ({v.get('fstype', '?')}, {v.get('mode', '?')})  —  {v.get('used_pct', '?')}% used · {v.get('free_gib', '?')} GiB free"
-                fl = Gtk.Label(label=txt)
-                fl.add_css_class("lsg-mono")
-                fl.set_xalign(0.0)
-                fcard.append(fl)
-        box.append(fcard)
+                fc = _card(spacing=8)
+                fh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                mp = Gtk.Label(label=v.get("mountpoint", k))
+                mp.add_css_class("lsg-title")
+                mp.set_xalign(0.0)
+                mp.set_hexpand(True)
+                fh.append(mp)
+                fh.append(_pill(v.get("fstype", "?")))
+                fh.append(_pill(v.get("mode", "?"), "ok" if v.get("mode") == "rw" else "warn"))
+                fc.append(fh)
+                pct = v.get("used_pct", 0) or 0
+                fc.append(_bar(pct / 100.0, "warn" if pct >= 85 else "crimson"))
+                fc.append(_kv_row("Capacity", f"{pct}% used · {v.get('free_gib', '?')} GiB free"))
+                fgrid.attach(fc, col_i % 2, col_i // 2, 1, 1)
+                col_i += 1
+        box.append(fgrid)
 
     def _render_protection(self, audit: dict[str, Any], readings: dict[str, Any]) -> None:
         box = self.pages["protection"]
         _clear_box(box)
-        box.append(_section_label("Kernel & Filesystem Protection"))
+        box.append(_section("Kernel & Filesystem Safeguards"))
 
         sr = audit["sysrq"]
         wb = audit["writeback"]
         ntfs = audit["ntfs_shared"]
 
-        c1 = _card()
-        lines = [
-            f"Magic SysRq: {sr.get('value')}  [{', '.join(sr.get('flags', []))}]  ({'REISUB Ready' if sr.get('reisub_ready') else 'Partial — target 244'})",
-            f"SysRq Source: {sr.get('persistent_source')}",
-            f"Dirty Writeback: expire {wb.get('dirty_expire_sec')}s · flusher wake {wb.get('dirty_writeback_sec')}s",
-            f"Shared NTFS (/mnt/shared): mounted={ntfs.get('mounted')} · mode={ntfs.get('mode', 'n/a')} · dirty_log={ntfs.get('dirty_warning')}",
-        ]
-        for line in lines:
-            l = Gtk.Label(label=line)
-            l.add_css_class("lsg-mono")
-            l.set_xalign(0.0)
-            l.set_wrap(True)
-            c1.append(l)
-        box.append(c1)
+        grid = Gtk.Grid(column_spacing=14, row_spacing=14)
+        grid.set_column_homogeneous(True)
 
-        box.append(_section_label("Detected Local Services"))
-        scard = _card()
+        # SysRq Card
+        c_sr = _card(spacing=10)
+        sh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sl = Gtk.Label(label="Magic SysRq")
+        sl.add_css_class("lsg-title")
+        sl.set_xalign(0.0)
+        sl.set_hexpand(True)
+        sh.append(sl)
+        sh.append(_pill("REISUB Ready" if sr.get("reisub_ready") else "Partial", "ok" if sr.get("reisub_ready") else "warn"))
+        c_sr.append(sh)
+        c_sr.append(_kv_row("Runtime Value", str(sr.get("value"))))
+        pills_row = Gtk.FlowBox()
+        pills_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        pills_row.set_column_spacing(6)
+        pills_row.set_row_spacing(6)
+        for fl in sr.get("flags", []):
+            pills_row.append(_pill(fl, "crimson"))
+        c_sr.append(pills_row)
+        src_l = Gtk.Label(label=f"Source: {sr.get('persistent_source')}")
+        src_l.add_css_class("lsg-muted")
+        src_l.set_xalign(0.0)
+        src_l.set_wrap(True)
+        c_sr.append(src_l)
+        grid.attach(c_sr, 0, 0, 1, 1)
+
+        # Writeback & NTFS Card
+        c_io = _card(spacing=10)
+        ih = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        il = Gtk.Label(label="Writeback & Shared NTFS")
+        il.add_css_class("lsg-title")
+        il.set_xalign(0.0)
+        il.set_hexpand(True)
+        ih.append(il)
+        ih.append(_pill("Clean" if not ntfs.get("dirty_warning") else "Dirty Flag", "ok" if not ntfs.get("dirty_warning") else "crit"))
+        c_io.append(ih)
+        c_io.append(_kv_row("Dirty Page Expire", f"{wb.get('dirty_expire_sec')}s"))
+        c_io.append(_kv_row("Flusher Wake Interval", f"{wb.get('dirty_writeback_sec')}s"))
+        c_io.append(_kv_row("/mnt/shared Mount", f"{ntfs.get('fstype', '?')} ({ntfs.get('mode', 'unmounted')})", "ok" if ntfs.get("mode") == "rw" else "warn"))
+        grid.attach(c_io, 1, 0, 1, 1)
+        box.append(grid)
+
+        box.append(_section("Detected Local Services"))
+        scard = _card(spacing=8)
         svcs = (readings.get("services.summary") or {}).get("value") or {}
         for name, state in sorted(svcs.items()):
-            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            n = Gtk.Label(label=name)
-            n.set_xalign(0.0)
-            n.set_hexpand(True)
-            s = Gtk.Label(label=state)
-            s.add_css_class("lsg-mono")
-            s.add_css_class("lsg-status-ok" if state == "active" else "lsg-status-unavailable")
-            r.append(n)
-            r.append(s)
-            scard.append(r)
+            scard.append(_kv_row(name, f"{'●' if state == 'active' else '○'} {state}", "ok" if state == "active" else ""))
         box.append(scard)
 
     def _render_workloads(self, workloads: dict[str, Any], readings: dict[str, Any]) -> None:
         box = self.pages["workloads"]
         _clear_box(box)
 
-        box.append(_section_label("Loaded Local LLM Models (Ollama)"))
+        box.append(_section("Loaded Local LLM Models (Ollama)"))
         models = workloads.get("ollama_models", [])
         if not models:
+            c = _card()
             m = Gtk.Label(label="No Ollama models currently loaded in VRAM.")
             m.add_css_class("lsg-muted")
             m.set_xalign(0.0)
-            box.append(m)
+            c.append(m)
+            box.append(c)
         else:
             for item in models:
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -426,35 +603,32 @@ class LsgDashboardApp(Gtk.Application):
                 btn.add_css_class("lsg-btn-danger")
                 btn.connect("clicked", lambda _, mname=item["name"]: self._run_action(lambda: unload_ollama_model(mname), f"Unloading {mname}..."))
                 row.append(lbl)
+                row.append(_pill("LLM", "crimson"))
                 row.append(btn)
                 box.append(row)
 
-        box.append(_section_label("Active GPU Processes (Compute + Graphics)"))
+        box.append(_section("Active GPU Processes (Compute + Graphics)"))
         procs = (readings.get("gpu.processes") or {}).get("value") or []
         if not procs:
+            c = _card()
             e = Gtk.Label(label="No active GPU processes (or dGPU is sleeping).")
             e.add_css_class("lsg-muted")
             e.set_xalign(0.0)
-            box.append(e)
+            c.append(e)
+            box.append(c)
         else:
             for p in procs:
                 meta = classify_gpu_process(p["pid"], p["name"], p.get("type", "?"))
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
                 row.add_css_class("lsg-card")
-                lbl = Gtk.Label(label=f"{p['name']}  (PID {p['pid']})  ·  {p['mib']} MiB")
+                lbl = Gtk.Label(label=f"{p['name']}   (PID {p['pid']})   ·   {p['mib']} MiB")
                 lbl.add_css_class("lsg-mono")
                 lbl.set_xalign(0.0)
                 lbl.set_hexpand(True)
-                badge = Gtk.Label(label=meta["tag"])
-                badge.add_css_class("lsg-badge")
-                if meta["tag"] == "LLM":
-                    badge.add_css_class("lsg-badge-llm")
                 row.append(lbl)
-                row.append(badge)
+                row.append(_pill(meta["tag"], "crimson" if meta["tag"] == "LLM" else ""))
                 if meta["protected"]:
-                    prot = Gtk.Label(label="Protected")
-                    prot.add_css_class("lsg-badge")
-                    row.append(prot)
+                    row.append(_pill("Protected"))
                 else:
                     b_stop = Gtk.Button(label="Stop")
                     b_stop.add_css_class("lsg-btn")
@@ -466,9 +640,9 @@ class LsgDashboardApp(Gtk.Application):
                     row.append(b_kill)
                 box.append(row)
 
-        box.append(_section_label("Docker Containers"))
+        box.append(_section("Docker Containers"))
         dk = workloads.get("docker", {})
-        dcard = _card()
+        dcard = _card(spacing=8)
         if not dk.get("available"):
             dl = Gtk.Label(label="Docker daemon inactive or unavailable.")
             dl.add_css_class("lsg-muted")
@@ -481,37 +655,25 @@ class LsgDashboardApp(Gtk.Application):
             dcard.append(dl)
         else:
             for c in dk["containers"]:
-                dl = Gtk.Label(label=f"{c['name']}  ({c['image']})  —  {c['status']}")
-                dl.add_css_class("lsg-mono")
-                dl.set_xalign(0.0)
-                dcard.append(dl)
+                dcard.append(_kv_row(f"{c['name']} ({c['image']})", c["status"], "ok"))
         box.append(dcard)
 
     def _render_recovery(self, report: dict[str, Any] | None) -> None:
         box = self.pages["recovery"]
         _clear_box(box)
-        box.append(_section_label("Session & Boot Recovery"))
+        box.append(_section("Session & Boot Recovery"))
 
-        c = _card()
-        b1 = Gtk.Label(label=f"Current Boot ID: {read_boot_id()}")
-        b1.add_css_class("lsg-mono")
-        b1.set_xalign(0.0)
-        c.append(b1)
+        c = _card(hero=True, spacing=10)
+        c.append(_kv_row("Current Boot ID", read_boot_id()))
         if report:
-            b2 = Gtk.Label(label=f"Last Unclean Shutdown: {report.get('detected_at')} (prev boot {str(report.get('previous_boot_id'))[:8]})")
-            b2.add_css_class("lsg-status-warn")
-            b2.set_xalign(0.0)
-            c.append(b2)
+            c.append(_kv_row("Last Unclean Shutdown", f"{report.get('detected_at')} (boot {str(report.get('previous_boot_id'))[:8]})", "warn"))
         else:
-            b2 = Gtk.Label(label="No unclean shutdown recorded.")
-            b2.add_css_class("lsg-status-ok")
-            b2.set_xalign(0.0)
-            c.append(b2)
+            c.append(_kv_row("Shutdown History", "Clean — No unclean shutdown recorded", "ok"))
         box.append(c)
 
-        box.append(_section_label("Emergency Kernel Reboot Reference (REISUB)"))
-        rc = _card()
-        info = Gtk.Label(label="If the display freezes while the kernel is alive: hold Alt + PrtSc (or Fn+PrtSc) and tap R · E · I · S · U · B slowly (5s between E and I). Requires kernel.sysrq=244.")
+        box.append(_section("Emergency Kernel Reboot Reference (REISUB)"))
+        rc = _card(spacing=8)
+        info = Gtk.Label(label="If the display freezes while the kernel is still responsive: hold Alt + PrtSc (or Fn+PrtSc) and tap R · E · I · S · U · B slowly (wait 5–10s between E and I so services flush cleanly). For a dead screen, S · U · B alone flushes disks, remounts read-only, and reboots.")
         info.add_css_class("lsg-muted")
         info.set_wrap(True)
         info.set_xalign(0.0)
@@ -523,7 +685,7 @@ class LsgDashboardApp(Gtk.Application):
         _clear_box(box)
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        hl = _section_label(f"Event History ({len(events)})")
+        hl = _section(f"Event History ({len(events)})")
         hl.set_hexpand(True)
         btn_exp = Gtk.Button(label="Export JSON")
         btn_exp.add_css_class("lsg-btn")
@@ -532,7 +694,7 @@ class LsgDashboardApp(Gtk.Application):
         hdr.append(btn_exp)
         box.append(hdr)
 
-        card = _card()
+        card = _card(spacing=8)
         if not events:
             e = Gtk.Label(label="No events recorded yet.")
             e.add_css_class("lsg-muted")
@@ -540,55 +702,49 @@ class LsgDashboardApp(Gtk.Application):
             card.append(e)
         else:
             for ev in events[:25]:
-                ts = str(ev.get("ts", ""))[11:19]
-                line = Gtk.Label(label=f"[{ts}] {ev.get('severity', ''):<8} {ev.get('category', ''):<10} {ev.get('message', '')}")
-                line.add_css_class("lsg-mono")
-                line.set_xalign(0.0)
-                line.set_wrap(True)
-                card.append(line)
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                ts_lbl = Gtk.Label(label=_fmt_local_time(str(ev.get("ts", ""))))
+                ts_lbl.add_css_class("lsg-muted")
+                sev = str(ev.get("severity", "INFO")).upper()
+                sev_var = "crit" if sev == "CRITICAL" else ("warn" if sev == "WARN" else ("ok" if sev == "NORMAL" else ""))
+                cat_lbl = _pill(str(ev.get("category", "")))
+                msg_lbl = Gtk.Label(label=str(ev.get("message", "")))
+                msg_lbl.add_css_class("lsg-mono")
+                msg_lbl.set_xalign(0.0)
+                msg_lbl.set_hexpand(True)
+                msg_lbl.set_wrap(True)
+                row.append(ts_lbl)
+                row.append(_pill(sev, sev_var))
+                row.append(cat_lbl)
+                row.append(msg_lbl)
+                card.append(row)
         box.append(card)
 
     def _export_report(self, *_: Any) -> None:
         out = Path.home() / "lsg-diagnostic-report.json"
-
-        def do_export() -> tuple[bool, str]:
-            res = run_command([sys.executable, "-m", "lsg.cli", "export", "--out", str(out)], timeout=10.0)
-            if res.ok:
-                return True, f"Exported diagnostic report to {out}"
-            return False, f"Export failed: {res.error or res.stderr.strip() or f'exit={res.returncode}'}"
-
-        self._run_action(do_export, "Exporting diagnostic report...")
+        def task() -> tuple[bool, str]:
+            r = subprocess.run([sys.executable, "-m", "lsg.cli", "export", "--out", str(out)], capture_output=True, text=True, timeout=10)
+            return (True, f"Exported diagnostic report to {out}") if r.returncode == 0 else (False, f"Export failed: {r.stderr.strip()}")
+        self._run_action(task, "Exporting diagnostic report...")
 
     def _render_settings(self) -> None:
         box = self.pages["settings"]
         _clear_box(box)
-        box.append(_section_label("Active Configuration"))
+        box.append(_section("Active Configuration"))
 
-        c = _card()
-        txt = (
-            f"User Config: {user_config_file()}\n"
-            f"Theme CSS:   {user_css_file()}\n"
-            f"Observe-Only: {self.cfg['protection']['observe_only']}\n"
-            f"GPU Thresholds: Warn {self.cfg['thresholds']['gpu']['warn_temp_c']}°C / Crit {self.cfg['thresholds']['gpu']['crit_temp_c']}°C · VRAM {self.cfg['thresholds']['gpu']['warn_vram_pct']}%/{self.cfg['thresholds']['gpu']['crit_vram_pct']}%\n"
-            f"CPU Thresholds: Warn {self.cfg['thresholds']['cpu']['warn_temp_c']}°C / Crit {self.cfg['thresholds']['cpu']['crit_temp_c']}°C\n"
-            f"Retention: {self.cfg['storage']['raw_retention_hours']}h raw · {self.cfg['storage']['event_retention_days']}d events"
-        )
-        lbl = Gtk.Label(label=txt)
-        lbl.add_css_class("lsg-mono")
-        lbl.set_xalign(0.0)
-        lbl.set_wrap(True)
-        c.append(lbl)
+        c = _card(spacing=10)
+        c.append(_kv_row("User Config Path", str(user_config_file())))
+        c.append(_kv_row("Crimson Nocturne CSS", str(user_css_file())))
+        c.append(_kv_row("Observe-Only Mode", "Enabled" if self.cfg["protection"]["observe_only"] else "Disabled", "crimson"))
+        c.append(_kv_row("GPU Thresholds", f"Warn {self.cfg['thresholds']['gpu']['warn_temp_c']}°C / Crit {self.cfg['thresholds']['gpu']['crit_temp_c']}°C · VRAM {self.cfg['thresholds']['gpu']['warn_vram_pct']}% / {self.cfg['thresholds']['gpu']['crit_vram_pct']}%"))
+        c.append(_kv_row("CPU Thresholds", f"Warn {self.cfg['thresholds']['cpu']['warn_temp_c']}°C / Crit {self.cfg['thresholds']['cpu']['crit_temp_c']}°C"))
+        c.append(_kv_row("SQLite Retention", f"{self.cfg['storage']['raw_retention_hours']}h raw · {self.cfg['storage']['event_retention_days']}d events"))
         box.append(c)
 
 
 def run_dashboard() -> int:
-    logger = configure_logging("INFO")
     if not Gtk.init_check():
-        logger.error("dashboard_display_unavailable", extra={"lsg_extra": {"reason": "Gtk.init_check failed"}})
+        print("Cannot initialize GTK4 display.", file=sys.stderr)
         return 1
-    try:
-        app = LsgDashboardApp()
-    except ConfigError as exc:
-        print(f"Config error: {exc}", file=sys.stderr)
-        return 2
+    app = LsgDashboardApp()
     return app.run(sys.argv[:1])
