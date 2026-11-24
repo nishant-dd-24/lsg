@@ -1,0 +1,13 @@
+[Unit]
+Description=Linux System Guard (LSG) GNOME System Tray
+After=graphical-session.target lsg.service
+Wants=lsg.service
+
+[Service]
+Type=simple
+ExecStart=%h/Code/Python/lsg/.venv/bin/lsg tray
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

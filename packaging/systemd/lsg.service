@@ -7,6 +7,7 @@ Type=simple
 ExecStart=%h/Code/Python/lsg/.venv/bin/lsg daemon
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=10
 
 [Install]
 WantedBy=default.target

@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import signal
+import socket
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -94,51 +96,100 @@ class LSGDaemon:
         self.paused = False
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._stop_event = asyncio.Event()
+        self._cycle_count = 0
+        self._cycle_lock = threading.Lock()
+
+    def _should_run_tier(self, tier_key: str) -> bool:
+        """Return True when a polling tier is due this cycle."""
+        fast = self.cfg["polling"]["system_interval_sec"]
+        slow = self.cfg["polling"].get(tier_key, fast)
+        if slow <= fast:
+            return True
+        interval_cycles = max(1, slow // fast)
+        # Bootstrap on cycle 1, then run every interval_cycles cycles
+        return (self._cycle_count - 1) % interval_cycles == 0
 
     def run_cycle(self) -> list[Reading]:
-        if self.paused:
-            return []
-        collected: list[Reading] = []
-        for fn in self.collectors:
-            try:
-                readings = fn()
-            except Exception as exc:
-                self.logger.error("collector_failed", extra={"lsg_extra": {"error": str(exc)}})
-                continue
-            for r in readings:
-                collected.append(r)
-                self.storage.record_reading(r)
-                dec = self.policy.evaluate(r)
-                if dec and dec.changed:
-                    self.storage.record_event(
-                        category="threshold",
-                        severity=dec.new_state.value,
-                        metric=r.metric,
-                        message=f"{r.metric} transitioned {dec.prev_state.value} -> {dec.new_state.value} ({r.value}{r.unit})",
-                        data={"value": r.value, "unit": r.unit},
-                    )
-                    if dec.should_notify:
-                        urg = "critical" if dec.new_state == Severity.CRITICAL else "normal"
-                        self.notifier.send(
-                            f"LSG {dec.new_state.value}: {r.metric}",
-                            f"Current reading: {r.value}{r.unit}",
-                            urgency=urg,
+        with self._cycle_lock:
+            if self.paused:
+                return []
+            self._cycle_count += 1
+            collected: list[Reading] = []
+
+            for fn in self.collectors:
+                obj = fn.__self__ if hasattr(fn, "__self__") else None
+                skip = False
+                if obj is not None:
+                    if isinstance(obj, GpuCollector) and not self._should_run_tier("gpu_interval_sec"):
+                        skip = True
+                    elif isinstance(obj, FilesystemCollector) and not self._should_run_tier("filesystem_interval_sec"):
+                        skip = True
+                    elif isinstance(obj, ServiceCollector) and not self._should_run_tier("service_interval_sec"):
+                        skip = True
+                if skip:
+                    continue
+                try:
+                    readings = fn()
+                except Exception as exc:
+                    self.logger.error("collector_failed", extra={"lsg_extra": {"error": str(exc)}})
+                    continue
+                if readings:
+                    self.storage.record_readings(readings)
+                for r in readings:
+                    collected.append(r)
+                    dec = self.policy.evaluate(r)
+                    if dec and dec.changed:
+                        self.storage.record_event(
+                            category="threshold",
+                            severity=dec.new_state.value,
+                            metric=r.metric,
+                            message=f"{r.metric} transitioned {dec.prev_state.value} -> {dec.new_state.value} ({r.value}{r.unit})",
+                            data={"value": r.value, "unit": r.unit},
                         )
-        self.storage.set_state(
-            "daemon",
-            {
-                "version": __version__,
-                "paused": self.paused,
-                "started_at": self.started_at,
-                "last_cycle": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        return collected
+                        if dec.should_notify:
+                            urg = "critical" if dec.new_state == Severity.CRITICAL else "normal"
+                            self.notifier.send(
+                                f"LSG {dec.new_state.value}: {r.metric}",
+                                f"Current reading: {r.value}{r.unit}",
+                                urgency=urg,
+                            )
+            self.storage.set_state(
+                "daemon",
+                {
+                    "version": __version__,
+                    "paused": self.paused,
+                    "started_at": self.started_at,
+                    "last_cycle": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+
+            # Periodic retention pruning (roughly hourly)
+            fast = self.cfg["polling"]["system_interval_sec"]
+            prune_interval = max(1, 3600 // fast)
+            if self._cycle_count > 0 and self._cycle_count % prune_interval == 0:
+                try:
+                    raw_pruned, evt_pruned = self.storage.prune(
+                        raw_retention_hours=self.cfg["storage"]["raw_retention_hours"],
+                        event_retention_days=self.cfg["storage"]["event_retention_days"],
+                    )
+                    if raw_pruned or evt_pruned:
+                        self.logger.info("prune_completed", extra={"lsg_extra": {"raw": raw_pruned, "events": evt_pruned}})
+                except Exception as exc:
+                    self.logger.error("prune_failed", extra={"lsg_extra": {"error": str(exc)}})
+
+            return collected
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
-            req = json.loads(raw.decode() or "{}")
+            decoded = raw.decode().strip()
+            if not decoded:
+                req: dict[str, Any] = {}
+            else:
+                parsed = json.loads(decoded)
+                if not isinstance(parsed, dict):
+                    raise ValueError("request must be a JSON object")
+                req = parsed
             cmd = req.get("cmd", "status")
             if cmd == "ping":
                 resp: dict[str, Any] = {"ok": True, "pong": True}
@@ -151,7 +202,7 @@ class LSGDaemon:
                 self.storage.record_event("daemon", "INFO", "Monitoring resumed via control socket")
                 resp = {"ok": True, "paused": False}
             elif cmd == "events":
-                limit = int(req.get("limit", 30))
+                limit = max(1, min(int(req.get("limit", 30)), 1000))
                 resp = {"ok": True, "events": self.storage.recent_events(limit=limit)}
             else:
                 resp = {
@@ -165,18 +216,40 @@ class LSGDaemon:
             writer.write((json.dumps(resp) + "\n").encode())
             await writer.drain()
         except Exception as exc:
-            writer.write((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode())
-            await writer.drain()
+            try:
+                writer.write((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode())
+                await writer.drain()
+            except OSError:
+                pass
         finally:
-            writer.close()
-            await writer.wait_closed()
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except OSError:
+                pass
 
     async def serve(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.socket_path.exists():
-            self.socket_path.unlink()
-        server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path))
+        os.chmod(self.socket_path.parent, 0o700)
+        if self.socket_path.exists() or os.path.lexists(self.socket_path):
+            alive = False
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.5)
+                    probe.connect(str(self.socket_path))
+                    alive = True
+            except OSError:
+                alive = False
+            if alive:
+                raise RuntimeError(f"LSG daemon is already running on {self.socket_path}")
+            self.socket_path.unlink(missing_ok=True)
+        server = await asyncio.start_unix_server(
+            self._handle_client,
+            path=str(self.socket_path),
+            start_serving=False,
+        )
         os.chmod(self.socket_path, 0o600)
+        await server.start_serving()
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -187,22 +260,33 @@ class LSGDaemon:
 
         rec = check_and_update_boot_session(self.storage)
         if rec["unclean_shutdown"]:
-            self.notifier.send("LSG Recovery Notice", "Previous session ended uncleanly. Open LSG Recovery tab for details.", urgency="normal")
+            await asyncio.to_thread(
+                self.notifier.send,
+                "LSG Recovery Notice",
+                "Previous session ended uncleanly. Open LSG Recovery tab for details.",
+                "normal",
+            )
         self.storage.record_event("daemon", "INFO", f"LSG daemon v{__version__} started")
         self.logger.info("daemon_started", extra={"lsg_extra": {"socket": str(self.socket_path)}})
         interval = self.cfg["polling"]["system_interval_sec"]
         try:
             while not self._stop_event.is_set():
-                self.run_cycle()
-                self.notifier.flush()
+                await asyncio.to_thread(self.run_cycle)
+                await asyncio.to_thread(self.notifier.flush)
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
                 except asyncio.TimeoutError:
                     pass
         finally:
-            server.close()
-            await server.wait_closed()
-            self.socket_path.unlink(missing_ok=True)
-            mark_clean_shutdown(self.storage)
-            self.storage.record_event("daemon", "INFO", "LSG daemon stopped cleanly")
-            self.storage.close()
+            try:
+                server.close()
+                await server.wait_closed()
+            except OSError:
+                pass
+            finally:
+                self.socket_path.unlink(missing_ok=True)
+                try:
+                    mark_clean_shutdown(self.storage)
+                    self.storage.record_event("daemon", "INFO", "LSG daemon stopped cleanly")
+                finally:
+                    self.storage.close()
