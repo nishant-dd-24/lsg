@@ -51,3 +51,61 @@ def test_mountinfo_detects_ntfs_ro(tmp_path):
     assert parsed["/"]["mode"] == "rw"
     assert parsed["/mnt/shared"]["fstype"] == "ntfs3"
     assert parsed["/mnt/shared"]["mode"] == "ro"
+
+
+def _make_coretemp_fixture(tmp_path, pkg_mc: int, core_mcs: list[int], crit_alarm: int = 0):
+    proc = tmp_path / "proc"
+    sysf = tmp_path / "sys"
+    proc.mkdir(exist_ok=True)
+    (proc / "stat").write_text("cpu  100 0 50 850 0 0 0 0\n")
+    (proc / "meminfo").write_text("MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    (proc / "loadavg").write_text("0.50 0.50 0.50 1/500 1234\n")
+    (proc / "uptime").write_text("3600.00 1200.00\n")
+
+    hw = sysf / "class/hwmon/hwmon1"
+    hw.mkdir(parents=True, exist_ok=True)
+    (hw / "name").write_text("coretemp\n")
+    (hw / "temp1_input").write_text(f"{pkg_mc}\n")
+    (hw / "temp1_label").write_text("Package id 0\n")
+    (hw / "temp1_crit_alarm").write_text(f"{crit_alarm}\n")
+    for idx, val in enumerate(core_mcs, start=2):
+        (hw / f"temp{idx}_input").write_text(f"{val}\n")
+        (hw / f"temp{idx}_label").write_text(f"Core {idx - 2}\n")
+    return proc, sysf
+
+
+def test_single_core_turbo_spike_damped_to_avoid_false_99c_alert(tmp_path):
+    """One hot core at 98C while 9 cores are 42-73C must not report 99C effective CPU temp."""
+    cores = [98000, 73000, 57000, 46000, 45000, 44000, 44000, 43000, 43000, 42000]
+    proc, sysf = _make_coretemp_fixture(tmp_path, pkg_mc=99000, core_mcs=cores, crit_alarm=0)
+    by_m = {r.metric: r for r in SystemCollector(proc_root=proc, sys_root=sysf).collect()}
+    assert by_m["cpu.temp_c"].value == 73.8
+    assert by_m["cpu.package_temp_c"].value == 99.0
+
+
+def test_sustained_multicore_heat_reports_full_package_temp(tmp_path):
+    """When >= 50% of cores are genuinely hot, cpu.temp_c reports full package temp."""
+    cores = [94000, 93000, 91000, 90000, 88000, 70000, 68000, 65000, 64000, 62000]
+    proc, sysf = _make_coretemp_fixture(tmp_path, pkg_mc=95000, core_mcs=cores, crit_alarm=0)
+    by_m = {r.metric: r for r in SystemCollector(proc_root=proc, sys_root=sysf).collect()}
+    assert by_m["cpu.temp_c"].value == 95.0
+    assert "cpu.package_temp_c" not in by_m
+
+
+def test_hardware_crit_alarm_bypasses_damping(tmp_path):
+    cores = [99000, 50000, 50000, 50000, 50000, 50000]
+    proc, sysf = _make_coretemp_fixture(tmp_path, pkg_mc=99000, core_mcs=cores, crit_alarm=1)
+    by_m = {r.metric: r for r in SystemCollector(proc_root=proc, sys_root=sysf).collect()}
+    assert by_m["cpu.temp_c"].value == 99.0
+
+
+def test_coretemp_preferred_over_earlier_acpitz_hwmon(tmp_path):
+    cores = [52000, 50000, 49000, 48000]
+    proc, sysf = _make_coretemp_fixture(tmp_path, pkg_mc=54000, core_mcs=cores)
+    acpi = sysf / "class/hwmon/hwmon0"
+    acpi.mkdir(parents=True)
+    (acpi / "name").write_text("acpitz\n")
+    (acpi / "temp1_input").write_text("25000\n")
+    by_m = {r.metric: r for r in SystemCollector(proc_root=proc, sys_root=sysf).collect()}
+    assert by_m["cpu.temp_c"].source == "hwmon:coretemp"
+    assert by_m["cpu.temp_c"].value == 54.0

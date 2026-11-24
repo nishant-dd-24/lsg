@@ -37,7 +37,7 @@ def build_rules_from_config(cfg: dict[str, Any]) -> list[ThresholdRule]:
             warn_enter=cfg["thresholds"]["cpu"]["warn_temp_c"],
             crit_enter=cfg["thresholds"]["cpu"]["crit_temp_c"],
             hysteresis=cfg["thresholds"]["cpu"]["hysteresis_c"],
-            dwell_checks=dwell,
+            dwell_checks=max(dwell, 3),
             cooldown_sec=cooldown,
         ),
         ThresholdRule(

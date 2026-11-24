@@ -26,8 +26,8 @@ class ThresholdRule:
 @dataclass
 class _MetricTrack:
     state: Severity = Severity.NORMAL
-    pending_state: Severity | None = None
-    pending_count: int = 0
+    warn_dwell: int = 0
+    crit_dwell: int = 0
     last_notify_ts: float = 0.0
 
 
@@ -59,8 +59,8 @@ class PolicyEngine:
         prev = track.state
 
         if reading.status != ReadingStatus.OK or not isinstance(reading.value, (int, float)):
-            track.pending_state = None
-            track.pending_count = 0
+            track.warn_dwell = 0
+            track.crit_dwell = 0
             return PolicyDecision(
                 metric=reading.metric,
                 prev_state=prev,
@@ -74,39 +74,55 @@ class PolicyEngine:
         val = float(reading.value)
         desired = self._compute_desired(val, prev, rule)
 
-        if desired == prev:
-            track.pending_state = None
-            track.pending_count = 0
-            return PolicyDecision(
-                metric=reading.metric, prev_state=prev, new_state=prev,
-                changed=False, should_notify=False, value=val,
-            )
-
-        # Escalations require dwell_checks; recoveries transition once below exit threshold
-        is_escalation = (prev == Severity.NORMAL and desired in (Severity.WARN, Severity.CRITICAL)) or (
-            prev == Severity.WARN and desired == Severity.CRITICAL
-        )
-        required = rule.dwell_checks if is_escalation else 1
-
-        if track.pending_state == desired:
-            track.pending_count += 1
+        if desired == Severity.CRITICAL:
+            track.crit_dwell += 1
+            track.warn_dwell += 1
+        elif desired == Severity.WARN:
+            track.crit_dwell = 0
+            track.warn_dwell += 1
         else:
-            track.pending_state = desired
-            track.pending_count = 1
+            track.crit_dwell = 0
+            track.warn_dwell = 0
 
-        if track.pending_count < required:
+        if desired == prev:
             return PolicyDecision(
                 metric=reading.metric, prev_state=prev, new_state=prev,
                 changed=False, should_notify=False, value=val,
-                reason=f"dwell {track.pending_count}/{required}",
             )
 
-        track.state = desired
-        track.pending_state = None
-        track.pending_count = 0
+        required = max(1, rule.dwell_checks)
+        next_state = prev
+        if prev == Severity.NORMAL:
+            if track.crit_dwell >= required:
+                next_state = Severity.CRITICAL
+            elif track.warn_dwell >= required:
+                next_state = Severity.WARN
+            else:
+                count = track.crit_dwell if desired == Severity.CRITICAL else track.warn_dwell
+                return PolicyDecision(
+                    metric=reading.metric, prev_state=prev, new_state=prev,
+                    changed=False, should_notify=False, value=val,
+                    reason=f"dwell {count}/{required}",
+                )
+        elif prev == Severity.WARN:
+            if desired == Severity.NORMAL:
+                next_state = Severity.NORMAL
+            elif track.crit_dwell >= required:
+                next_state = Severity.CRITICAL
+            else:
+                return PolicyDecision(
+                    metric=reading.metric, prev_state=prev, new_state=prev,
+                    changed=False, should_notify=False, value=val,
+                    reason=f"dwell {track.crit_dwell}/{required}",
+                )
+        else:
+            # Recoveries transition immediately once below hysteresis exit threshold
+            next_state = desired
+
+        track.state = next_state
 
         should_notify = False
-        if desired in (Severity.WARN, Severity.CRITICAL):
+        if next_state in (Severity.WARN, Severity.CRITICAL):
             if track.last_notify_ts == 0.0 or (t - track.last_notify_ts) >= rule.cooldown_sec:
                 should_notify = True
                 track.last_notify_ts = t
@@ -114,7 +130,7 @@ class PolicyEngine:
         return PolicyDecision(
             metric=reading.metric,
             prev_state=prev,
-            new_state=desired,
+            new_state=next_state,
             changed=True,
             should_notify=should_notify,
             value=val,

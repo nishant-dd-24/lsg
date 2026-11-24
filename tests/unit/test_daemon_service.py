@@ -42,8 +42,9 @@ def test_daemon_collector_exception_handled(cfg, tmp_path):
 
 def test_build_rules_from_config(cfg):
     rules = build_rules_from_config(cfg)
-    metrics = {r.metric for r in rules}
-    assert metrics == {"cpu.temp_c", "gpu.temp_c", "gpu.vram_pct", "memory.used_pct"}
+    by_m = {r.metric: r for r in rules}
+    assert set(by_m) == {"cpu.temp_c", "gpu.temp_c", "gpu.vram_pct", "memory.used_pct"}
+    assert by_m["cpu.temp_c"].dwell_checks >= 3
 
 
 def test_default_socket_path():

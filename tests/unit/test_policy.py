@@ -33,3 +33,28 @@ def test_suspended_does_not_alert():
     eng = PolicyEngine([rule])
     d = eng.evaluate(Reading("gpu.temp_c", None, ReadingStatus.SUSPENDED, "sysfs"), now=100)
     assert d.new_state == Severity.NORMAL and not d.should_notify
+
+
+def test_mixed_warn_and_crit_dwell_escalates_to_warn():
+    """Oscillating above warn_enter must not reset WARN dwell count."""
+    rule = ThresholdRule(metric="cpu.temp_c", warn_enter=82, crit_enter=92, hysteresis=4, dwell_checks=3, cooldown_sec=300)
+    eng = PolicyEngine([rule])
+
+    d1 = eng.evaluate(Reading("cpu.temp_c", 84, ReadingStatus.OK, "test"), now=10)
+    assert d1.new_state == Severity.NORMAL and not d1.changed
+
+    d2 = eng.evaluate(Reading("cpu.temp_c", 95, ReadingStatus.OK, "test"), now=15)
+    assert d2.new_state == Severity.NORMAL and not d2.changed
+
+    d3 = eng.evaluate(Reading("cpu.temp_c", 85, ReadingStatus.OK, "test"), now=20)
+    assert d3.new_state == Severity.WARN and d3.changed and d3.should_notify
+
+
+def test_transient_critical_spike_suppressed_by_dwell():
+    rule = ThresholdRule(metric="cpu.temp_c", warn_enter=82, crit_enter=92, hysteresis=4, dwell_checks=3, cooldown_sec=300)
+    eng = PolicyEngine([rule])
+
+    assert eng.evaluate(Reading("cpu.temp_c", 99, ReadingStatus.OK, "test"), now=10).new_state == Severity.NORMAL
+    assert eng.evaluate(Reading("cpu.temp_c", 99, ReadingStatus.OK, "test"), now=15).new_state == Severity.NORMAL
+    assert eng.evaluate(Reading("cpu.temp_c", 60, ReadingStatus.OK, "test"), now=20).new_state == Severity.NORMAL
+    assert eng.state_of("cpu.temp_c") == Severity.NORMAL
