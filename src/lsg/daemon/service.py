@@ -204,6 +204,17 @@ class LSGDaemon:
             elif cmd == "events":
                 limit = max(1, min(int(req.get("limit", 30)), 1000))
                 resp = {"ok": True, "events": self.storage.recent_events(limit=limit)}
+            elif cmd == "series":
+                limit = max(1, min(int(req.get("limit", 60)), 1000))
+                metrics = req.get("metrics")
+                metric = req.get("metric")
+                if isinstance(metrics, list):
+                    clean_metrics = [str(m) for m in metrics[:20]]
+                    resp = {"ok": True, "series": self.storage.recent_series_batch(clean_metrics, limit=limit)}
+                elif isinstance(metric, str) and metric:
+                    resp = {"ok": True, "metric": metric, "series": self.storage.recent_series(metric, limit=limit)}
+                else:
+                    raise ValueError("series requires 'metric' or 'metrics'")
             else:
                 resp = {
                     "ok": True,
@@ -212,6 +223,7 @@ class LSGDaemon:
                     "started_at": self.started_at,
                     "observe_only": self.cfg["protection"]["observe_only"],
                     "readings": self.storage.latest_readings(),
+                    "recovery_report": self.storage.get_state("last_recovery_report"),
                 }
             writer.write((json.dumps(resp) + "\n").encode())
             await writer.drain()

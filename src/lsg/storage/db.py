@@ -46,7 +46,10 @@ class Storage:
                     "AND name IN ('metrics_raw', 'events', 'kv_state')"
                 ).fetchall()
             }
-            if existing != {"metrics_raw", "events", "kv_state"}:
+            has_idx = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_metrics_metric_id'"
+            ).fetchone() is not None
+            if existing != {"metrics_raw", "events", "kv_state"} or not has_idx:
                 cur.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS metrics_raw (
@@ -60,6 +63,7 @@ class Storage:
                         reason TEXT NOT NULL DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_metrics_metric_ts ON metrics_raw(metric, ts);
+                    CREATE INDEX IF NOT EXISTS idx_metrics_metric_id ON metrics_raw(metric, id);
 
                     CREATE TABLE IF NOT EXISTS events (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,6 +182,32 @@ class Storage:
             }
             for r in rows
         ]
+
+    def recent_series(self, metric: str, limit: int = 60) -> list[dict[str, Any]]:
+        """Return recent chronological samples for a single metric."""
+        clamped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, value_json, status FROM metrics_raw "
+                "WHERE metric = ? ORDER BY id DESC LIMIT ?",
+                (metric, clamped),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            out.append(
+                {
+                    "ts": r["ts"],
+                    "value": json.loads(r["value_json"]) if r["value_json"] is not None else None,
+                    "status": r["status"],
+                }
+            )
+        return out
+
+    def recent_series_batch(self, metrics: Sequence[str], limit: int = 60) -> dict[str, list[dict[str, Any]]]:
+        """Return recent chronological samples for multiple metrics under one lock."""
+        clamped = max(1, min(int(limit), 1000))
+        with self._lock:
+            return {m: self.recent_series(m, limit=clamped) for m in metrics}
 
     def set_state(self, key: str, value: Any) -> None:
         now = datetime.now(timezone.utc).isoformat()

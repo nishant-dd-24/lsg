@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import os
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -126,3 +128,84 @@ def load_config(user_path: Path | None = None, default_path: Path | None = None)
 
     validate_config(merged)
     return merged
+
+
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return f'"{escaped}"'
+    if isinstance(val, list):
+        return "[" + ", ".join(_format_toml_value(x) for x in val) + "]"
+    raise ConfigError(f"Unsupported TOML value type: {type(val).__name__}")
+
+
+def _write_toml_table(lines: list[str], table: dict[str, Any], prefix: str = "") -> None:
+    scalars = [(k, v) for k, v in table.items() if not isinstance(v, dict)]
+    subtables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
+    if prefix and scalars:
+        lines.append(f"[{prefix}]")
+    for k, v in scalars:
+        lines.append(f"{k} = {_format_toml_value(v)}")
+    if prefix and scalars:
+        lines.append("")
+    for k, v in subtables:
+        child = f"{prefix}.{k}" if prefix else k
+        _write_toml_table(lines, v, prefix=child)
+
+
+def serialize_toml(cfg: dict[str, Any]) -> str:
+    """Serialize a validated LSG configuration dict to clean TOML."""
+    lines: list[str] = ["# Linux System Guard (LSG) — User Configuration", ""]
+    _write_toml_table(lines, cfg)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_user_config(
+    cfg: dict[str, Any],
+    user_path: Path | None = None,
+    default_path: Path | None = None,
+) -> Path:
+    """Validate and atomically write user configuration to config.toml."""
+    dpath = default_path or default_config_file()
+    with dpath.open("rb") as f:
+        defaults = tomllib.load(f)
+
+    merged = _deep_merge_strict(defaults, cfg)
+    validate_config(merged)
+    text = serialize_toml(merged)
+
+    # Round-trip verify before touching disk target
+    try:
+        reparsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Serialized config failed TOML check: {exc}") from exc
+    validate_config(_deep_merge_strict(defaults, reparsed))
+
+    upath = user_path if user_path is not None else user_config_file()
+    upath.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=upath.parent,
+            prefix=f".{upath.name}.",
+            suffix=".tmp",
+            delete=False,
+            encoding="utf-8",
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(text)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_name, upath)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+    return upath
