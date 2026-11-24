@@ -1,0 +1,12 @@
+[Unit]
+Description=Linux System Guard (LSG) User Daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/Code/Python/lsg/.venv/bin/lsg daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
