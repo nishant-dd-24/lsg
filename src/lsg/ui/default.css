@@ -1,0 +1,390 @@
+/* Linux System Guard — Hybrid Gothic Futurism / Crimson Nocturne */
+
+window.lsg-window {
+    background-color: #0E1015;
+    color: #ECEEF2;
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+}
+
+headerbar.lsg-header {
+    background-color: #12141A;
+    border-bottom: 1px solid #252834;
+    color: #ECEEF2;
+    padding: 4px 10px;
+    box-shadow: none;
+}
+
+/* Custom Icon Navigation Sidebar */
+.lsg-sidebar {
+    background-color: #12141A;
+    border-right: 1px solid #252834;
+    min-width: 214px;
+    padding: 12px 10px;
+}
+
+.lsg-brand {
+    background-color: #181A23;
+    border: 1px solid #252834;
+    border-left: 3px solid #8C2434;
+    border-radius: 9px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+}
+
+.lsg-brand-mark {
+    background-color: #8C2434;
+    color: #ECEEF2;
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+
+.lsg-brand-title {
+    color: #ECEEF2;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+.lsg-brand-sub {
+    color: #8B92A3;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.8px;
+}
+
+button.lsg-nav-btn {
+    background-color: transparent;
+    background-image: none;
+    color: #8B92A3;
+    border: 1px solid transparent;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-weight: 500;
+    box-shadow: none;
+}
+
+button.lsg-nav-btn:hover {
+    background-color: #161820;
+    color: #ECEEF2;
+    border-color: #252834;
+    border-left-color: #5A1A26;
+}
+
+button.lsg-nav-btn.active {
+    background-color: #181A23;
+    color: #ECEEF2;
+    border-color: #252834;
+    border-left: 3px solid #8C2434;
+    font-weight: 600;
+}
+
+/* Status Bar */
+.lsg-statusbar {
+    background-color: #12141A;
+    border-top: 1px solid #252834;
+    padding: 7px 18px;
+}
+
+/* Cards & Typography */
+.lsg-card {
+    background-color: #161820;
+    border: 1px solid #252834;
+    border-radius: 10px;
+    padding: 14px 16px;
+}
+
+.lsg-card-hero,
+.lsg-card-elevated {
+    background-color: #181A23;
+    border: 1px solid #252834;
+    border-radius: 10px;
+    padding: 15px 18px;
+}
+
+.lsg-chart-surface {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 8px;
+}
+
+.lsg-section {
+    color: #8B92A3;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
+.lsg-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: #ECEEF2;
+}
+
+.lsg-card-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ECEEF2;
+}
+
+.lsg-big {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 26px;
+    font-weight: 700;
+    color: #ECEEF2;
+}
+
+.lsg-mono {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 12px;
+    color: #ECEEF2;
+}
+
+.lsg-mono-muted {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 11px;
+    color: #8B92A3;
+}
+
+.lsg-muted {
+    color: #8B92A3;
+    font-size: 12px;
+}
+
+/* Status Dots & Semantic Pills */
+.lsg-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 4px;
+    background-color: #8B92A3;
+}
+
+.lsg-dot-ok { background-color: #6EC89B; }
+.lsg-dot-warn { background-color: #E0A458; }
+.lsg-dot-crit { background-color: #E04F5F; }
+.lsg-dot-suspended { background-color: #8B92A3; }
+.lsg-dot-unavailable { background-color: #5E6577; }
+.lsg-dot-crimson { background-color: #8C2434; }
+
+.lsg-pill {
+    background-color: #181A23;
+    color: #8B92A3;
+    border: 1px solid #252834;
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.lsg-pill-ok {
+    background-color: #13251E;
+    color: #6EC89B;
+    border-color: #244738;
+}
+
+.lsg-pill-warn {
+    background-color: #271E12;
+    color: #E0A458;
+    border-color: #4D3A1F;
+}
+
+.lsg-pill-crit {
+    background-color: #2A1419;
+    color: #E04F5F;
+    border-color: #57232C;
+}
+
+.lsg-pill-suspended {
+    background-color: #181A23;
+    color: #8B92A3;
+    border-color: #252834;
+}
+
+.lsg-pill-unavailable {
+    background-color: #14161D;
+    color: #6E7687;
+    border-color: #252834;
+}
+
+.lsg-pill-crimson {
+    background-color: #2A131A;
+    color: #ECEEF2;
+    border-color: #8C2434;
+}
+
+.lsg-service-pill {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 999px;
+    padding: 4px 11px;
+}
+
+.lsg-badge {
+    background-color: #181A23;
+    color: #8B92A3;
+    border: 1px solid #252834;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.lsg-badge-llm {
+    background-color: #5A1A26;
+    color: #ECEEF2;
+    border-color: #8C2434;
+}
+
+.lsg-keycap {
+    background-color: #12141A;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-bottom: 2px solid #8C2434;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+/* Status text accents (for icons/labels, not primary big numbers) */
+.lsg-status-ok { color: #6EC89B; }
+.lsg-status-warn { color: #E0A458; }
+.lsg-status-crit { color: #E04F5F; }
+.lsg-status-suspended { color: #8B92A3; }
+.lsg-status-unavailable { color: #6E7687; }
+
+/* Buttons */
+button.lsg-btn {
+    background-color: #181A23;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+button.lsg-btn:hover {
+    background-color: #202330;
+    border-color: #363B4D;
+}
+
+button.lsg-btn-primary {
+    background-color: #8C2434;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #A83043;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+button.lsg-btn-primary:hover {
+    background-color: #9E2B3D;
+}
+
+button.lsg-btn-danger {
+    background-color: #5A1A26;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #8C2434;
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+button.lsg-btn-danger:hover {
+    background-color: #8C2434;
+}
+
+button.lsg-filter-btn {
+    background-color: #161820;
+    background-image: none;
+    color: #8B92A3;
+    border: 1px solid #252834;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+button.lsg-filter-btn:hover {
+    color: #ECEEF2;
+    background-color: #181A23;
+}
+
+button.lsg-filter-btn.active {
+    background-color: #5A1A26;
+    color: #ECEEF2;
+    border-color: #8C2434;
+}
+
+/* Progress Bars */
+progressbar.lsg-bar trough {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 5px;
+    min-height: 7px;
+}
+
+progressbar.lsg-bar progress {
+    background-color: #8C2434;
+    border-radius: 4px;
+    min-height: 7px;
+}
+
+progressbar.lsg-bar-ok progress { background-color: #6EC89B; }
+progressbar.lsg-bar-warn progress { background-color: #E0A458; }
+progressbar.lsg-bar-crit progress { background-color: #E04F5F; }
+
+/* Settings Controls */
+spinbutton.lsg-spin {
+    background-color: #12141A;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    font-family: "JetBrainsMono Nerd Font", monospace;
+}
+
+spinbutton.lsg-spin text {
+    color: #ECEEF2;
+    background-color: transparent;
+}
+
+spinbutton.lsg-spin button {
+    background-color: #181A23;
+    background-image: none;
+    color: #ECEEF2;
+    border-left: 1px solid #252834;
+}
+
+switch.lsg-switch {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 999px;
+}
+
+switch.lsg-switch:checked {
+    background-color: #8C2434;
+    border-color: #A83043;
+}
+
+switch.lsg-switch slider {
+    background-color: #ECEEF2;
+    border-radius: 999px;
+}
+
+.lsg-row-sep {
+    border-bottom: 1px solid #252834;
+    padding-bottom: 8px;
+}
