@@ -265,3 +265,166 @@ def test_parse_float_handles_edge_cases():
     assert _parse_float("inf") is None
     assert _parse_float("42.5 W") == 42.5
     assert _parse_float("  100  ") == 100.0
+
+
+def _make_sysfs_gpu(
+    root,
+    status: str = "active",
+    *,
+    control: str = "auto",
+    runtime_enabled: str = "enabled",
+    runtime_usage: str | None = "2",
+    pci_class: str = "0x030000",
+    bdf: str = "0000:01:00.0",
+):
+    dev = root / "bus/pci/drivers/nvidia" / bdf
+    power = dev / "power"
+    power.mkdir(parents=True, exist_ok=True)
+    (dev / "class").write_text(f"{pci_class}\n")
+    (power / "runtime_status").write_text(f"{status}\n")
+    (power / "control").write_text(f"{control}\n")
+    (power / "runtime_enabled").write_text(f"{runtime_enabled}\n")
+    if runtime_usage is not None:
+        (power / "runtime_usage").write_text(f"{runtime_usage}\n")
+    return power
+
+
+def _xml_result(util: int = 0, procs_xml: str = "") -> CommandResult:
+    xml_output = f"""<?xml version="1.0" ?>
+<nvidia_smi_log>
+    <gpu id="00000000:01:00.0">
+        <temperature><gpu_temp>44 C</gpu_temp></temperature>
+        <utilization><gpu_util>{util} %</gpu_util></utilization>
+        <fb_memory_usage><used>1 MiB</used><total>6144 MiB</total></fb_memory_usage>
+        <gpu_power_readings><instant_power_draw>5.0 W</instant_power_draw><current_power_limit>80.0 W</current_power_limit></gpu_power_readings>
+        <processes>{procs_xml}</processes>
+    </gpu>
+</nvidia_smi_log>"""
+    return CommandResult(
+        argv=("nvidia-smi", "-q", "-x"),
+        returncode=0,
+        stdout=xml_output,
+        stderr="",
+        timed_out=False,
+        duration_ms=50,
+    )
+
+
+@pytest.mark.parametrize("state", ["suspended", "suspending", "resuming"])
+def test_gpu_skips_nvidia_smi_when_suspended_or_transitioning(tmp_path, state):
+    """Never invoke nvidia-smi during suspended/suspending/resuming transitions."""
+    _make_sysfs_gpu(tmp_path, status=state, runtime_usage="0")
+    col = GpuCollector(sys_root=tmp_path)
+    with patch("lsg.collectors.gpu.run_command") as mock_cmd:
+        readings = col.collect(now=100.0)
+        mock_cmd.assert_not_called()
+    assert {r.metric for r in readings} == EXPECTED_GPU_METRICS
+    assert all(r.status == ReadingStatus.SUSPENDED for r in readings)
+
+
+def test_gpu_skips_nvidia_smi_when_active_with_zero_runtime_usage(tmp_path):
+    """When runtime PM is auto and runtime_usage == 0, autosuspend is imminent; skip nvidia-smi."""
+    _make_sysfs_gpu(tmp_path, status="active", runtime_usage="0")
+    col = GpuCollector(sys_root=tmp_path)
+    with patch("lsg.collectors.gpu.run_command") as mock_cmd:
+        readings = col.collect(now=100.0)
+        mock_cmd.assert_not_called()
+    assert readings == []
+
+
+def test_gpu_vendor_fallback_prefers_display_class_over_audio_function(tmp_path):
+    """PCI fallback must not treat an active 0x10de audio device (0x040300) as the GPU."""
+    audio = tmp_path / "bus/pci/devices/0000:01:00.0"
+    (audio / "power").mkdir(parents=True)
+    (audio / "vendor").write_text("0x10de\n")
+    (audio / "class").write_text("0x040300\n")
+    (audio / "power/runtime_status").write_text("active\n")
+
+    gpu = tmp_path / "bus/pci/devices/0000:01:00.1"
+    (gpu / "power").mkdir(parents=True)
+    (gpu / "vendor").write_text("0x10de\n")
+    (gpu / "class").write_text("0x030000\n")
+    (gpu / "power/runtime_status").write_text("suspended\n")
+
+    col = GpuCollector(sys_root=tmp_path)
+    assert col.runtime_status() == "suspended"
+
+
+def test_gpu_idle_yield_backoff_lets_active_gpu_sleep_and_resets_on_suspend(tmp_path):
+    """Idle active GPU backs off nvidia-smi (35s -> 70s -> 120s) so RTD3 can sleep, then resets."""
+    power = _make_sysfs_gpu(tmp_path, status="active", runtime_usage="2")
+    col = GpuCollector(sys_root=tmp_path, idle_backoff_sec=35.0, max_idle_backoff_sec=120.0)
+
+    with patch("lsg.collectors.gpu.run_command", return_value=_xml_result(util=0, procs_xml="")) as mock_cmd:
+        # t=0: probes once, sees idle -> starts 35s yield
+        r0 = col.collect(now=0.0)
+        assert len(r0) == 8 and r0[0].status == ReadingStatus.OK
+        assert mock_cmd.call_count == 1
+
+        # t=5, 15, 30: still active, inside 35s yield -> nvidia-smi NOT called
+        assert col.collect(now=5.0) == []
+        assert col.collect(now=15.0) == []
+        assert col.collect(now=30.0) == []
+        assert mock_cmd.call_count == 1
+
+        # t=35: yield expired, still active & idle -> probes once, backs off to 70s
+        r35 = col.collect(now=35.0)
+        assert len(r35) == 8
+        assert mock_cmd.call_count == 2
+
+        # t=100: inside 70s yield (35+70=105) -> skipped
+        assert col.collect(now=100.0) == []
+        assert mock_cmd.call_count == 2
+
+        # t=105: yield expired, still idle -> probes once, backs off to 120s
+        assert len(col.collect(now=105.0)) == 8
+        assert mock_cmd.call_count == 3
+
+        # GPU finally transitions to suspended -> immediately reports SUSPENDED & resets streak
+        (power / "runtime_status").write_text("suspended\n")
+        (power / "runtime_usage").write_text("0\n")
+        r_susp = col.collect(now=110.0)
+        assert all(r.status == ReadingStatus.SUSPENDED for r in r_susp)
+        assert col._idle_streak == 0
+        assert col._idle_yield_until == 0.0
+
+        # GPU wakes later -> probes immediately on next active cycle
+        (power / "runtime_status").write_text("active\n")
+        (power / "runtime_usage").write_text("2\n")
+        assert len(col.collect(now=115.0)) == 8
+        assert mock_cmd.call_count == 4
+
+
+def test_gpu_busy_workload_polls_normally_then_yields_when_idle(tmp_path):
+    """Active GPU with running process or >0% util polls every cycle; backs off once idle."""
+    _make_sysfs_gpu(tmp_path, status="active", runtime_usage="3")
+    col = GpuCollector(sys_root=tmp_path, idle_backoff_sec=35.0)
+    proc_xml = (
+        "<process_info><pid>999</pid><process_name>/usr/bin/ollama</process_name>"
+        "<type>C</type><used_memory>2048 MiB</used_memory></process_info>"
+    )
+
+    with patch("lsg.collectors.gpu.run_command", return_value=_xml_result(util=25, procs_xml=proc_xml)) as mock_cmd:
+        assert len(col.collect(now=0.0)) == 8
+        assert len(col.collect(now=5.0)) == 8
+        assert len(col.collect(now=10.0)) == 8
+        assert mock_cmd.call_count == 3
+
+    # Workload finishes -> next probe sees idle and enters yield window
+    with patch("lsg.collectors.gpu.run_command", return_value=_xml_result(util=0, procs_xml="")) as mock_cmd:
+        assert len(col.collect(now=15.0)) == 8
+        assert col.collect(now=20.0) == []
+        assert col.collect(now=30.0) == []
+        assert mock_cmd.call_count == 1
+
+
+def test_gpu_no_backoff_when_runtime_pm_disabled(tmp_path):
+    """Desktop/fixed GPUs with power/control=on or runtime_enabled=disabled poll normally."""
+    _make_sysfs_gpu(tmp_path, status="active", control="on", runtime_enabled="disabled", runtime_usage="0")
+    col = GpuCollector(sys_root=tmp_path, idle_backoff_sec=35.0)
+
+    with patch("lsg.collectors.gpu.run_command", return_value=_xml_result(util=0, procs_xml="")) as mock_cmd:
+        assert len(col.collect(now=0.0)) == 8
+        assert len(col.collect(now=5.0)) == 8
+        assert len(col.collect(now=10.0)) == 8
+        assert mock_cmd.call_count == 3

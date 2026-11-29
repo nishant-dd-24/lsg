@@ -7,6 +7,14 @@ def test_defaults_load_cleanly(tmp_path):
     cfg = load_config(user_path=tmp_path / "missing.toml")
     assert cfg["protection"]["observe_only"] is True
     assert cfg["thresholds"]["gpu"]["crit_temp_c"] == 86
+    assert cfg["polling"]["gpu_idle_backoff_sec"] == 35
+
+
+def test_gpu_idle_backoff_range_validated(tmp_path):
+    p = tmp_path / "bad_backoff.toml"
+    p.write_text("[polling]\ngpu_idle_backoff_sec = -1\n")
+    with pytest.raises(ConfigError, match="polling.gpu_idle_backoff_sec"):
+        load_config(user_path=p)
 
 
 def test_valid_override(tmp_path):
