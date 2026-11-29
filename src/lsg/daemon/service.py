@@ -70,7 +70,7 @@ def build_rules_from_config(cfg: dict[str, Any]) -> list[ThresholdRule]:
 
 def build_default_collectors(cfg: dict[str, Any]) -> list[Callable[[], list[Reading]]]:
     sys_c = SystemCollector()
-    gpu_c = GpuCollector()
+    gpu_c = GpuCollector(idle_backoff_sec=float(cfg["polling"].get("gpu_idle_backoff_sec", 35)))
     fs_c = FilesystemCollector(cfg["protection"]["watch_mounts"])
     svc_c = ServiceCollector()
     return [sys_c.collect, gpu_c.collect, fs_c.collect, svc_c.collect]

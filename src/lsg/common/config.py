@@ -55,6 +55,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     _check_int_range(cfg, "polling.system_interval_sec", 1, 300)
     _check_int_range(cfg, "polling.gpu_interval_sec", 1, 300)
+    _check_int_range(cfg, "polling.gpu_idle_backoff_sec", 0, 600)
     _check_int_range(cfg, "polling.service_interval_sec", 5, 600)
     _check_int_range(cfg, "polling.filesystem_interval_sec", 10, 3600)
     _check_int_range(cfg, "polling.smart_interval_sec", 60, 86400)

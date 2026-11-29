@@ -6,6 +6,7 @@ level = "INFO" # DEBUG | INFO | WARNING | ERROR
 [polling]
 system_interval_sec = 5
 gpu_interval_sec = 5
+gpu_idle_backoff_sec = 35
 service_interval_sec = 20
 filesystem_interval_sec = 60
 smart_interval_sec = 3600
