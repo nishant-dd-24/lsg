@@ -97,8 +97,8 @@ def test_prune_runs_periodically_in_run_cycle(cfg, tmp_path):
     fast = cfg["polling"]["system_interval_sec"]
     prune_interval = max(1, 3600 // fast)
 
-    old_raw_ts = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
-    old_evt_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    old_raw_ts = (datetime.now(timezone.utc) - timedelta(hours=cfg["storage"]["raw_retention_hours"] + 24)).isoformat()
+    old_evt_ts = (datetime.now(timezone.utc) - timedelta(days=cfg["storage"]["event_retention_days"] + 15)).isoformat()
     st.record_reading(Reading("old.metric", 1, ReadingStatus.OK, "test", ts=old_raw_ts))
     st.record_event("test", "INFO", "expired event", ts=old_evt_ts)
     st.record_event("test", "INFO", "fresh event")

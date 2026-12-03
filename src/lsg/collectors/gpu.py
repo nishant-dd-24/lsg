@@ -77,6 +77,7 @@ class GpuCollector:
         self.max_idle_backoff_sec = max(self.idle_backoff_sec, float(max_idle_backoff_sec))
         self._idle_streak = 0
         self._idle_yield_until = 0.0
+        self.last_runtime_status: str = "unknown"
 
     def _find_gpu_pci_device(self) -> Path | None:
         # Check nvidia driver PCI devices first
@@ -140,11 +141,13 @@ class GpuCollector:
 
     def runtime_status(self) -> str:
         rstat, _, _ = self._read_pci_power()
+        self.last_runtime_status = rstat
         return rstat
 
     def collect(self, now: float | None = None) -> list[Reading]:
         t = time.monotonic() if now is None else now
         rstat, pm_auto, usage = self._read_pci_power()
+        self.last_runtime_status = rstat
 
         if rstat in _SUSPEND_TRANSITION_REASONS:
             if rstat == "suspended":

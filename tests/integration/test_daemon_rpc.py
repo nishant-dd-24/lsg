@@ -293,3 +293,109 @@ def test_query_daemon_handles_missing_and_corrupt_socket(tmp_path):
     stale.write_text("not a socket")
     with patch("lsg.ui.client.default_socket_path", return_value=stale):
         assert query_daemon("status") is None
+
+
+def test_daemon_subscribe_deep_snapshot_and_inspect_pid_rpc(cfg, tmp_path):
+    from lsg.collectors.system import SystemCollector
+
+    proc = tmp_path / "proc"
+    sysf = tmp_path / "sys"
+    proc.mkdir()
+    (proc / "stat").write_text("cpu  100 0 50 850 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0\nctxt 500\nprocs_running 1\n")
+    (proc / "meminfo").write_text("MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    (proc / "loadavg").write_text("0.25 0.25 0.25 1/100 10\n")
+    (proc / "uptime").write_text("500.0 400.0\n")
+    hw = sysf / "class/hwmon/hwmon0"
+    hw.mkdir(parents=True)
+    (hw / "name").write_text("coretemp\n")
+    (hw / "temp1_input").write_text("60000\n")
+    (hw / "temp1_label").write_text("Package id 0\n")
+    (hw / "temp2_input").write_text("58000\n")
+    (hw / "temp2_label").write_text("Core 0\n")
+    cpu0 = sysf / "devices/system/cpu/cpu0"
+    (cpu0 / "topology").mkdir(parents=True)
+    (cpu0 / "topology/core_id").write_text("0\n")
+    (cpu0 / "topology/core_cpus_list").write_text("0-1\n")
+    (cpu0 / "cpufreq").mkdir(parents=True)
+    (cpu0 / "cpufreq/scaling_cur_freq").write_text("2500000\n")
+
+    # Also seed a synthetic process inside tmp proc for inspect_pid RPC
+    pdir = proc / "31337"
+    (pdir / "task/31337").mkdir(parents=True)
+    (pdir / "fd").mkdir(parents=True)
+    fields = ["0"] * 40
+    fields[0] = "S"
+    fields[1] = "1"
+    fields[17] = "1"
+    fields[19] = "999"
+    fields[20] = "2048000"
+    fields[21] = "100"
+    fields[36] = "0"
+    stat_line = "31337 (demo-proc) " + " ".join(fields) + "\n"
+    (pdir / "stat").write_text(stat_line)
+    (pdir / "task/31337/stat").write_text(stat_line)
+    (pdir / "status").write_text("Uid:\t1000\t1000\t1000\t1000\nVmRSS:\t400 kB\n")
+    (pdir / "cmdline").write_bytes(b"demo-proc\x00--serve\x00")
+
+    async def _run():
+        sys_col = SystemCollector(proc_root=proc, sys_root=sysf)
+        st = Storage(db_path=tmp_path / "deep.db")
+        sock = tmp_path / "run" / "lsgd.sock"
+        daemon = LSGDaemon(
+            cfg,
+            storage=st,
+            socket_path=sock,
+            collectors=[sys_col.collect],
+            proc_root=proc,
+        )
+        task = asyncio.create_task(daemon.serve())
+        await asyncio.sleep(0)
+        for _ in range(100):
+            if sock.exists() and stat.S_ISSOCK(sock.stat().st_mode):
+                try:
+                    _, w = await asyncio.open_unix_connection(str(sock))
+                    w.close()
+                    await w.wait_closed()
+                    break
+                except OSError:
+                    pass
+            await asyncio.sleep(0.02)
+
+        try:
+            await asyncio.sleep(0.15)
+            # Tier 0 status has deep=None
+            st0 = await _query(sock, "status")
+            assert st0["tier"] == 0
+            assert st0["deep"] is None
+
+            # Subscribe to Tier 2 hardware -> wakes daemon immediately & populates deep snapshot
+            sub = await _query(sock, "subscribe", {"client_id": "hw-tab", "tier": 2, "scopes": ["hardware"]})
+            assert sub["ok"] is True
+            assert sub["tier"] == 2
+            assert sub["scopes"] == ["hardware"]
+            assert sub["poll_interval_sec"] == 1.0
+
+            await asyncio.sleep(0.15)
+            st2 = await _query(sock, "status")
+            assert st2["tier"] == 2
+            assert st2["deep"] is not None
+            assert st2["deep"]["cores"][0]["kind"] == "P"
+            assert st2["deep"]["cpus"][0]["freq_mhz"] == 2500.0
+            assert st2["deep"]["scheduler"]["procs_running"] == 1
+
+            # inspect_pid RPC works for valid and missing pids
+            insp = await _query(sock, "inspect_pid", {"pid": 31337})
+            assert insp["ok"] is True
+            assert insp["identity"]["comm"] == "demo-proc"
+            assert insp["memory"]["rss_kib"] == 400
+
+            insp_miss = await _query(sock, "inspect_pid", {"pid": 999999})
+            assert insp_miss["ok"] is False
+
+            insp_bad = await _query(sock, "inspect_pid", {"pid": "notanint"})
+            assert insp_bad["ok"] is False
+        finally:
+            daemon._stop_event.set()
+            await task
+
+    asyncio.run(_run())

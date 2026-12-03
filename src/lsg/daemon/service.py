@@ -1,27 +1,32 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from datetime import datetime, timezone
+import inspect
 import json
 import os
+from pathlib import Path
 import signal
 import socket
 import threading
 import time
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from lsg import __version__
 from lsg.collectors.filesystems import FilesystemCollector
 from lsg.collectors.gpu import GpuCollector
 from lsg.collectors.services import ServiceCollector
-from lsg.collectors.system import SystemCollector
+from lsg.collectors.system import SystemCollector, _parse_proc_stat_line, _read_cmdline, inspect_pid
 from lsg.common.logging import configure_logging
 from lsg.common.models import Reading
 from lsg.daemon.notifier import Notifier
 from lsg.daemon.policy import PolicyEngine, Severity, ThresholdRule
 from lsg.recovery.tracker import check_and_update_boot_session, mark_clean_shutdown
 from lsg.storage.db import Storage
+
+_GPU_DEV_PREFIXES = ("/dev/nvidia", "/dev/dri/renderD")
+_LEGACY_UI_CLIENT_ID = "__legacy_ui__"
 
 
 def default_socket_path() -> Path:
@@ -76,6 +81,123 @@ def build_default_collectors(cfg: dict[str, Any]) -> list[Callable[[], list[Read
     return [sys_c.collect, gpu_c.collect, fs_c.collect, svc_c.collect]
 
 
+def _reading_to_dict(reading: Reading) -> dict[str, Any]:
+    return {
+        "metric": reading.metric,
+        "value": reading.value,
+        "status": reading.status.value,
+        "unit": reading.unit,
+        "source": reading.source,
+        "reason": reading.reason,
+        "ts": reading.ts,
+    }
+
+
+def _find_gpu_fd_culprits(proc_root: Path = Path("/proc")) -> list[dict[str, Any]]:
+    """Scan /proc/[pid]/fd/* in pure Python for processes holding NVIDIA/render device FDs."""
+    culprits: list[dict[str, Any]] = []
+    try:
+        pid_dirs = [p for p in proc_root.iterdir() if p.name.isdigit() and p.is_dir()]
+    except OSError:
+        return culprits
+
+    for pdir in pid_dirs:
+        fd_dir = pdir / "fd"
+        try:
+            fd_entries = list(fd_dir.iterdir())
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+
+        devices: set[str] = set()
+        for fd_path in fd_entries:
+            try:
+                target = os.readlink(fd_path)
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                continue
+            if target.startswith(_GPU_DEV_PREFIXES):
+                devices.add(target)
+
+        if not devices:
+            continue
+
+        try:
+            pid = int(pdir.name)
+        except ValueError:
+            continue
+
+        comm = ""
+        try:
+            comm = (pdir / "comm").read_text(errors="replace").strip()
+        except OSError:
+            pass
+        if not comm:
+            try:
+                raw_stat = (pdir / "stat").read_text(errors="replace")
+                parsed = _parse_proc_stat_line(raw_stat)
+                if parsed is not None:
+                    comm = parsed[1]
+            except OSError:
+                pass
+
+        cmdline = _read_cmdline(pdir)
+        culprits.append(
+            {
+                "pid": pid,
+                "comm": comm or "unknown",
+                "cmdline": cmdline[:512] if len(cmdline) > 512 else cmdline,
+                "devices": sorted(devices),
+                "sources": ["proc_fd"],
+            }
+        )
+
+    culprits.sort(key=lambda item: item["pid"])
+    return culprits
+
+
+def _merge_gpu_culprits(
+    fd_culprits: list[dict[str, Any]],
+    gpu_processes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_pid: dict[int, dict[str, Any]] = {}
+    for item in fd_culprits:
+        pid = int(item["pid"])
+        by_pid[pid] = dict(item)
+
+    for proc in gpu_processes:
+        if not isinstance(proc, dict) or "pid" not in proc:
+            continue
+        try:
+            pid = int(proc["pid"])
+        except (TypeError, ValueError):
+            continue
+        name = str(proc.get("name") or "unknown")
+        vram_mib = proc.get("mib")
+        proc_type = proc.get("type")
+        existing = by_pid.get(pid)
+        if existing is None:
+            by_pid[pid] = {
+                "pid": pid,
+                "comm": name,
+                "name": name,
+                "type": proc_type,
+                "vram_mib": vram_mib,
+                "devices": [],
+                "sources": ["nvidia_smi"],
+            }
+        else:
+            existing["name"] = name
+            if proc_type is not None:
+                existing["type"] = proc_type
+            if vram_mib is not None:
+                existing["vram_mib"] = vram_mib
+            if "nvidia_smi" not in existing["sources"]:
+                existing["sources"] = [*existing["sources"], "nvidia_smi"]
+
+    merged = list(by_pid.values())
+    merged.sort(key=lambda item: (-(item.get("vram_mib") or 0), item["pid"]))
+    return merged
+
+
 class LSGDaemon:
     def __init__(
         self,
@@ -83,11 +205,13 @@ class LSGDaemon:
         storage: Storage | None = None,
         socket_path: Path | None = None,
         collectors: list[Callable[[], list[Reading]]] | None = None,
+        proc_root: Path = Path("/proc"),
     ) -> None:
         self.cfg = cfg
         self.logger = configure_logging(cfg["logging"]["level"])
         self.storage = storage or Storage()
         self.socket_path = socket_path or default_socket_path()
+        self.proc_root = proc_root
         self.policy = PolicyEngine(build_rules_from_config(cfg))
         self.notifier = Notifier(
             enabled=cfg["notifications"]["enabled"],
@@ -99,26 +223,111 @@ class LSGDaemon:
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
         self._cycle_count = 0
-        self._cycle_lock = threading.Lock()
-        self._ui_lease_until: float = 0.0
+        self._cycle_lock = threading.RLock()
+        self._snapshot_lock = threading.Lock()
+
+        # 3-tier scoped lease state machine: client_id -> (tier, scopes, expires_at)
+        self._leases: dict[str, tuple[int, frozenset[str], float]] = {}
+        self._lease_ttl_sec: float = 10.0
         self._ui_lease_duration_sec: float = 10.0
         self._ui_fast_interval_sec: float = 1.5
+        self._tier2_fast_interval_sec: float = 1.0
 
-    def touch_ui_lease(self, now: float | None = None) -> None:
-        """Activate or extend the temporary 1.5s fast-poll lease for an open dashboard."""
+        # In-memory live snapshot + 60-sample ring buffer + batched SQLite flush
+        self._latest_readings: dict[str, dict[str, Any]] = {}
+        self._series_ring: dict[str, deque[dict[str, Any]]] = {}
+        self._latest_deep: dict[str, Any] | None = None
+        self._pending_db_readings: list[Reading] = []
+        self._last_db_flush_ts: float = 0.0
+        self._db_flush_interval_sec: float = float(cfg["polling"].get("db_flush_interval_sec", 30))
+
+        # GPU D3cold wake attribution state
+        self._prev_gpu_runtime_status: str | None = None
+        self._gpu_active_since_ts: float | None = None
+        self._gpu_active_started_at: str | None = None
+
+    @property
+    def _ui_lease_until(self) -> float:
+        """Backward-compatible expiry timestamp across active Tier >= 1 leases."""
+        return max((exp for tier, _, exp in self._leases.values() if tier >= 1), default=0.0)
+
+    def _prune_expired_leases(self, now_t: float) -> None:
+        expired = [cid for cid, (_, _, exp) in self._leases.items() if now_t >= exp]
+        for cid in expired:
+            del self._leases[cid]
+
+    def effective_tier(self, now: float | None = None) -> int:
         now_t = time.monotonic() if now is None else now
-        was_active = now_t < self._ui_lease_until
-        self._ui_lease_until = now_t + self._ui_lease_duration_sec
-        if not was_active:
+        return max((tier for tier, _, exp in self._leases.values() if now_t < exp), default=0)
+
+    def effective_scopes(self, now: float | None = None) -> frozenset[str]:
+        now_t = time.monotonic() if now is None else now
+        scopes: set[str] = set()
+        for tier, client_scopes, exp in self._leases.values():
+            if now_t < exp and tier >= 2:
+                scopes.update(client_scopes)
+        return frozenset(scopes)
+
+    def subscribe(
+        self,
+        client_id: str,
+        tier: int = 1,
+        scopes: Sequence[str] = (),
+        ttl_sec: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Register or refresh a per-client scoped telemetry lease."""
+        if isinstance(tier, bool) or not isinstance(tier, int) or tier not in (0, 1, 2):
+            raise ValueError("tier must be 0, 1, or 2")
+        cid = str(client_id).strip()
+        if not cid:
+            raise ValueError("client_id must be a non-empty string")
+
+        ttl = self._lease_ttl_sec if ttl_sec is None else max(0.1, min(float(ttl_sec), 60.0))
+        now_t = time.monotonic() if now is None else now
+
+        prev_tier = self.effective_tier(now=now_t)
+        prev_scopes = self.effective_scopes(now=now_t)
+        self._prune_expired_leases(now_t)
+
+        if tier == 0:
+            self._leases.pop(cid, None)
+        else:
+            clean_scopes = frozenset(str(s) for s in scopes if str(s)) if tier >= 2 else frozenset()
+            self._leases[cid] = (tier, clean_scopes, now_t + ttl)
+
+        eff_tier = self.effective_tier(now=now_t)
+        eff_scopes = self.effective_scopes(now=now_t)
+        if eff_tier > prev_tier or (eff_tier >= 2 and not eff_scopes.issubset(prev_scopes)):
             self._wake_event.set()
 
+        return {
+            "ok": True,
+            "tier": eff_tier,
+            "scopes": sorted(eff_scopes),
+            "ttl_sec": ttl,
+            "poll_interval_sec": self.effective_interval_sec(now=now_t),
+        }
+
+    def touch_ui_lease(self, now: float | None = None) -> None:
+        """Activate or extend the backward-compatible Tier 1 fast-poll lease."""
+        self.subscribe(
+            client_id=_LEGACY_UI_CLIENT_ID,
+            tier=1,
+            scopes=(),
+            ttl_sec=self._ui_lease_duration_sec,
+            now=now,
+        )
+
     def has_active_ui_lease(self, now: float | None = None) -> bool:
-        now_t = time.monotonic() if now is None else now
-        return now_t < self._ui_lease_until
+        return self.effective_tier(now=now) >= 1
 
     def effective_interval_sec(self, now: float | None = None) -> float:
         base = float(self.cfg["polling"]["system_interval_sec"])
-        if self.has_active_ui_lease(now=now):
+        tier = self.effective_tier(now=now)
+        if tier >= 2:
+            return min(base, self._tier2_fast_interval_sec)
+        if tier == 1:
             return min(base, self._ui_fast_interval_sec)
         return base
 
@@ -132,12 +341,147 @@ class LSGDaemon:
         # Bootstrap on cycle 1, then run every interval_cycles cycles
         return (self._cycle_count - 1) % interval_cycles == 0
 
-    def run_cycle(self) -> list[Reading]:
+    def flush_storage(self, now: float | None = None) -> int:
+        """Flush buffered readings and daemon state metadata to SQLite."""
+        now_t = time.monotonic() if now is None else now
+        with self._cycle_lock:
+            pending = self._pending_db_readings
+            self._pending_db_readings = []
+            count = len(pending)
+            if pending:
+                self.storage.record_readings(pending)
+            self.storage.set_state(
+                "daemon",
+                {
+                    "version": __version__,
+                    "paused": self.paused,
+                    "started_at": self.started_at,
+                    "last_cycle": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            self._last_db_flush_ts = now_t
+            return count
+
+    def _get_series(self, metric: str, limit: int) -> list[dict[str, Any]]:
+        with self._snapshot_lock:
+            ring = self._series_ring.get(metric)
+            ring_list = list(ring) if ring else []
+
+        if ring_list:
+            if limit <= len(ring_list):
+                return ring_list[-limit:]
+            db_rows = self.storage.recent_series(metric, limit=limit)
+            if not db_rows:
+                return ring_list[-limit:]
+            first_ring_ts = ring_list[0]["ts"]
+            older_db = [row for row in db_rows if row["ts"] < first_ring_ts]
+            return (older_db + ring_list)[-limit:]
+
+        return self.storage.recent_series(metric, limit=limit)
+
+    def _get_series_batch(self, metrics: Sequence[str], limit: int) -> dict[str, list[dict[str, Any]]]:
+        return {m: self._get_series(m, limit=limit) for m in metrics}
+
+    def _track_gpu_power_transition(
+        self,
+        gpu_rstat: str | None,
+        collected: list[Reading],
+        now_mono: float,
+    ) -> bool:
+        """Record gpu_wake / gpu_sleep attribution events on D3cold transitions.
+
+        Returns True if a wake or sleep transition occurred.
+        """
+        if gpu_rstat is None or gpu_rstat == "unknown":
+            for r in collected:
+                if r.metric == "gpu.runtime_status" and isinstance(r.value, str):
+                    gpu_rstat = r.value.strip().lower()
+                    break
+
+        if gpu_rstat not in ("suspended", "active"):
+            return False
+
+        prev = self._prev_gpu_runtime_status
+        now_iso = datetime.now(timezone.utc).isoformat()
+        transitioned = False
+
+        if prev is None:
+            self._prev_gpu_runtime_status = gpu_rstat
+            if gpu_rstat == "active":
+                self._gpu_active_since_ts = now_mono
+                self._gpu_active_started_at = now_iso
+            return False
+
+        if prev == "suspended" and gpu_rstat == "active":
+            self._gpu_active_since_ts = now_mono
+            self._gpu_active_started_at = now_iso
+            fd_culprits = _find_gpu_fd_culprits(self.proc_root)
+            gpu_procs: list[dict[str, Any]] = []
+            for r in collected:
+                if r.metric == "gpu.processes" and isinstance(r.value, list):
+                    gpu_procs = r.value
+                    break
+            culprits = _merge_gpu_culprits(fd_culprits, gpu_procs)
+            culprit_desc = ", ".join(
+                f"{c.get('comm') or c.get('name') or '?'}({c['pid']})"
+                for c in culprits[:5]
+            )
+            msg = (
+                f"dGPU woke from D3cold (suspended -> active); culprits: {culprit_desc}"
+                if culprit_desc
+                else "dGPU woke from D3cold (suspended -> active); no culprit fd/process captured"
+            )
+            self.storage.record_event(
+                category="gpu_wake",
+                severity="INFO",
+                metric="gpu.runtime_status",
+                message=msg,
+                data={"culprits": culprits, "started_at": now_iso},
+            )
+            self._prev_gpu_runtime_status = "active"
+            transitioned = True
+
+        elif prev == "active" and gpu_rstat == "suspended":
+            active_duration_sec = (
+                round(max(0.0, now_mono - self._gpu_active_since_ts), 2)
+                if self._gpu_active_since_ts is not None
+                else None
+            )
+            msg = (
+                f"dGPU returned to D3cold (active -> suspended after {active_duration_sec}s)"
+                if active_duration_sec is not None
+                else "dGPU returned to D3cold (active -> suspended)"
+            )
+            self.storage.record_event(
+                category="gpu_sleep",
+                severity="INFO",
+                metric="gpu.runtime_status",
+                message=msg,
+                data={
+                    "active_duration_sec": active_duration_sec,
+                    "started_at": self._gpu_active_started_at,
+                    "ended_at": now_iso,
+                },
+            )
+            self._gpu_active_since_ts = None
+            self._gpu_active_started_at = None
+            self._prev_gpu_runtime_status = "suspended"
+            transitioned = True
+
+        return transitioned
+
+    def run_cycle(self, now: float | None = None) -> list[Reading]:
         with self._cycle_lock:
             if self.paused:
                 return []
+            now_t = time.monotonic() if now is None else now
             self._cycle_count += 1
             collected: list[Reading] = []
+            cur_tier = self.effective_tier(now=now_t)
+            cur_scopes = self.effective_scopes(now=now_t)
+            deep_snapshot: dict[str, Any] | None = None
+            force_flush = self._cycle_count == 1
+            gpu_rstat: str | None = None
 
             for fn in self.collectors:
                 obj = fn.__self__ if hasattr(fn, "__self__") else None
@@ -145,23 +489,41 @@ class LSGDaemon:
                 if obj is not None:
                     if isinstance(obj, GpuCollector) and not self._should_run_tier("gpu_interval_sec"):
                         skip = True
+                        gpu_rstat = obj.runtime_status()
                     elif isinstance(obj, FilesystemCollector) and not self._should_run_tier("filesystem_interval_sec"):
                         skip = True
                     elif isinstance(obj, ServiceCollector) and not self._should_run_tier("service_interval_sec"):
                         skip = True
                 if skip:
                     continue
+
                 try:
-                    readings = fn()
+                    if isinstance(obj, SystemCollector):
+                        params = inspect.signature(fn).parameters
+                        if "tier" in params:
+                            readings = fn(tier=cur_tier, scopes=cur_scopes)
+                        else:
+                            readings = fn()
+                    else:
+                        readings = fn()
                 except Exception as exc:
                     self.logger.error("collector_failed", extra={"lsg_extra": {"error": str(exc)}})
                     continue
-                if readings:
-                    self.storage.record_readings(readings)
+
+                if isinstance(obj, GpuCollector):
+                    gpu_rstat = obj.last_runtime_status
+
+                if isinstance(obj, SystemCollector) and cur_tier >= 1 and hasattr(obj, "collect_deep"):
+                    try:
+                        deep_snapshot = obj.collect_deep(tier=cur_tier, scopes=cur_scopes, now=now_t)
+                    except Exception as exc:
+                        self.logger.error("deep_collector_failed", extra={"lsg_extra": {"error": str(exc)}})
+
                 for r in readings:
                     collected.append(r)
                     dec = self.policy.evaluate(r)
                     if dec and dec.changed:
+                        force_flush = True
                         self.storage.record_event(
                             category="threshold",
                             severity=dec.new_state.value,
@@ -176,24 +538,43 @@ class LSGDaemon:
                                 f"Current reading: {r.value}{r.unit}",
                                 urgency=urg,
                             )
-            self.storage.set_state(
-                "daemon",
-                {
-                    "version": __version__,
-                    "paused": self.paused,
-                    "started_at": self.started_at,
-                    "last_cycle": datetime.now(timezone.utc).isoformat(),
-                },
-            )
 
-            # Periodic retention pruning (roughly hourly)
-            fast = self.effective_interval_sec()
+            if self._track_gpu_power_transition(gpu_rstat, collected, now_t):
+                force_flush = True
+
+            # Update in-memory RAM snapshot & 60-sample ring buffer
+            with self._snapshot_lock:
+                for r in collected:
+                    self._latest_readings[r.metric] = _reading_to_dict(r)
+                    ring = self._series_ring.get(r.metric)
+                    if ring is None:
+                        ring = deque(maxlen=60)
+                        self._series_ring[r.metric] = ring
+                    ring.append({"ts": r.ts, "value": r.value, "status": r.status.value})
+                self._latest_deep = deep_snapshot if cur_tier >= 1 else None
+
+            if collected:
+                self._pending_db_readings.extend(collected)
+
+            # Flush SQLite only on bootstrap, transitions, shutdown, or elapsed flush interval
+            if force_flush or (now_t - self._last_db_flush_ts) >= self._db_flush_interval_sec:
+                self.flush_storage(now=now_t)
+
+            # Periodic rollup & retention pruning (roughly hourly)
+            fast = self.effective_interval_sec(now=now_t)
             prune_interval = max(1, round(3600.0 / fast))
             if self._cycle_count > 0 and self._cycle_count % prune_interval == 0:
                 try:
+                    self.flush_storage(now=now_t)
+                    self.storage.rollup_metrics(resolution_sec=60)
+                    self.storage.rollup_metrics(resolution_sec=300)
+                    st_cfg = self.cfg["storage"]
                     raw_pruned, evt_pruned = self.storage.prune(
-                        raw_retention_hours=self.cfg["storage"]["raw_retention_hours"],
-                        event_retention_days=self.cfg["storage"]["event_retention_days"],
+                        raw_retention_hours=st_cfg["raw_retention_hours"],
+                        event_retention_days=st_cfg["event_retention_days"],
+                        rollup_1m_retention_days=st_cfg.get("rollup_1m_retention_days", 7),
+                        rollup_5m_retention_days=st_cfg.get("rollup_5m_retention_days", 90),
+                        process_retention_days=st_cfg.get("process_retention_days", 90),
                     )
                     if raw_pruned or evt_pruned:
                         self.logger.info("prune_completed", extra={"lsg_extra": {"raw": raw_pruned, "events": evt_pruned}})
@@ -224,6 +605,30 @@ class LSGDaemon:
                 self.paused = False
                 self.storage.record_event("daemon", "INFO", "Monitoring resumed via control socket")
                 resp = {"ok": True, "paused": False}
+            elif cmd == "subscribe":
+                client_id = req.get("client_id")
+                if not isinstance(client_id, str) or not client_id.strip():
+                    raise ValueError("subscribe requires non-empty 'client_id'")
+                tier = req.get("tier", 1)
+                scopes = req.get("scopes", [])
+                if not isinstance(scopes, list):
+                    raise ValueError("subscribe 'scopes' must be a list")
+                ttl_raw = req.get("ttl_sec")
+                resp = self.subscribe(
+                    client_id=client_id,
+                    tier=tier,
+                    scopes=[str(s) for s in scopes],
+                    ttl_sec=float(ttl_raw) if ttl_raw is not None else None,
+                )
+            elif cmd == "inspect_pid":
+                raw_pid = req.get("pid")
+                if isinstance(raw_pid, bool) or raw_pid is None:
+                    raise ValueError("inspect_pid requires integer 'pid'")
+                try:
+                    pid = int(raw_pid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("inspect_pid requires integer 'pid'") from exc
+                resp = await asyncio.to_thread(inspect_pid, pid, self.proc_root)
             elif cmd == "events":
                 limit = max(1, min(int(req.get("limit", 30)), 1000))
                 resp = {"ok": True, "events": self.storage.recent_events(limit=limit)}
@@ -235,14 +640,19 @@ class LSGDaemon:
                 metric = req.get("metric")
                 if isinstance(metrics, list):
                     clean_metrics = [str(m) for m in metrics[:20]]
-                    resp = {"ok": True, "series": self.storage.recent_series_batch(clean_metrics, limit=limit)}
+                    resp = {"ok": True, "series": self._get_series_batch(clean_metrics, limit=limit)}
                 elif isinstance(metric, str) and metric:
-                    resp = {"ok": True, "metric": metric, "series": self.storage.recent_series(metric, limit=limit)}
+                    resp = {"ok": True, "metric": metric, "series": self._get_series(metric, limit=limit)}
                 else:
                     raise ValueError("series requires 'metric' or 'metrics'")
             else:
                 if req.get("ui_active") is True:
                     self.touch_ui_lease()
+                with self._snapshot_lock:
+                    readings_snap = dict(self._latest_readings)
+                    deep_snap = self._latest_deep
+                if not readings_snap:
+                    readings_snap = self.storage.latest_readings()
                 resp = {
                     "ok": True,
                     "version": __version__,
@@ -250,7 +660,10 @@ class LSGDaemon:
                     "started_at": self.started_at,
                     "observe_only": self.cfg["protection"]["observe_only"],
                     "poll_interval_sec": self.effective_interval_sec(),
-                    "readings": self.storage.latest_readings(),
+                    "tier": self.effective_tier(),
+                    "scopes": sorted(self.effective_scopes()),
+                    "readings": readings_snap,
+                    "deep": deep_snap,
                     "recovery_report": self.storage.get_state("last_recovery_report"),
                 }
             writer.write((json.dumps(resp) + "\n").encode())
@@ -310,9 +723,9 @@ class LSGDaemon:
         self.logger.info("daemon_started", extra={"lsg_extra": {"socket": str(self.socket_path)}})
         try:
             while not self._stop_event.is_set():
+                self._wake_event.clear()
                 await asyncio.to_thread(self.run_cycle)
                 await asyncio.to_thread(self.notifier.flush)
-                self._wake_event.clear()
                 wait_timeout = self.effective_interval_sec()
                 stop_task = asyncio.create_task(self._stop_event.wait())
                 wake_task = asyncio.create_task(self._wake_event.wait())
@@ -337,6 +750,7 @@ class LSGDaemon:
             finally:
                 self.socket_path.unlink(missing_ok=True)
                 try:
+                    self.flush_storage()
                     mark_clean_shutdown(self.storage)
                     self.storage.record_event("daemon", "INFO", "LSG daemon stopped cleanly")
                 finally:
