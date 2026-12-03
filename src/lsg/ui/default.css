@@ -518,3 +518,118 @@ button.lsg-proc-row.active {
     border-radius: 8px;
     padding: 9px 11px;
 }
+
+/* Inspector History (90d) Mode & Lifecycle Drawer */
+.lsg-mode-switch {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 8px;
+    padding: 3px;
+}
+
+button.lsg-mode-btn {
+    background-color: transparent;
+    background-image: none;
+    color: #8B92A3;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 14px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+
+button.lsg-mode-btn:hover {
+    color: #ECEEF2;
+    background-color: #181A23;
+}
+
+button.lsg-mode-btn.active {
+    background-color: #5A1A26;
+    color: #ECEEF2;
+    border-color: #8C2434;
+}
+
+.lsg-banner-info {
+    background-color: #1A1714;
+    border: 1px solid #4D3A1F;
+    border-left: 3px solid #E0A458;
+    border-radius: 8px;
+    padding: 9px 12px;
+}
+
+dropdown.lsg-dropdown button {
+    background-color: #12141A;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 11px;
+    box-shadow: none;
+}
+
+dropdown.lsg-dropdown button:hover {
+    border-color: #5A1A26;
+}
+
+button.lsg-hist-row {
+    background-color: #12141A;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    padding: 7px 10px;
+    box-shadow: none;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+button.lsg-hist-row:hover {
+    background-color: #181A23;
+    border-color: #5A1A26;
+}
+
+button.lsg-hist-row.active {
+    background-color: #1E151B;
+    border-color: #8C2434;
+    border-left: 3px solid #8C2434;
+}
+
+button.lsg-lineage-pill {
+    background-color: #161820;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: none;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+button.lsg-lineage-pill:hover {
+    background-color: #2A131A;
+    border-color: #8C2434;
+}
+
+.lsg-exit-ok {
+    background-color: #13251E;
+    color: #6EC89B;
+    border-color: #244738;
+}
+
+.lsg-exit-warn {
+    background-color: #271E12;
+    color: #E0A458;
+    border-color: #4D3A1F;
+}
+
+.lsg-exit-crit {
+    background-color: #2A1419;
+    color: #E04F5F;
+    border-color: #57232C;
+}
