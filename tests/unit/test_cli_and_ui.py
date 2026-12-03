@@ -225,6 +225,22 @@ def test_cli_socket_flag_and_subcommands(tmp_path, monkeypatch, capsys):
     assert watch_calls[0][0] == "subscribe" and watch_calls[0][1]["tier"] == 2
     assert watch_calls[-1][0] == "subscribe" and watch_calls[-1][1]["tier"] == 0
 
+    # 6. lsg watch handles KeyboardInterrupt (SIGINT) cleanly & unsubscribes tier 0
+    sigint_calls = []
+
+    def fake_watch_sigint(cmd, extra=None, **_kw):
+        sigint_calls.append((cmd, extra))
+        if cmd == "subscribe":
+            return {"ok": True, "tier": extra["tier"], "scopes": extra.get("scopes", [])}
+        if cmd == "status":
+            raise KeyboardInterrupt
+        return None
+
+    with patch("lsg.cli.query_daemon", side_effect=fake_watch_sigint):
+        assert cli.main(["watch", "--tier", "1"]) == 0
+    assert sigint_calls[0][0] == "subscribe" and sigint_calls[0][1]["tier"] == 1
+    assert sigint_calls[-1][0] == "subscribe" and sigint_calls[-1][1]["tier"] == 0
+
 
 def test_ui_modules_import_without_pygi_warnings():
     """Verify GTK4 dashboard/charts/widgets/pages/inspector and GTK3 tray import with zero warnings."""
