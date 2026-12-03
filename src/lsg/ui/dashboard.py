@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import sys
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import gi
 
@@ -15,13 +16,14 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gdk, GLib, Gtk
 
 from lsg import __version__
+from lsg.common.client import query_daemon
 from lsg.common.config import ConfigError, load_config
 from lsg.common.logging import configure_logging
 from lsg.common.paths import user_css_file
 from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
-from lsg.ui.client import query_daemon
+from lsg.ui.inspector import InspectorPage
 from lsg.ui.pages import (
     EventsPage,
     HardwarePage,
@@ -52,6 +54,7 @@ CHART_METRICS = [
 NAV_ITEMS = [
     ("overview", "Overview", "computer-symbolic"),
     ("hardware", "Hardware", "video-display-symbolic"),
+    ("inspector", "Inspector", "utilities-system-monitor-symbolic"),
     ("protection", "Protection", "security-high-symbolic"),
     ("workloads", "Workloads", "system-run-symbolic"),
     ("recovery", "Recovery", "document-open-recent-symbolic"),
@@ -60,11 +63,22 @@ NAV_ITEMS = [
 ]
 
 
+def subscription_for_page(page_key: str | None) -> tuple[int, list[str]]:
+    """Map active dashboard tab key to daemon subscribe (tier, scopes)."""
+    if page_key == "hardware":
+        return 2, ["hardware"]
+    if page_key == "inspector":
+        return 2, ["hardware", "tasks"]
+    return 1, []
+
+
 class LsgDashboardApp(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id="dev.nishant.LSG")
         self.win: Gtk.ApplicationWindow | None = None
         self.cfg = load_config()
+        self._client_id: str = str(uuid.uuid4())
+        self._active_page: str = "overview"
         self.stack: Gtk.Stack | None = None
         self._nav_buttons: dict[str, Gtk.Button] = {}
         self.status_dot: Gtk.Box | None = None
@@ -72,19 +86,91 @@ class LsgDashboardApp(Gtk.Application):
         self.btn_pause: Gtk.Button | None = None
         self._busy = False
         self._timer_id: int | None = None
+        self._timer_interval_ms: int | None = None
+        self._heartbeat_id: int | None = None
         self._toast_until: float = 0.0
 
         self.page_overview: OverviewPage | None = None
         self.page_hardware: HardwarePage | None = None
+        self.page_inspector: InspectorPage | None = None
         self.page_protection: ProtectionPage | None = None
         self.page_workloads: WorkloadsPage | None = None
         self.page_recovery: RecoveryPage | None = None
         self.page_events: EventsPage | None = None
         self.page_settings: SettingsPage | None = None
 
+    def _current_subscription(self) -> tuple[int, list[str]]:
+        return subscription_for_page(self._active_page)
+
+    def _is_window_visible(self, win: Any | None = None) -> bool:
+        target = win if win is not None else self.win
+        if target is None or not target.get_visible():
+            return False
+        if isinstance(target, Gtk.Window):
+            if hasattr(target, "is_suspended") and target.is_suspended() is True:
+                return False
+            surface = target.get_surface()
+            if surface is not None and isinstance(surface, Gdk.Toplevel):
+                if bool(surface.get_state() & Gdk.ToplevelState.MINIMIZED):
+                    return False
+        return True
+
     def _ensure_timer(self) -> None:
-        if self._timer_id is None:
-            self._timer_id = GLib.timeout_add(1500, self._periodic)
+        tier, _ = self._current_subscription()
+        desired_ms = 1000 if tier >= 2 else 1500
+        if self._timer_id is None or self._timer_interval_ms != desired_ms:
+            if self._timer_id is not None:
+                GLib.source_remove(self._timer_id)
+                self._timer_id = None
+            self._timer_interval_ms = desired_ms
+            self._timer_id = GLib.timeout_add(desired_ms, self._periodic)
+        if self._heartbeat_id is None:
+            self._heartbeat_id = GLib.timeout_add_seconds(5, self._send_heartbeat)
+
+    def _stop_timers(self) -> None:
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+            self._timer_interval_ms = None
+        if self._heartbeat_id is not None:
+            GLib.source_remove(self._heartbeat_id)
+            self._heartbeat_id = None
+
+    def _send_subscribe_async(
+        self,
+        tier: int,
+        scopes: Sequence[str] = (),
+        refresh_after: bool = False,
+        wait_briefly: bool = False,
+    ) -> None:
+        payload = {
+            "client_id": self._client_id,
+            "tier": int(tier),
+            "scopes": list(scopes) if int(tier) >= 2 else [],
+        }
+
+        def worker() -> None:
+            query_daemon("subscribe", payload, timeout=0.5 if tier == 0 else 2.0)
+            if refresh_after and tier > 0:
+                GLib.idle_add(self._trigger_refresh_if_visible)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        if wait_briefly:
+            t.join(timeout=0.15)
+
+    def _trigger_refresh_if_visible(self) -> bool:
+        if self._is_window_visible():
+            self.trigger_refresh()
+        return False
+
+    def _send_heartbeat(self) -> bool:
+        if self._is_window_visible():
+            tier, scopes = self._current_subscription()
+            self._send_subscribe_async(tier, scopes, refresh_after=False)
+            return True
+        self._heartbeat_id = None
+        return False
 
     def _load_css(self) -> None:
         display = Gdk.Display.get_default()
@@ -179,6 +265,7 @@ class LsgDashboardApp(Gtk.Application):
         return sidebar
 
     def _select_page(self, key: str) -> None:
+        self._active_page = key
         if self.stack:
             self.stack.set_visible_child_name(key)
         for k, btn in self._nav_buttons.items():
@@ -186,10 +273,16 @@ class LsgDashboardApp(Gtk.Application):
                 btn.add_css_class("active")
             else:
                 btn.remove_css_class("active")
+        tier, scopes = self._current_subscription()
+        if self._is_window_visible():
+            self._ensure_timer()
+            self._send_subscribe_async(tier, scopes, refresh_after=True)
 
     def do_activate(self) -> None:
         if self.win:
             self.win.present()
+            tier, scopes = self._current_subscription()
+            self._send_subscribe_async(tier, scopes, refresh_after=False)
             self._ensure_timer()
             self.trigger_refresh()
             return
@@ -230,6 +323,7 @@ class LsgDashboardApp(Gtk.Application):
 
         self.page_overview = OverviewPage(self.cfg)
         self.page_hardware = HardwarePage(self.cfg)
+        self.page_inspector = InspectorPage()
         self.page_protection = ProtectionPage()
         self.page_workloads = WorkloadsPage(self._run_action, unload_ollama_model, signal_process)
         self.page_recovery = RecoveryPage()
@@ -239,6 +333,7 @@ class LsgDashboardApp(Gtk.Application):
         page_map: list[tuple[str, str, Gtk.Widget]] = [
             ("overview", "Overview", self.page_overview.root),
             ("hardware", "Hardware", self.page_hardware.root),
+            ("inspector", "Inspector", self.page_inspector.root),
             ("protection", "Protection", self.page_protection.root),
             ("workloads", "Workloads", self.page_workloads.root),
             ("recovery", "Recovery", self.page_recovery.root),
@@ -282,29 +377,39 @@ class LsgDashboardApp(Gtk.Application):
         outer.append(right)
         self.win.set_child(outer)
         self.win.connect("notify::visible", self._on_visibility_changed)
+        if self.win.find_property("suspended") is not None:
+            self.win.connect("notify::suspended", self._on_visibility_changed)
+        self.win.connect("realize", self._on_window_realized)
         self.win.connect("close-request", self._on_close_request)
         self.win.present()
 
-        self.trigger_refresh()
+        tier, scopes = self._current_subscription()
+        self._send_subscribe_async(tier, scopes, refresh_after=False)
         self._ensure_timer()
+        self.trigger_refresh()
+
+    def _on_window_realized(self, win: Gtk.ApplicationWindow) -> None:
+        surface = win.get_surface()
+        if surface is not None and surface.find_property("state") is not None:
+            surface.connect("notify::state", lambda *_: self._on_visibility_changed(win, None))
 
     def _on_close_request(self, _win: Gtk.ApplicationWindow) -> bool:
-        if self._timer_id is not None:
-            GLib.source_remove(self._timer_id)
-            self._timer_id = None
+        self._stop_timers()
         self._pause_animations()
+        self._send_subscribe_async(0, (), refresh_after=False, wait_briefly=True)
         self.win = None
         return False
 
-    def _on_visibility_changed(self, win: Gtk.ApplicationWindow, _pspec: Any) -> None:
-        if win.get_visible():
+    def _on_visibility_changed(self, win: Any, _pspec: Any = None) -> None:
+        if self._is_window_visible(win):
+            tier, scopes = self._current_subscription()
+            self._send_subscribe_async(tier, scopes, refresh_after=False)
             self._ensure_timer()
             self.trigger_refresh()
         else:
-            if self._timer_id is not None:
-                GLib.source_remove(self._timer_id)
-                self._timer_id = None
+            self._stop_timers()
             self._pause_animations()
+            self._send_subscribe_async(0, (), refresh_after=False)
 
     def _pause_animations(self) -> None:
         if self.page_overview:
@@ -319,17 +424,14 @@ class LsgDashboardApp(Gtk.Application):
             ):
                 w.cancel_animation()
         if self.page_hardware:
-            for ch in (self.page_hardware.chart_cpu, self.page_hardware.chart_gpu, self.page_hardware.chart_mem):
-                ch.cancel_animation()
-            for _, _, bar, _ in self.page_hardware._fs_widgets.values():
-                if hasattr(bar, "cancel_animation"):
-                    bar.cancel_animation()
+            self.page_hardware.cancel_animations()
 
     def _periodic(self) -> bool:
-        if self.win and self.win.get_visible():
+        if self._is_window_visible():
             self.trigger_refresh()
             return True
         self._timer_id = None
+        self._timer_interval_ms = None
         return False
 
     def _on_config_saved(self, new_cfg: dict[str, Any], toast: str) -> None:
@@ -390,32 +492,43 @@ class LsgDashboardApp(Gtk.Application):
 
         def worker() -> None:
             try:
-                live = query_daemon("status", {"ui_active": True})
+                live = query_daemon("status")
                 if live:
                     daemon_up = True
                     paused = bool(live.get("paused", False))
                     readings = live.get("readings", {})
+                    deep = live.get("deep")
+                    tier = live.get("tier", 0)
+                    scopes = live.get("scopes", [])
                     recovery = live.get("recovery_report")
-                    ev_resp = query_daemon("events", {"limit": 80}) or {}
+                    ev_resp = query_daemon("events", {"limit": 100}) or {}
                     events = ev_resp.get("events", [])
-                    sr_resp = query_daemon("series", {"metrics": CHART_METRICS, "limit": 60, "ui_active": True}) or {}
+                    sr_resp = query_daemon("series", {"metrics": CHART_METRICS, "limit": 60}) or {}
                     series = sr_resp.get("series", {})
                 else:
                     daemon_up = False
                     paused = False
+                    deep = None
+                    tier = 0
+                    scopes = []
                     with Storage() as st:
                         readings = st.latest_readings()
-                        events = st.recent_events(limit=80)
+                        events = st.recent_events(limit=100)
                         recovery = st.get_state("last_recovery_report")
                         series = st.recent_series_batch(CHART_METRICS, limit=60)
+                gpu_wake_events = [ev for ev in events if ev.get("category") == "gpu_wake"]
                 audit = run_protection_audit()
                 workloads = snapshot_workloads()
                 data: dict[str, Any] = {
                     "daemon_up": daemon_up,
                     "paused": paused,
+                    "tier": tier,
+                    "scopes": scopes,
                     "readings": readings,
+                    "deep": deep,
                     "series": series,
                     "events": events,
+                    "gpu_wake_events": gpu_wake_events,
                     "recovery": recovery,
                     "audit": audit,
                     "workloads": workloads,
@@ -455,6 +568,8 @@ class LsgDashboardApp(Gtk.Application):
             self.page_overview.update(data, self.cfg)
         if self.page_hardware:
             self.page_hardware.update(data, self.cfg)
+        if self.page_inspector:
+            self.page_inspector.update(data)
         if self.page_protection:
             self.page_protection.update(data)
         if self.page_workloads:
