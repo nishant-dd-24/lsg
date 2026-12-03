@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shutil
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -7,6 +9,11 @@ from dataclasses import dataclass
 from lsg.common.runner import run_command
 
 VALID_URGENCIES = {"low", "normal", "critical"}
+
+
+def _desktop_notifications_available() -> bool:
+    """Return True only when notify-send and a D-Bus user session bus exist."""
+    return shutil.which("notify-send") is not None and bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
 
 
 @dataclass(frozen=True)
@@ -24,7 +31,7 @@ class Notifier:
         self._queue: deque[PendingNotice] = deque(maxlen=25)
 
     def send(self, title: str, body: str, urgency: str = "normal") -> bool:
-        if not self.enabled or self.dry_run:
+        if not self.enabled or self.dry_run or not _desktop_notifications_available():
             return False
         urg = urgency if urgency in VALID_URGENCIES else "normal"
         res = run_command(
@@ -38,6 +45,8 @@ class Notifier:
         return True
 
     def flush(self) -> int:
+        if not self.enabled or self.dry_run or not _desktop_notifications_available():
+            return 0
         sent = 0
         while True:
             with self._lock:
