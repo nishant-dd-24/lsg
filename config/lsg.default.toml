@@ -5,6 +5,7 @@ level = "INFO" # DEBUG | INFO | WARNING | ERROR
 
 [polling]
 system_interval_sec = 5
+db_flush_interval_sec = 30
 gpu_interval_sec = 5
 gpu_idle_backoff_sec = 35
 service_interval_sec = 20
@@ -50,4 +51,7 @@ docker_allowlist = []
 [storage]
 raw_retention_hours = 24
 rollup_retention_days = 14
-event_retention_days = 30
+rollup_1m_retention_days = 7
+rollup_5m_retention_days = 90
+process_retention_days = 90
+event_retention_days = 90

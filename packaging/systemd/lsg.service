@@ -8,6 +8,8 @@ ExecStart=%h/Code/Python/lsg/.venv/bin/lsg daemon
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10
+Nice=10
+IOSchedulingClass=idle
 
 [Install]
 WantedBy=default.target

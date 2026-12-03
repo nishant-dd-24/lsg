@@ -54,6 +54,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError(f"Key 'logging.level' must be one of {sorted(VALID_LOG_LEVELS)} (got {level!r})")
 
     _check_int_range(cfg, "polling.system_interval_sec", 1, 300)
+    _check_int_range(cfg, "polling.db_flush_interval_sec", 1, 600)
     _check_int_range(cfg, "polling.gpu_interval_sec", 1, 300)
     _check_int_range(cfg, "polling.gpu_idle_backoff_sec", 0, 600)
     _check_int_range(cfg, "polling.service_interval_sec", 5, 600)
@@ -107,7 +108,11 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("Key 'workloads.docker_allowlist' must be a list of container name strings")
 
     _check_int_range(cfg, "storage.raw_retention_hours", 1, 720)
-    _check_int_range(cfg, "storage.rollup_retention_days", 1, 365)
+    if "rollup_retention_days" in cfg["storage"]:
+        _check_int_range(cfg, "storage.rollup_retention_days", 1, 365)
+    _check_int_range(cfg, "storage.rollup_1m_retention_days", 1, 365)
+    _check_int_range(cfg, "storage.rollup_5m_retention_days", 1, 365)
+    _check_int_range(cfg, "storage.process_retention_days", 1, 365)
     _check_int_range(cfg, "storage.event_retention_days", 1, 365)
 
 

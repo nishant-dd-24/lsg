@@ -91,3 +91,33 @@ def test_save_user_config_roundtrip_and_atomic_validation(tmp_path):
 
     # Check serialize_toml output is valid TOML
     assert "[thresholds.cpu]" in serialize_toml(reloaded)
+
+
+def test_phase1_retention_flush_and_systemd_service_hardening(tmp_path):
+    from pathlib import Path
+
+    cfg = load_config(user_path=tmp_path / "missing.toml")
+    assert cfg["polling"]["db_flush_interval_sec"] == 30
+    assert cfg["storage"]["raw_retention_hours"] == 24
+    assert cfg["storage"]["rollup_1m_retention_days"] == 7
+    assert cfg["storage"]["rollup_5m_retention_days"] == 90
+    assert cfg["storage"]["process_retention_days"] == 90
+    assert cfg["storage"]["event_retention_days"] == 90
+
+    # Backward-compatible user TOML with legacy rollup_retention_days works seamlessly
+    legacy = tmp_path / "legacy.toml"
+    legacy.write_text("[storage]\nrollup_retention_days = 21\n")
+    merged = load_config(user_path=legacy)
+    assert merged["storage"]["rollup_retention_days"] == 21
+    assert merged["storage"]["rollup_5m_retention_days"] == 90
+
+    # Invalid db_flush_interval_sec rejected
+    bad_flush = tmp_path / "bad_flush.toml"
+    bad_flush.write_text("[polling]\ndb_flush_interval_sec = 0\n")
+    with pytest.raises(ConfigError, match="polling.db_flush_interval_sec"):
+        load_config(user_path=bad_flush)
+
+    # Check systemd unit Nice=10 and IOSchedulingClass=idle
+    svc_text = Path("packaging/systemd/lsg.service").read_text()
+    assert "Nice=10" in svc_text
+    assert "IOSchedulingClass=idle" in svc_text
