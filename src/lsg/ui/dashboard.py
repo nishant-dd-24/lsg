@@ -63,11 +63,13 @@ NAV_ITEMS = [
 ]
 
 
-def subscription_for_page(page_key: str | None) -> tuple[int, list[str]]:
+def subscription_for_page(page_key: str | None, inspector_mode: str = "live") -> tuple[int, list[str]]:
     """Map active dashboard tab key to daemon subscribe (tier, scopes)."""
     if page_key == "hardware":
         return 2, ["hardware"]
     if page_key == "inspector":
+        if inspector_mode == "history":
+            return 1, []
         return 2, ["hardware", "tasks"]
     return 1, []
 
@@ -100,7 +102,19 @@ class LsgDashboardApp(Gtk.Application):
         self.page_settings: SettingsPage | None = None
 
     def _current_subscription(self) -> tuple[int, list[str]]:
-        return subscription_for_page(self._active_page)
+        insp_mode = self.page_inspector.mode if self.page_inspector is not None else "live"
+        return subscription_for_page(self._active_page, inspector_mode=insp_mode)
+
+    def _on_inspector_mode_changed(self, _mode: str) -> None:
+        if self._active_page == "inspector" and self._is_window_visible():
+            tier, scopes = self._current_subscription()
+            self._ensure_timer()
+            self._send_subscribe_async(tier, scopes, refresh_after=True)
+
+    def open_boot_history(self, boot_id: str) -> None:
+        if self.page_inspector is not None:
+            self.page_inspector.open_boot_history(boot_id)
+        self._select_page("inspector")
 
     def _is_window_visible(self, win: Any | None = None) -> bool:
         target = win if win is not None else self.win
@@ -323,10 +337,10 @@ class LsgDashboardApp(Gtk.Application):
 
         self.page_overview = OverviewPage(self.cfg)
         self.page_hardware = HardwarePage(self.cfg)
-        self.page_inspector = InspectorPage()
+        self.page_inspector = InspectorPage(on_mode_changed=self._on_inspector_mode_changed)
         self.page_protection = ProtectionPage()
         self.page_workloads = WorkloadsPage(self._run_action, unload_ollama_model, signal_process)
-        self.page_recovery = RecoveryPage()
+        self.page_recovery = RecoveryPage(on_inspect_boot=self.open_boot_history)
         self.page_events = EventsPage(self._export_report)
         self.page_settings = SettingsPage(self.cfg, self._on_config_saved)
 
@@ -425,6 +439,8 @@ class LsgDashboardApp(Gtk.Application):
                 w.cancel_animation()
         if self.page_hardware:
             self.page_hardware.cancel_animations()
+        if self.page_inspector:
+            self.page_inspector.cancel_animations()
 
     def _periodic(self) -> bool:
         if self._is_window_visible():
@@ -500,6 +516,8 @@ class LsgDashboardApp(Gtk.Application):
                     deep = live.get("deep")
                     tier = live.get("tier", 0)
                     scopes = live.get("scopes", [])
+                    boot_id = live.get("boot_id")
+                    procmon_connected = bool(live.get("procmon_connected", False))
                     recovery = live.get("recovery_report")
                     ev_resp = query_daemon("events", {"limit": 100}) or {}
                     events = ev_resp.get("events", [])
@@ -511,6 +529,8 @@ class LsgDashboardApp(Gtk.Application):
                     deep = None
                     tier = 0
                     scopes = []
+                    boot_id = None
+                    procmon_connected = False
                     with Storage() as st:
                         readings = st.latest_readings()
                         events = st.recent_events(limit=100)
@@ -524,6 +544,8 @@ class LsgDashboardApp(Gtk.Application):
                     "paused": paused,
                     "tier": tier,
                     "scopes": scopes,
+                    "boot_id": boot_id,
+                    "procmon_connected": procmon_connected,
                     "readings": readings,
                     "deep": deep,
                     "series": series,

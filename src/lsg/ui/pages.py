@@ -1231,7 +1231,11 @@ class WorkloadsPage:
 class RecoveryPage:
     """Boot session tracking and REISUB emergency kernel reboot card."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_inspect_boot: Callable[[str], None] | None = None) -> None:
+        self._on_inspect_boot = on_inspect_boot
+        self._current_boot_id: str | None = None
+        self._previous_boot_id: str | None = None
+
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         self.root.append(make_section_label("Session & Boot Recovery"))
 
@@ -1252,10 +1256,36 @@ class RecoveryPage:
         self.prev_svcs_lbl.set_xalign(0.0)
         self.prev_svcs_lbl.set_wrap(True)
 
+        action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        action_spacer = Gtk.Box()
+        action_spacer.set_hexpand(True)
+        self.btn_inspect_prev_boot = Gtk.Button(label="Inspect Previous Boot →")
+        self.btn_inspect_prev_boot.add_css_class("lsg-btn")
+        self.btn_inspect_prev_boot.set_visible(False)
+        self.btn_inspect_prev_boot.connect(
+            "clicked",
+            lambda *_: self._on_inspect_boot(self._previous_boot_id)
+            if self._on_inspect_boot and self._previous_boot_id
+            else None,
+        )
+        self.btn_inspect_boot = Gtk.Button(label="Inspect Boot Processes →")
+        self.btn_inspect_boot.add_css_class("lsg-btn")
+        self.btn_inspect_boot.set_sensitive(self._on_inspect_boot is not None)
+        self.btn_inspect_boot.connect(
+            "clicked",
+            lambda *_: self._on_inspect_boot(self._current_boot_id)
+            if self._on_inspect_boot and self._current_boot_id
+            else None,
+        )
+        action_row.append(action_spacer)
+        action_row.append(self.btn_inspect_prev_boot)
+        action_row.append(self.btn_inspect_boot)
+
         c.append(top)
         c.append(self.boot_row)
         c.append(self.last_seen_row)
         c.append(self.prev_svcs_lbl)
+        c.append(action_row)
         self.root.append(c)
 
         self.root.append(make_section_label("Emergency Kernel Reboot Reference (REISUB)"))
@@ -1295,11 +1325,18 @@ class RecoveryPage:
         report = data.get("recovery")
         sr = data.get("audit", {}).get("sysrq", {})
 
-        self.boot_row.update(read_boot_id(), "OK")
+        cur_boot = str(data.get("boot_id") or read_boot_id())
+        self._current_boot_id = cur_boot
+        self.boot_row.update(cur_boot, "OK")
+        self.btn_inspect_boot.set_sensitive(self._on_inspect_boot is not None and bool(cur_boot))
+
         if report:
             update_status_pill(self.rec_pill, "Unclean Detected", "WARN")
             det = format_local_time(str(report.get("detected_at", "")))
-            prev_id = str(report.get("previous_boot_id", ""))[:12]
+            prev_full = str(report.get("previous_boot_id", "") or "")
+            self._previous_boot_id = prev_full or None
+            self.btn_inspect_prev_boot.set_visible(self._on_inspect_boot is not None and bool(prev_full))
+            prev_id = prev_full[:12]
             self.last_seen_row.update(f"{det} (prev {prev_id})", "WARN")
             ps = report.get("previous_services") or {}
             if ps:
@@ -1308,6 +1345,8 @@ class RecoveryPage:
             else:
                 self.prev_svcs_lbl.set_text("Previous session ended without a clean daemon stop.")
         else:
+            self._previous_boot_id = None
+            self.btn_inspect_prev_boot.set_visible(False)
             update_status_pill(self.rec_pill, "Clean", "OK")
             self.last_seen_row.update("None recorded", "OK")
             self.prev_svcs_lbl.set_text("No unclean shutdown recorded.")
