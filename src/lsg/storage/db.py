@@ -38,6 +38,58 @@ _EXPECTED_INDEXES = {
 }
 
 
+def _normalize_iso_utc(ts: str | None) -> str | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts))
+    except ValueError:
+        return str(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
+
+def _row_to_process_instance(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "boot_id": r["boot_id"],
+        "pid": r["pid"],
+        "start_ticks": r["start_ticks"],
+        "ppid": r["ppid"],
+        "uid": r["uid"],
+        "comm": r["comm"],
+        "exe": r["exe"],
+        "cmdline": r["cmdline"],
+        "cgroup_unit": r["cgroup_unit"],
+        "started_at": r["started_at"],
+        "ended_at": r["ended_at"],
+        "exit_code": r["exit_code"],
+        "peak_rss_kib": r["peak_rss_kib"],
+        "cpu_user_ms": r["cpu_user_ms"],
+        "cpu_sys_ms": r["cpu_sys_ms"],
+        "io_read_bytes": r["io_read_bytes"],
+        "io_write_bytes": r["io_write_bytes"],
+        "thread_peak": r["thread_peak"],
+    }
+
+
+def _row_to_process_sample(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "boot_id": r["boot_id"],
+        "pid": r["pid"],
+        "start_ticks": r["start_ticks"],
+        "ts": r["ts"],
+        "state": r["state"],
+        "cpu_pct": r["cpu_pct"],
+        "rss_kib": r["rss_kib"],
+        "num_threads": r["num_threads"],
+        "io_read_bytes": r["io_read_bytes"],
+        "io_write_bytes": r["io_write_bytes"],
+    }
+
+
 class Storage:
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or default_db_path()
@@ -472,7 +524,7 @@ class Storage:
         ended_at: str | None = None,
         clean_shutdown: bool = True,
     ) -> None:
-        stamp = ended_at or datetime.now(timezone.utc).isoformat()
+        stamp = _normalize_iso_utc(ended_at) or datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._conn.execute(
                 """
@@ -483,6 +535,338 @@ class Storage:
                 (stamp, 1 if clean_shutdown else 0, boot_id),
             )
             self._conn.commit()
+
+    def upsert_boot_session(
+        self,
+        boot_id: str,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        clean_shutdown: bool = False,
+        kernel: str = "",
+    ) -> None:
+        start_stamp = _normalize_iso_utc(started_at) or datetime.now(timezone.utc).isoformat()
+        end_stamp = _normalize_iso_utc(ended_at)
+        clean_int = 1 if clean_shutdown else 0
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO boot_sessions (boot_id, started_at, ended_at, clean_shutdown, kernel)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(boot_id) DO UPDATE SET
+                    started_at = MIN(boot_sessions.started_at, excluded.started_at),
+                    ended_at = COALESCE(excluded.ended_at, boot_sessions.ended_at),
+                    clean_shutdown = CASE
+                        WHEN excluded.clean_shutdown = 1 THEN 1
+                        ELSE boot_sessions.clean_shutdown
+                    END,
+                    kernel = CASE
+                        WHEN excluded.kernel != '' THEN excluded.kernel
+                        ELSE boot_sessions.kernel
+                    END
+                """,
+                (str(boot_id), start_stamp, end_stamp, clean_int, str(kernel or "")),
+            )
+            self._conn.commit()
+
+    def upsert_process_instances(self, rows: Sequence[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        params: list[tuple[Any, ...]] = []
+        for row in rows:
+            params.append(
+                (
+                    str(row["boot_id"]),
+                    int(row["pid"]),
+                    int(row["start_ticks"]),
+                    int(row["ppid"]) if row.get("ppid") is not None else None,
+                    int(row["uid"]) if row.get("uid") is not None else None,
+                    str(row.get("comm") or ""),
+                    str(row.get("exe") or ""),
+                    str(row.get("cmdline") or ""),
+                    str(row.get("cgroup_unit") or ""),
+                    _normalize_iso_utc(row.get("started_at")) or now_iso,
+                    _normalize_iso_utc(row.get("ended_at")),
+                    int(row["exit_code"]) if row.get("exit_code") is not None else None,
+                    int(row["peak_rss_kib"]) if row.get("peak_rss_kib") is not None else None,
+                    int(row["cpu_user_ms"]) if row.get("cpu_user_ms") is not None else None,
+                    int(row["cpu_sys_ms"]) if row.get("cpu_sys_ms") is not None else None,
+                    int(row["io_read_bytes"]) if row.get("io_read_bytes") is not None else None,
+                    int(row["io_write_bytes"]) if row.get("io_write_bytes") is not None else None,
+                    int(row["thread_peak"]) if row.get("thread_peak") is not None else None,
+                )
+            )
+
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO process_instances (
+                    boot_id, pid, start_ticks, ppid, uid, comm, exe, cmdline, cgroup_unit,
+                    started_at, ended_at, exit_code, peak_rss_kib, cpu_user_ms, cpu_sys_ms,
+                    io_read_bytes, io_write_bytes, thread_peak
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(boot_id, pid, start_ticks) DO UPDATE SET
+                    ppid = COALESCE(excluded.ppid, process_instances.ppid),
+                    uid = COALESCE(excluded.uid, process_instances.uid),
+                    comm = CASE WHEN excluded.comm != '' THEN excluded.comm ELSE process_instances.comm END,
+                    exe = CASE WHEN excluded.exe != '' THEN excluded.exe ELSE process_instances.exe END,
+                    cmdline = CASE WHEN excluded.cmdline != '' THEN excluded.cmdline ELSE process_instances.cmdline END,
+                    cgroup_unit = CASE WHEN excluded.cgroup_unit != '' THEN excluded.cgroup_unit ELSE process_instances.cgroup_unit END,
+                    ended_at = COALESCE(excluded.ended_at, process_instances.ended_at),
+                    exit_code = COALESCE(excluded.exit_code, process_instances.exit_code),
+                    peak_rss_kib = CASE
+                        WHEN excluded.peak_rss_kib IS NULL THEN process_instances.peak_rss_kib
+                        WHEN process_instances.peak_rss_kib IS NULL THEN excluded.peak_rss_kib
+                        ELSE MAX(process_instances.peak_rss_kib, excluded.peak_rss_kib)
+                    END,
+                    cpu_user_ms = CASE
+                        WHEN excluded.cpu_user_ms IS NULL THEN process_instances.cpu_user_ms
+                        WHEN process_instances.cpu_user_ms IS NULL THEN excluded.cpu_user_ms
+                        ELSE MAX(process_instances.cpu_user_ms, excluded.cpu_user_ms)
+                    END,
+                    cpu_sys_ms = CASE
+                        WHEN excluded.cpu_sys_ms IS NULL THEN process_instances.cpu_sys_ms
+                        WHEN process_instances.cpu_sys_ms IS NULL THEN excluded.cpu_sys_ms
+                        ELSE MAX(process_instances.cpu_sys_ms, excluded.cpu_sys_ms)
+                    END,
+                    io_read_bytes = CASE
+                        WHEN excluded.io_read_bytes IS NULL THEN process_instances.io_read_bytes
+                        WHEN process_instances.io_read_bytes IS NULL THEN excluded.io_read_bytes
+                        ELSE MAX(process_instances.io_read_bytes, excluded.io_read_bytes)
+                    END,
+                    io_write_bytes = CASE
+                        WHEN excluded.io_write_bytes IS NULL THEN process_instances.io_write_bytes
+                        WHEN process_instances.io_write_bytes IS NULL THEN excluded.io_write_bytes
+                        ELSE MAX(process_instances.io_write_bytes, excluded.io_write_bytes)
+                    END,
+                    thread_peak = CASE
+                        WHEN excluded.thread_peak IS NULL THEN process_instances.thread_peak
+                        WHEN process_instances.thread_peak IS NULL THEN excluded.thread_peak
+                        ELSE MAX(process_instances.thread_peak, excluded.thread_peak)
+                    END
+                """,
+                params,
+            )
+            self._conn.commit()
+        return len(params)
+
+    def record_process_samples(self, rows: Sequence[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        params: list[tuple[Any, ...]] = []
+        for row in rows:
+            params.append(
+                (
+                    str(row["boot_id"]),
+                    int(row["pid"]),
+                    int(row["start_ticks"]),
+                    _normalize_iso_utc(row.get("ts")) or now_iso,
+                    str(row.get("state") or ""),
+                    float(row["cpu_pct"]) if row.get("cpu_pct") is not None else None,
+                    int(row["rss_kib"]) if row.get("rss_kib") is not None else None,
+                    int(row["num_threads"]) if row.get("num_threads") is not None else None,
+                    int(row["io_read_bytes"]) if row.get("io_read_bytes") is not None else None,
+                    int(row["io_write_bytes"]) if row.get("io_write_bytes") is not None else None,
+                )
+            )
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO process_samples (
+                    boot_id, pid, start_ticks, ts, state, cpu_pct, rss_kib, num_threads, io_read_bytes, io_write_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(boot_id, pid, start_ticks, ts) DO UPDATE SET
+                    state = excluded.state,
+                    cpu_pct = excluded.cpu_pct,
+                    rss_kib = excluded.rss_kib,
+                    num_threads = excluded.num_threads,
+                    io_read_bytes = COALESCE(excluded.io_read_bytes, process_samples.io_read_bytes),
+                    io_write_bytes = COALESCE(excluded.io_write_bytes, process_samples.io_write_bytes)
+                """,
+                params,
+            )
+            self._conn.commit()
+        return len(params)
+
+    def list_boot_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT b.boot_id, b.started_at, b.ended_at, b.clean_shutdown, b.kernel,
+                       COUNT(p.pid) AS process_count
+                FROM boot_sessions b
+                LEFT JOIN process_instances p ON p.boot_id = b.boot_id
+                GROUP BY b.boot_id
+                ORDER BY b.started_at DESC
+                LIMIT ?
+                """,
+                (clamped,),
+            ).fetchall()
+        return [
+            {
+                "boot_id": r["boot_id"],
+                "started_at": r["started_at"],
+                "ended_at": r["ended_at"],
+                "clean_shutdown": bool(r["clean_shutdown"]),
+                "kernel": r["kernel"],
+                "process_count": int(r["process_count"] or 0),
+            }
+            for r in rows
+        ]
+
+    def query_process_history(
+        self,
+        boot_id: str | None = None,
+        comm: str | None = None,
+        cmdline: str | None = None,
+        cgroup: str | None = None,
+        pid: int | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if boot_id:
+            clauses.append("boot_id = ?")
+            params.append(str(boot_id))
+        if pid is not None:
+            clauses.append("pid = ?")
+            params.append(int(pid))
+        if comm:
+            clauses.append("LOWER(comm) LIKE ?")
+            params.append(f"%{str(comm).lower()}%")
+        if cmdline:
+            clauses.append("LOWER(cmdline) LIKE ?")
+            params.append(f"%{str(cmdline).lower()}%")
+        if cgroup:
+            clauses.append("LOWER(cgroup_unit) LIKE ?")
+            params.append(f"%{str(cgroup).lower()}%")
+        since_iso = _normalize_iso_utc(since)
+        if since_iso:
+            clauses.append("(started_at >= ? OR (ended_at IS NOT NULL AND ended_at >= ?))")
+            params.extend((since_iso, since_iso))
+        until_iso = _normalize_iso_utc(until)
+        if until_iso:
+            clauses.append("started_at <= ?")
+            params.append(until_iso)
+
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        clamped = max(1, min(int(limit), 2000))
+        sql = f"SELECT * FROM process_instances {where} ORDER BY started_at DESC, pid ASC LIMIT ?"
+        params.append(clamped)
+
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [_row_to_process_instance(r) for r in rows]
+
+    def get_process_timeline(
+        self,
+        boot_id: str,
+        pid: int,
+        start_ticks: int | None = None,
+    ) -> dict[str, Any] | None:
+        b_id = str(boot_id)
+        p_id = int(pid)
+        with self._lock:
+            if start_ticks is not None:
+                inst_row = self._conn.execute(
+                    "SELECT * FROM process_instances WHERE boot_id = ? AND pid = ? AND start_ticks = ?",
+                    (b_id, p_id, int(start_ticks)),
+                ).fetchone()
+            else:
+                inst_row = self._conn.execute(
+                    "SELECT * FROM process_instances WHERE boot_id = ? AND pid = ? ORDER BY start_ticks DESC LIMIT 1",
+                    (b_id, p_id),
+                ).fetchone()
+            if inst_row is None:
+                return None
+
+            instance = _row_to_process_instance(inst_row)
+            s_ticks = int(instance["start_ticks"])
+            started_at = str(instance["started_at"])
+            ended_at = instance["ended_at"]
+            end_bound = str(ended_at) if ended_at else datetime.now(timezone.utc).isoformat()
+
+            parent_row = None
+            ppid = instance.get("ppid")
+            if ppid is not None and int(ppid) > 0:
+                parent_row = self._conn.execute(
+                    """
+                    SELECT * FROM process_instances
+                    WHERE boot_id = ? AND pid = ? AND started_at <= ?
+                      AND (ended_at IS NULL OR ended_at >= ?)
+                    ORDER BY start_ticks DESC LIMIT 1
+                    """,
+                    (b_id, int(ppid), started_at, started_at),
+                ).fetchone()
+                if parent_row is None:
+                    parent_row = self._conn.execute(
+                        """
+                        SELECT * FROM process_instances
+                        WHERE boot_id = ? AND pid = ? AND started_at <= ?
+                        ORDER BY start_ticks DESC LIMIT 1
+                        """,
+                        (b_id, int(ppid), started_at),
+                    ).fetchone()
+
+            if ended_at:
+                child_rows = self._conn.execute(
+                    """
+                    SELECT * FROM process_instances
+                    WHERE boot_id = ? AND ppid = ? AND started_at >= ? AND started_at <= ?
+                    ORDER BY started_at ASC, pid ASC
+                    """,
+                    (b_id, p_id, started_at, str(ended_at)),
+                ).fetchall()
+            else:
+                child_rows = self._conn.execute(
+                    """
+                    SELECT * FROM process_instances
+                    WHERE boot_id = ? AND ppid = ? AND started_at >= ?
+                    ORDER BY started_at ASC, pid ASC
+                    """,
+                    (b_id, p_id, started_at),
+                ).fetchall()
+
+            sample_rows = self._conn.execute(
+                """
+                SELECT * FROM process_samples
+                WHERE boot_id = ? AND pid = ? AND start_ticks = ?
+                ORDER BY ts ASC
+                """,
+                (b_id, p_id, s_ticks),
+            ).fetchall()
+
+            event_rows = self._conn.execute(
+                """
+                SELECT * FROM events
+                WHERE ts >= ? AND ts <= ?
+                ORDER BY ts ASC, id ASC
+                """,
+                (started_at, end_bound),
+            ).fetchall()
+
+        return {
+            "instance": instance,
+            "parent": _row_to_process_instance(parent_row) if parent_row is not None else None,
+            "children": [_row_to_process_instance(r) for r in child_rows],
+            "samples": [_row_to_process_sample(r) for r in sample_rows],
+            "overlapping_events": [
+                {
+                    "id": r["id"],
+                    "ts": r["ts"],
+                    "category": r["category"],
+                    "severity": r["severity"],
+                    "metric": r["metric"],
+                    "message": r["message"],
+                    "data": json.loads(r["data_json"]),
+                }
+                for r in event_rows
+            ],
+        }
 
     def prune_all(
         self,

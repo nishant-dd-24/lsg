@@ -170,3 +170,99 @@ def test_storage_90day_schema_upgrade_rollups_and_prune(tmp_path):
     assert all(r["bucket_ts"] != old_10d for r in kept_1m)
     assert len(st.recent_rollups("cpu.temp_c", resolution_sec=300)) == 1
     st.close()
+
+
+def test_storage_process_ledger_queries_and_timeline(tmp_path):
+    st = Storage(db_path=tmp_path / "ledger.db")
+
+    t0 = "2026-12-03T06:00:00+00:00"
+    t1 = "2026-12-03T06:01:00+00:00"
+    t2 = "2026-12-03T06:02:00+00:00"
+    t3 = "2026-12-03T06:03:00+00:00"
+    t4 = "2026-12-03T06:05:00+00:00"
+
+    st.upsert_boot_session("boot-a", started_at=t0, kernel="7.0.0")
+    st.upsert_boot_session("boot-b", started_at="2026-12-02T06:00:00+00:00", ended_at="2026-12-02T12:00:00+00:00", clean_shutdown=True, kernel="6.12.0")
+
+    # Parent PID 100, Child PID 200 (fork -> exec -> exit), Grandchild PID 300, and Reused PID 200 (later start_ticks)
+    assert st.upsert_process_instances([
+        {
+            "boot_id": "boot-a", "pid": 100, "start_ticks": 100, "ppid": 1, "uid": 1000,
+            "comm": "systemd", "exe": "/lib/systemd/systemd", "cmdline": "/lib/systemd/systemd --user",
+            "cgroup_unit": "init.scope", "started_at": t0, "peak_rss_kib": 8192, "thread_peak": 1,
+        },
+        {
+            "boot_id": "boot-a", "pid": 200, "start_ticks": 200, "ppid": 100, "uid": 1000,
+            "comm": "bash", "exe": "/bin/bash", "cmdline": "bash", "cgroup_unit": "app.scope",
+            "started_at": t1, "peak_rss_kib": 4096, "thread_peak": 1,
+        },
+    ]) == 2
+
+    # Exec + exit merge onto (boot-a, 200, 200)
+    st.upsert_process_instances([
+        {
+            "boot_id": "boot-a", "pid": 200, "start_ticks": 200, "ppid": 100, "uid": 1000,
+            "comm": "ollama", "exe": "/usr/local/bin/ollama", "cmdline": "/usr/local/bin/ollama serve",
+            "cgroup_unit": "ollama.service", "started_at": t1, "peak_rss_kib": 16384, "thread_peak": 4,
+        },
+        {
+            "boot_id": "boot-a", "pid": 300, "start_ticks": 300, "ppid": 200, "uid": 1000,
+            "comm": "ollama_runner", "exe": "/usr/local/bin/ollama", "cmdline": "ollama runner --ctx 4096",
+            "cgroup_unit": "ollama.service", "started_at": t2, "ended_at": t3, "exit_code": 0,
+            "peak_rss_kib": 65536, "thread_peak": 8,
+        },
+    ])
+    st.upsert_process_instances([
+        {
+            "boot_id": "boot-a", "pid": 200, "start_ticks": 200,
+            "ended_at": t4, "exit_code": 0, "peak_rss_kib": 12000, "thread_peak": 2,
+            "cpu_user_ms": 500, "cpu_sys_ms": 120, "io_read_bytes": 4096, "io_write_bytes": 512,
+        },
+        # Reused PID 200 later in same boot (distinct start_ticks=900)
+        {
+            "boot_id": "boot-a", "pid": 200, "start_ticks": 900, "ppid": 100, "uid": 1000,
+            "comm": "curl", "exe": "/usr/bin/curl", "cmdline": "curl https://example.com",
+            "cgroup_unit": "app.scope", "started_at": "2026-12-03T06:10:00+00:00",
+        },
+    ])
+
+    st.record_process_samples([
+        {"boot_id": "boot-a", "pid": 200, "start_ticks": 200, "ts": t2, "state": "R", "cpu_pct": 12.5, "rss_kib": 32768, "num_threads": 4},
+        {"boot_id": "boot-a", "pid": 200, "start_ticks": 200, "ts": t3, "state": "S", "cpu_pct": 1.0, "rss_kib": 16384, "num_threads": 2},
+    ])
+
+    # Record one overlapping gpu_wake event and one outside event
+    st.record_event("gpu_wake", "INFO", "dGPU woke", ts=t2, data={"culprits": [{"pid": 300}]})
+    st.record_event("daemon", "INFO", "before proc", ts="2026-12-03T05:00:00+00:00")
+
+    boots = st.list_boot_sessions(limit=10)
+    assert [b["boot_id"] for b in boots] == ["boot-a", "boot-b"]
+    assert boots[0]["process_count"] == 4
+    assert boots[1]["clean_shutdown"] is True
+
+    # Filters
+    assert len(st.query_process_history(boot_id="boot-a", comm="olla")) == 2
+    assert len(st.query_process_history(cmdline="runner")) == 1
+    assert len(st.query_process_history(cgroup="ollama.service")) == 2
+    assert len(st.query_process_history(pid=200)) == 2
+    assert len(st.query_process_history(since=t2, until=t4)) >= 2
+
+    # Timeline with explicit start_ticks=200
+    tl = st.get_process_timeline("boot-a", 200, start_ticks=200)
+    assert tl is not None
+    assert tl["instance"]["comm"] == "ollama"
+    assert tl["instance"]["peak_rss_kib"] == 16384  # MAX preserved over lower exit sample
+    assert tl["instance"]["thread_peak"] == 4
+    assert tl["parent"] is not None and tl["parent"]["pid"] == 100
+    assert [c["pid"] for c in tl["children"]] == [300]
+    assert len(tl["samples"]) == 2
+    assert [e["category"] for e in tl["overlapping_events"]] == ["gpu_wake"]
+
+    # Timeline without start_ticks picks latest incarnation (start_ticks=900, curl)
+    tl_latest = st.get_process_timeline("boot-a", 200)
+    assert tl_latest is not None
+    assert tl_latest["instance"]["start_ticks"] == 900
+    assert tl_latest["instance"]["comm"] == "curl"
+
+    assert st.get_process_timeline("boot-a", 999999) is None
+    st.close()
