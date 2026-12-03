@@ -386,6 +386,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("dashboard", parents=[sock_parent], help="Open the Crimson Nocturne GTK4 dashboard")
     sub.add_parser("tray", parents=[sock_parent], help="Run the lightweight GNOME AppIndicator tray")
 
+    tui_p = sub.add_parser("tui", parents=[sock_parent], help="Open the Crimson Nocturne curses TUI")
+    tui_p.add_argument(
+        "--view",
+        choices=("overview", "hardware", "inspector", "history", "events"),
+        default="overview",
+        help="Initial TUI view (default: overview)",
+    )
+    tui_p.add_argument("--interval", type=float, default=None, help="Override refresh interval in seconds")
+
     exp_p = sub.add_parser("export", parents=[sock_parent], help="Export diagnostic bundle as JSON")
     exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
 
@@ -513,6 +522,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "dashboard":
             from lsg.ui.dashboard import run_dashboard
             return run_dashboard()
+
+        if args.command == "tui":
+            from lsg.tui.app import run_tui
+            return run_tui(initial_view=args.view, interval=args.interval)
 
         if args.command == "tray":
             from lsg.ui.tray import run_tray
