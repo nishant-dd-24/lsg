@@ -295,3 +295,27 @@ def test_gpu_wake_and_sleep_attribution_zero_wake(cfg, tmp_path):
     assert sleep_evts[0]["data"]["active_duration_sec"] == 12.5
 
     st.close()
+
+
+def test_daemon_periodic_5m_rollup_and_procmon_buffer_flush(cfg, tmp_path):
+    st = Storage(db_path=tmp_path / "rollup.db")
+
+    def collect():
+        return [Reading("cpu.temp_c", 58.0, ReadingStatus.OK, "test", unit="°C")]
+
+    daemon = LSGDaemon(cfg, storage=st, socket_path=tmp_path / "sock", collectors=[collect])
+    daemon._last_rollup_ts = 0.0
+    daemon.run_cycle(now=500.0)
+
+    assert len(st.recent_rollups("cpu.temp_c", resolution_sec=60)) == 1
+    assert len(st.recent_rollups("cpu.temp_c", resolution_sec=300)) == 1
+
+    # Procmon line buffering + batch flush
+    assert daemon._ingest_procmon_line(b'{"type":"boot_init","boot_id":"b-roll","started_at":"2026-12-03T08:00:00+00:00","kernel":"7.0"}') is False
+    assert daemon._ingest_procmon_line(b'{"type":"proc_start","data":{"boot_id":"b-roll","pid":12,"start_ticks":5,"comm":"sh","started_at":"2026-12-03T08:00:01+00:00"}}') is False
+    assert daemon._ingest_procmon_line(b'not-json') is False
+    inst_n, samp_n = daemon.flush_procmon_buffer()
+    assert (inst_n, samp_n) == (1, 0)
+    assert st.list_boot_sessions()[0]["boot_id"] == "b-roll"
+    assert st.query_process_history(boot_id="b-roll")[0]["comm"] == "sh"
+    st.close()

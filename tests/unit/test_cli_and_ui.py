@@ -242,6 +242,104 @@ def test_cli_socket_flag_and_subcommands(tmp_path, monkeypatch, capsys):
     assert sigint_calls[-1][0] == "subscribe" and sigint_calls[-1][1]["tier"] == 0
 
 
+def test_cli_history_boots_procs_trace_and_procmon(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timedelta, timezone
+    from lsg.storage.db import Storage
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    now = datetime.now(timezone.utc)
+    t_start = (now - timedelta(hours=2)).isoformat()
+    t_mid = (now - timedelta(hours=1)).isoformat()
+    t_end = (now - timedelta(minutes=30)).isoformat()
+
+    with Storage() as st:
+        st.upsert_boot_session("boot-cli-1", started_at=t_start, kernel="7.0.0")
+        st.upsert_process_instances([
+            {
+                "boot_id": "boot-cli-1", "pid": 100, "start_ticks": 10, "ppid": 1, "uid": 1000,
+                "comm": "systemd", "exe": "/lib/systemd/systemd", "cmdline": "/lib/systemd/systemd --user",
+                "cgroup_unit": "init.scope", "started_at": t_start,
+            },
+            {
+                "boot_id": "boot-cli-1", "pid": 404, "start_ticks": 88, "ppid": 100, "uid": 1000,
+                "comm": "ollama", "exe": "/usr/local/bin/ollama", "cmdline": "ollama serve --port 11434",
+                "cgroup_unit": "ollama.service", "started_at": t_mid, "ended_at": t_end, "exit_code": 0,
+                "peak_rss_kib": 131072, "thread_peak": 6,
+            },
+        ])
+        st.record_process_samples([
+            {"boot_id": "boot-cli-1", "pid": 404, "start_ticks": 88, "ts": t_mid, "state": "R", "cpu_pct": 14.0, "rss_kib": 131072, "num_threads": 6},
+        ])
+
+    # Offline Storage fallback
+    with patch("lsg.cli.query_daemon", return_value=None):
+        assert cli.main(["history", "boots", "--limit", "10"]) == 0
+        boots_off = json.loads(capsys.readouterr().out)
+        assert boots_off["daemon_running"] is False
+        assert boots_off["boot_sessions"][0]["boot_id"] == "boot-cli-1"
+        assert boots_off["boot_sessions"][0]["process_count"] == 2
+
+        assert cli.main([
+            "history", "procs", "--boot", "boot-cli-1", "--comm", "olla",
+            "--cmdline", "11434", "--cgroup", "ollama.service", "--since", "24h", "--limit", "50",
+        ]) == 0
+        procs_off = json.loads(capsys.readouterr().out)
+        assert procs_off["daemon_running"] is False
+        assert procs_off["count"] == 1
+        assert procs_off["processes"][0]["pid"] == 404
+
+        assert cli.main(["history", "trace", "404", "--boot", "boot-cli-1", "--start-ticks", "88"]) == 0
+        trace_off = json.loads(capsys.readouterr().out)
+        assert trace_off["daemon_running"] is False
+        assert trace_off["instance"]["comm"] == "ollama"
+        assert trace_off["parent"]["pid"] == 100
+        assert len(trace_off["samples"]) == 1
+
+        assert cli.main(["history", "trace", "999999", "--boot", "boot-cli-1"]) == 1
+        trace_miss = json.loads(capsys.readouterr().out)
+        assert trace_miss["ok"] is False
+
+    # Daemon-connected path
+    def fake_hist_query(cmd, extra=None, **_kw):
+        if cmd == "boot_sessions":
+            return {"ok": True, "boot_sessions": [{"boot_id": "boot-live", "process_count": 5}]}
+        if cmd == "process_history":
+            return {"ok": True, "processes": [{"boot_id": "boot-live", "pid": 55, "comm": "python3"}], "count": 1}
+        if cmd == "process_timeline":
+            return {"ok": True, "boot_id": "boot-live", "pid": 55, "instance": {"pid": 55, "comm": "python3"}, "parent": None, "children": [], "samples": [], "overlapping_events": []}
+        return None
+
+    with patch("lsg.cli.query_daemon", side_effect=fake_hist_query):
+        assert cli.main(["history", "boots"]) == 0
+        assert json.loads(capsys.readouterr().out)["daemon_running"] is True
+
+        assert cli.main(["history", "procs", "--since", "7d"]) == 0
+        assert json.loads(capsys.readouterr().out)["processes"][0]["pid"] == 55
+
+        assert cli.main(["history", "trace", "55"]) == 0
+        assert json.loads(capsys.readouterr().out)["instance"]["comm"] == "python3"
+
+    # lsg procmon --socket wiring & permission error handling
+    async def _noop_serve():
+        return None
+
+    with patch("lsg.cli.ProcmonService") as mock_pm_cls:
+        mock_pm_cls.return_value.serve = _noop_serve
+        assert cli.main(["procmon", "--socket", "/tmp/pm-test.sock", "--sample-interval", "30"]) == 0
+        assert mock_pm_cls.call_args.kwargs["socket_path"].as_posix() == "/tmp/pm-test.sock"
+        assert mock_pm_cls.call_args.kwargs["sample_interval_sec"] == 30.0
+
+    async def _perm_err_serve():
+        raise PermissionError("Operation not permitted")
+
+    with patch("lsg.cli.ProcmonService") as mock_pm_cls:
+        mock_pm_cls.return_value.serve = _perm_err_serve
+        assert cli.main(["procmon", "--socket", "/tmp/pm-test.sock"]) == 1
+
+
 def test_ui_modules_import_without_pygi_warnings():
     """Verify GTK4 dashboard/charts/widgets/pages/inspector and GTK3 tray import with zero warnings."""
     for mod in ("lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.inspector", "lsg.ui.dashboard", "lsg.ui.tray"):

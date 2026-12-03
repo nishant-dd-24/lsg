@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import threading
@@ -18,9 +19,13 @@ from lsg.collectors.system import inspect_pid
 from lsg.common.client import query_daemon
 from lsg.common.config import ConfigError, load_config
 from lsg.daemon.service import LSGDaemon, default_socket_path
+from lsg.procmon.service import ProcmonService, default_procmon_socket_path
 from lsg.protection.audit import run_protection_audit
+from lsg.recovery.tracker import read_boot_id
 from lsg.storage.db import Storage
 from lsg.workloads.manager import snapshot_workloads
+
+_REL_SINCE_RE = re.compile(r"^(\d+)\s*([smhd])$", re.IGNORECASE)
 
 
 def _has_deep_scopes(live: dict[str, Any] | None, required_scopes: tuple[str, ...]) -> bool:
@@ -218,6 +223,117 @@ def _cmd_watch(
     return 0
 
 
+def _parse_since_arg(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    m = _REL_SINCE_RE.match(val)
+    if m:
+        num = int(m.group(1))
+        unit = m.group(2).lower()
+        delta_map = {
+            "s": timedelta(seconds=num),
+            "m": timedelta(minutes=num),
+            "h": timedelta(hours=num),
+            "d": timedelta(days=num),
+        }
+        return (datetime.now(timezone.utc) - delta_map[unit]).isoformat()
+    try:
+        dt = datetime.fromisoformat(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.isoformat()
+    except ValueError:
+        return val
+
+
+def _cmd_history_boots(limit: int) -> int:
+    clamped = max(1, min(int(limit), 500))
+    resp = query_daemon("boot_sessions", {"limit": clamped})
+    if resp and resp.get("ok") and isinstance(resp.get("boot_sessions"), list):
+        sessions = list(resp["boot_sessions"])
+        daemon_running = True
+    else:
+        with Storage() as st:
+            sessions = st.list_boot_sessions(limit=clamped)
+        daemon_running = False
+    print(json.dumps({"daemon_running": daemon_running, "count": len(sessions), "boot_sessions": sessions}, indent=2))
+    return 0
+
+
+def _cmd_history_procs(
+    boot_id: str | None,
+    comm: str | None,
+    cmdline: str | None,
+    cgroup: str | None,
+    pid: int | None,
+    since: str | None,
+    limit: int,
+) -> int:
+    clamped = max(1, min(int(limit), 2000))
+    since_iso = _parse_since_arg(since)
+    params: dict[str, Any] = {"limit": clamped}
+    if boot_id:
+        params["boot_id"] = boot_id
+    if comm:
+        params["comm"] = comm
+    if cmdline:
+        params["cmdline"] = cmdline
+    if cgroup:
+        params["cgroup"] = cgroup
+    if pid is not None:
+        params["pid"] = pid
+    if since_iso:
+        params["since"] = since_iso
+
+    resp = query_daemon("process_history", params)
+    if resp and resp.get("ok") and isinstance(resp.get("processes"), list):
+        procs = list(resp["processes"])
+        daemon_running = True
+    else:
+        with Storage() as st:
+            procs = st.query_process_history(
+                boot_id=boot_id,
+                comm=comm,
+                cmdline=cmdline,
+                cgroup=cgroup,
+                pid=pid,
+                since=since_iso,
+                limit=clamped,
+            )
+        daemon_running = False
+    print(json.dumps({"daemon_running": daemon_running, "count": len(procs), "processes": procs}, indent=2))
+    return 0
+
+
+def _cmd_history_trace(pid: int, boot_id: str | None, start_ticks: int | None) -> int:
+    payload: dict[str, Any] = {"pid": pid}
+    if boot_id:
+        payload["boot_id"] = boot_id
+    if start_ticks is not None:
+        payload["start_ticks"] = start_ticks
+
+    resp = query_daemon("process_timeline", payload)
+    if resp is not None:
+        daemon_running = True
+    else:
+        daemon_running = False
+        eff_boot = boot_id or read_boot_id()
+        with Storage() as st:
+            tl = st.get_process_timeline(eff_boot, pid, start_ticks)
+        if tl is None:
+            resp = {"ok": False, "error": "process instance not found", "boot_id": eff_boot, "pid": pid}
+        else:
+            resp = {"ok": True, "boot_id": eff_boot, "pid": pid, **tl}
+
+    print(json.dumps({"daemon_running": daemon_running, **resp}, indent=2))
+    return 0 if resp.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     sock_parent = argparse.ArgumentParser(add_help=False)
     sock_parent.add_argument(
@@ -273,6 +389,35 @@ def build_parser() -> argparse.ArgumentParser:
     exp_p = sub.add_parser("export", parents=[sock_parent], help="Export diagnostic bundle as JSON")
     exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
 
+    pm_p = sub.add_parser("procmon", parents=[sock_parent], help="Run the Netlink process lifecycle helper")
+    pm_p.add_argument(
+        "--procmon-socket",
+        type=Path,
+        default=None,
+        help="Override procmon broadcast UNIX socket path (default /run/lsg/procmon.sock)",
+    )
+    pm_p.add_argument("--sample-interval", type=float, default=60.0, help="Sparse sample checkpoint interval in seconds")
+
+    hist_p = sub.add_parser("history", parents=[sock_parent], help="Query 90-day boot and process history")
+    hist_sub = hist_p.add_subparsers(dest="history_action")
+
+    hb_p = hist_sub.add_parser("boots", parents=[sock_parent], help="List recorded boot sessions")
+    hb_p.add_argument("--limit", type=int, default=30, help="Maximum boot sessions to return")
+
+    hp_p = hist_sub.add_parser("procs", parents=[sock_parent], help="Search recorded process instances")
+    hp_p.add_argument("--boot", type=str, default=None, help="Filter by boot_id")
+    hp_p.add_argument("--comm", type=str, default=None, help="Filter by comm substring")
+    hp_p.add_argument("--cmdline", type=str, default=None, help="Filter by cmdline substring")
+    hp_p.add_argument("--cgroup", type=str, default=None, help="Filter by cgroup unit substring")
+    hp_p.add_argument("--pid", type=int, default=None, help="Filter by PID")
+    hp_p.add_argument("--since", type=str, default=None, help="Start window (ISO timestamp or 24h/7d/90d)")
+    hp_p.add_argument("--limit", type=int, default=100, help="Maximum rows to return")
+
+    ht_p = hist_sub.add_parser("trace", parents=[sock_parent], help="Inspect process lifecycle timeline")
+    ht_p.add_argument("pid", type=int, help="Target PID")
+    ht_p.add_argument("--boot", type=str, default=None, help="Target boot_id (defaults to current boot)")
+    ht_p.add_argument("--start-ticks", type=int, default=None, help="Exact start_ticks to disambiguate PID reuse")
+
     return parser
 
 
@@ -283,7 +428,8 @@ def main(argv: list[str] | None = None) -> int:
     sock_override = getattr(args, "socket", None)
     had_prev_sock = "LSG_SOCKET" in os.environ
     prev_sock = os.environ.get("LSG_SOCKET")
-    if sock_override is not None:
+    set_lsg_socket = sock_override is not None and args.command != "procmon"
+    if set_lsg_socket:
         os.environ["LSG_SOCKET"] = str(sock_override)
 
     try:
@@ -312,6 +458,38 @@ def main(argv: list[str] | None = None) -> int:
                 print("Cycle complete.")
                 return 0
             asyncio.run(daemon.serve())
+            return 0
+
+        if args.command == "procmon":
+            pm_sock = args.procmon_socket or sock_override or default_procmon_socket_path()
+            svc = ProcmonService(socket_path=pm_sock, sample_interval_sec=args.sample_interval)
+            try:
+                asyncio.run(svc.serve())
+            except PermissionError as exc:
+                print(f"Permission error starting procmon (requires CAP_NET_ADMIN / root): {exc}", file=sys.stderr)
+                return 1
+            return 0
+
+        if args.command == "history":
+            if args.history_action == "boots":
+                return _cmd_history_boots(limit=args.limit)
+            if args.history_action == "procs":
+                return _cmd_history_procs(
+                    boot_id=args.boot,
+                    comm=args.comm,
+                    cmdline=args.cmdline,
+                    cgroup=args.cgroup,
+                    pid=args.pid,
+                    since=args.since,
+                    limit=args.limit,
+                )
+            if args.history_action == "trace":
+                return _cmd_history_trace(
+                    pid=args.pid,
+                    boot_id=args.boot,
+                    start_ticks=args.start_ticks,
+                )
+            parser.parse_args(["history", "--help"])
             return 0
 
         if args.command == "status":
@@ -369,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     finally:
-        if sock_override is not None:
+        if set_lsg_socket:
             if had_prev_sock and prev_sock is not None:
                 os.environ["LSG_SOCKET"] = prev_sock
             else:
