@@ -1,4 +1,4 @@
-"""Overview, Hardware, Live Inspector, and placeholder TUI views."""
+"""Overview, Hardware, Live Inspector, and shared TUI state."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from lsg.tui.theme import TuiPalette, severity_attr
+from lsg.tui.views_events import EventsState
+from lsg.tui.views_history import HistoryState
 from lsg.tui.widgets import (
     aggregate_cstates,
     draw_bar,
@@ -15,6 +17,7 @@ from lsg.tui.widgets import (
     format_kib,
     format_local_hhmmss,
     group_cores_by_kind,
+    render_scrollable_lines,
     safe_addstr,
     truncate_middle,
 )
@@ -33,12 +36,15 @@ class TuiState:
     client_id: str = ""
     active_view: str = "overview"
     socket_label: str = "local"
+    offline: bool = False
     daemon_up: bool = False
     paused: bool = False
     last_error: str = ""
     status_data: dict[str, Any] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
     scroll_offset: int = 0
+    help_open: bool = False
+    help_scroll: int = 0
     inspector_filter: str = ""
     inspector_filtering: bool = False
     inspector_sort: str = "runnable"
@@ -48,6 +54,8 @@ class TuiState:
     inspect_loading: bool = False
     inspect_payload: dict[str, Any] | None = None
     inspect_scroll: int = 0
+    history: HistoryState = field(default_factory=HistoryState)
+    events_view: EventsState = field(default_factory=EventsState)
 
 
 def filter_and_sort_tui_processes(
@@ -226,7 +234,10 @@ def render_overview_view(
         return
 
     if not state.daemon_up:
-        msg = f"Daemon unreachable ({state.last_error or 'waiting for lsgd.sock'}) — retrying every 3s..."
+        if state.offline:
+            msg = "Offline SQLite mode (--offline) — daemon polling disabled; displaying cached readings."
+        else:
+            msg = f"Daemon unreachable ({state.last_error or 'waiting for lsgd.sock'}) — retrying every 3s..."
         safe_addstr(win, y, 1, msg, palette.warn)
         y += 2
 
@@ -495,23 +506,9 @@ def render_inspector_view(
         )
         y += 1
         lines = build_inspect_lines(state.inspect_payload, pid=pid, loading=state.inspect_loading)
-        body_h = max(1, y_end - y)
-        max_scroll = max(0, len(lines) - body_h)
-        state.inspect_scroll = max(0, min(state.inspect_scroll, max_scroll))
-        visible = lines[state.inspect_scroll : state.inspect_scroll + body_h]
-        style_map = {
-            "section": palette.crimson,
-            "ok": palette.ok,
-            "warn": palette.warn,
-            "crit": palette.crit,
-            "muted": palette.muted,
-            "normal": palette.normal,
-        }
-        for s_key, text in visible:
-            if y >= y_end:
-                break
-            safe_addstr(win, y, 1, truncate_middle(text, max(10, width - 2)), style_map.get(s_key, palette.normal))
-            y += 1
+        state.inspect_scroll = render_scrollable_lines(
+            win, lines, state.inspect_scroll, palette, y, y_end, width
+        )
         return
 
     deep = state.status_data.get("deep")
@@ -626,44 +623,4 @@ def render_inspector_view(
         if is_sel:
             safe_addstr(win, y, 1, " " * max(1, width - 2), palette.selected)
         safe_addstr(win, y, 1, line, attr)
-        y += 1
-
-
-def render_history_stub_view(
-    win: Any,
-    _state: TuiState,
-    palette: TuiPalette,
-    y_start: int,
-    y_end: int,
-    width: int,
-) -> None:
-    """View 4 placeholder stub (to be implemented in Phase 3 Run 2)."""
-    if y_start < y_end:
-        draw_section_rule(win, y_start, 1, max(1, width - 2), "Boot & Process History (90d)", palette, "Phase 3 Run 2")
-    if y_start + 2 < y_end:
-        safe_addstr(win, y_start + 2, 2, "History browser view coming in Phase 3 Run 2.", palette.muted)
-    if y_start + 3 < y_end:
-        safe_addstr(win, y_start + 3, 2, "Tip: Use `lsg history boots|procs|trace` CLI for JSON output now.", palette.normal)
-
-
-def render_events_stub_view(
-    win: Any,
-    state: TuiState,
-    palette: TuiPalette,
-    y_start: int,
-    y_end: int,
-    width: int,
-) -> None:
-    """View 5 placeholder stub displaying latest event preview."""
-    y = y_start
-    if y < y_end:
-        draw_section_rule(win, y, 1, max(1, width - 2), "Event History Stream", palette, "Phase 3 Run 2")
-        y += 2
-    if y < y_end and not state.events:
-        safe_addstr(win, y, 2, "Full event stream filters coming in Phase 3 Run 2 (no events cached yet).", palette.muted)
-        return
-    for ev in (state.events or [])[: max(1, y_end - y)]:
-        sev = str(ev.get("severity") or "INFO").upper()
-        line = f"{format_local_hhmmss(ev.get('ts'))} [{sev:<5}] {str(ev.get('category') or ''):<10} {ev.get('message', '')}"
-        safe_addstr(win, y, 2, truncate_middle(line, max(10, width - 4)), severity_attr(palette, sev))
         y += 1

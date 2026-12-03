@@ -390,10 +390,15 @@ def build_parser() -> argparse.ArgumentParser:
     tui_p.add_argument(
         "--view",
         choices=("overview", "hardware", "inspector", "history", "events"),
-        default="overview",
-        help="Initial TUI view (default: overview)",
+        default=None,
+        help="Initial TUI view (default: overview, or history with --offline)",
     )
     tui_p.add_argument("--interval", type=float, default=None, help="Override refresh interval in seconds")
+    tui_p.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run TUI without daemon socket using local SQLite Storage read-only",
+    )
 
     exp_p = sub.add_parser("export", parents=[sock_parent], help="Export diagnostic bundle as JSON")
     exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
@@ -525,7 +530,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "tui":
             from lsg.tui.app import run_tui
-            return run_tui(initial_view=args.view, interval=args.interval)
+            initial_view = args.view if args.view is not None else ("history" if args.offline else "overview")
+            if args.offline:
+                return run_tui(initial_view=initial_view, interval=args.interval, offline=True)
+            return run_tui(initial_view=initial_view, interval=args.interval)
 
         if args.command == "tray":
             from lsg.ui.tray import run_tray
