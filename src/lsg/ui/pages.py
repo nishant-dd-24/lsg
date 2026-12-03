@@ -49,6 +49,119 @@ def _series_values(series_map: dict[str, list[dict[str, Any]]], metric: str) -> 
     return [float(pt["value"]) for pt in rows if pt.get("status") == "OK" and isinstance(pt.get("value"), (int, float))]
 
 
+def _extract_fan_rpm(readings: dict[str, Any], deep: dict[str, Any] | None, fan_key: str) -> int | None:
+    val = reading_num(readings, f"fan.{fan_key}_rpm")
+    if val is None and isinstance(deep, dict):
+        fans = deep.get("fans")
+        if isinstance(fans, dict):
+            raw = fans.get(f"{fan_key}_rpm")
+            if isinstance(raw, (int, float)):
+                val = float(raw)
+    return int(round(val)) if val is not None else None
+
+
+def _group_cores_by_kind(cores: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
+    p_cores = [c for c in cores if str(c.get("kind", "")).upper() == "P"]
+    e_cores = [c for c in cores if str(c.get("kind", "")).upper() == "E"]
+    other = [c for c in cores if str(c.get("kind", "")).upper() not in ("P", "E")]
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    if p_cores:
+        groups.append(("P-Cores", p_cores))
+    if e_cores:
+        groups.append(("E-Cores", e_cores))
+    if other:
+        groups.append(("Other Cores", other))
+    return groups
+
+
+def _classify_cstate_bucket(name: str) -> str:
+    up = name.strip().upper()
+    if up == "C0":
+        return "C0 Active"
+    if up == "POLL" or up.startswith("C1"):
+        return "C1"
+    if up.startswith("C8") or up.startswith("C10") or up.startswith("C9"):
+        return "C8/C10"
+    return "C6"
+
+
+def _aggregate_cstate_residency(
+    cpus: list[dict[str, Any]],
+) -> tuple[dict[str, float], dict[str, float]] | None:
+    raw_sums: dict[str, float] = {}
+    samples = 0
+    for cpu in cpus:
+        cs = cpu.get("cstate_pct")
+        if not isinstance(cs, dict) or not cs:
+            continue
+        samples += 1
+        for k, v in cs.items():
+            if isinstance(v, (int, float)):
+                raw_sums[str(k)] = raw_sums.get(str(k), 0.0) + float(v)
+    if samples == 0 or not raw_sums:
+        return None
+
+    raw_avg = {k: round(v / samples, 1) for k, v in raw_sums.items()}
+    buckets = {"C0 Active": 0.0, "C1": 0.0, "C6": 0.0, "C8/C10": 0.0}
+    for k, pct in raw_avg.items():
+        b = _classify_cstate_bucket(k)
+        buckets[b] += pct
+
+    total = sum(buckets.values())
+    if total > 0:
+        buckets = {k: round(v / total * 100.0, 1) for k, v in buckets.items()}
+    return buckets, raw_avg
+
+
+class _CStateResidencyBar(Gtk.DrawingArea):
+    """Lightweight static stacked Cairo bar showing aggregated C-state residency."""
+
+    _SEGMENTS = (
+        ("C0 Active", RGB_CRIMSON),
+        ("C1", RGB_WARN),
+        ("C6", RGB_STEEL),
+        ("C8/C10", RGB_OK),
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.add_css_class("lsg-cstate-bar")
+        self.set_content_height(16)
+        self.set_hexpand(True)
+        self._buckets: dict[str, float] | None = None
+        self.set_draw_func(self._on_draw)
+
+    def set_buckets(self, buckets: dict[str, float] | None) -> None:
+        self._buckets = dict(buckets) if buckets is not None else None
+        self.queue_draw()
+
+    def _on_draw(self, _area: Gtk.DrawingArea, cr: Any, width: int, height: int) -> None:
+        if width <= 2 or height <= 2:
+            return
+        cr.set_source_rgb(0x12 / 255.0, 0x14 / 255.0, 0x1A / 255.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+        if not self._buckets:
+            return
+
+        total = sum(max(0.0, self._buckets.get(k, 0.0)) for k, _ in self._SEGMENTS)
+        if total <= 0:
+            return
+
+        x = 0.0
+        for idx, (key, color) in enumerate(self._SEGMENTS):
+            val = max(0.0, self._buckets.get(key, 0.0))
+            if val <= 0:
+                continue
+            seg_w = (width - x) if idx == len(self._SEGMENTS) - 1 else (val / total) * width
+            if seg_w <= 0.5:
+                continue
+            cr.set_source_rgb(*color)
+            cr.rectangle(x, 0, seg_w, height)
+            cr.fill()
+            x += seg_w
+
+
 class OverviewPage:
     """Overview page with hero banner, 3 sparkline KPI cards, and full-width history chart."""
 
@@ -93,15 +206,17 @@ class OverviewPage:
         gpu_t = cfg["thresholds"]["gpu"]
         mem_t = cfg["thresholds"]["memory"]
 
-        self.cpu_card, self.cpu_val, self.cpu_pill, self.cpu_detail, self.cpu_chart = self._make_kpi_card(
+        self.cpu_card, self.cpu_val, self.cpu_pill, self.cpu_detail, self.cpu_chart, self.cpu_fan_badge = self._make_kpi_card(
             "CPU",
             SparklineChart(min_val=25.0, max_val=105.0, warn_threshold=cpu_t["warn_temp_c"], crit_threshold=cpu_t["crit_temp_c"], height=78),
+            fan_placeholder="CPU Fan —",
         )
-        self.gpu_card, self.gpu_val, self.gpu_pill, self.gpu_detail, self.gpu_chart = self._make_kpi_card(
+        self.gpu_card, self.gpu_val, self.gpu_pill, self.gpu_detail, self.gpu_chart, self.gpu_fan_badge = self._make_kpi_card(
             "RTX 3050 dGPU",
             SparklineChart(min_val=25.0, max_val=95.0, warn_threshold=gpu_t["warn_temp_c"], crit_threshold=gpu_t["crit_temp_c"], height=78),
+            fan_placeholder="GPU Fan —",
         )
-        self.mem_card, self.mem_val, self.mem_pill, self.mem_detail, self.mem_chart = self._make_kpi_card(
+        self.mem_card, self.mem_val, self.mem_pill, self.mem_detail, self.mem_chart, _ = self._make_kpi_card(
             "Memory & Storage",
             SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=mem_t["warn_used_pct"], crit_threshold=mem_t["crit_used_pct"], height=78),
         )
@@ -133,7 +248,12 @@ class OverviewPage:
         hist_card.append(self.history_chart)
         self.root.append(hist_card)
 
-    def _make_kpi_card(self, title: str, chart: SparklineChart) -> tuple[Gtk.Box, AnimatedNumberLabel, Gtk.Label, Gtk.Label, SparklineChart]:
+    def _make_kpi_card(
+        self,
+        title: str,
+        chart: SparklineChart,
+        fan_placeholder: str | None = None,
+    ) -> tuple[Gtk.Box, AnimatedNumberLabel, Gtk.Label, Gtk.Label, SparklineChart, Gtk.Label | None]:
         card = make_card(elevated=False, spacing=8)
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         tl = make_section_label(title)
@@ -143,9 +263,21 @@ class OverviewPage:
         top.append(tl)
         top.append(pill)
 
+        val_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         val = AnimatedNumberLabel("—")
         val.add_css_class("lsg-big")
         val.set_xalign(0.0)
+        val.set_hexpand(True)
+        val_row.append(val)
+
+        fan_badge: Gtk.Label | None = None
+        if fan_placeholder is not None:
+            fan_badge = Gtk.Label(label=fan_placeholder)
+            fan_badge.add_css_class("lsg-badge")
+            fan_badge.add_css_class("lsg-mono-muted")
+            fan_badge.set_valign(Gtk.Align.CENTER)
+            fan_badge.set_tooltip_text("hwmon:dell_smm")
+            val_row.append(fan_badge)
 
         detail = Gtk.Label(label="—")
         detail.add_css_class("lsg-muted")
@@ -153,14 +285,15 @@ class OverviewPage:
         detail.set_ellipsize(Pango.EllipsizeMode.END)
 
         card.append(top)
-        card.append(val)
+        card.append(val_row)
         card.append(detail)
         card.append(chart)
-        return card, val, pill, detail, chart
+        return card, val, pill, detail, chart, fan_badge
 
     def update(self, data: dict[str, Any], cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         readings = data["readings"]
+        deep = data.get("deep")
         series = data.get("series", {})
         audit = data["audit"]
         daemon_up = data["daemon_up"]
@@ -200,6 +333,9 @@ class OverviewPage:
         cpu_st = metric_status(cpu_num, cpu_raw_st, cfg["thresholds"]["cpu"]["warn_temp_c"], cfg["thresholds"]["cpu"]["crit_temp_c"])
         self.cpu_val.set_animated_value(cpu_num, unit="°C", decimals=1, fallback_text=cpu_txt)
         update_status_pill(self.cpu_pill, cpu_st, cpu_st)
+        cpu_rpm = _extract_fan_rpm(readings, deep, "cpu")
+        if self.cpu_fan_badge is not None:
+            self.cpu_fan_badge.set_text(f"CPU Fan {cpu_rpm} RPM" if cpu_rpm is not None else "CPU Fan —")
         self.cpu_detail.set_text(
             f"Util {format_reading(readings, 'cpu.util_pct')[0]}  ·  Load {format_reading(readings, 'system.load_1m')[0]}"
         )
@@ -215,6 +351,9 @@ class OverviewPage:
         gpu_st = metric_status(gpu_num, gpu_raw_st, cfg["thresholds"]["gpu"]["warn_temp_c"], cfg["thresholds"]["gpu"]["crit_temp_c"])
         self.gpu_val.set_animated_value(gpu_num, unit="°C", decimals=0, fallback_text=gpu_txt)
         update_status_pill(self.gpu_pill, "SLEEPING" if gpu_raw_st == "SUSPENDED" else gpu_st, gpu_st)
+        gpu_rpm = _extract_fan_rpm(readings, deep, "gpu")
+        if self.gpu_fan_badge is not None:
+            self.gpu_fan_badge.set_text(f"GPU Fan {gpu_rpm} RPM" if gpu_rpm is not None else "GPU Fan —")
         if gpu_raw_st == "SUSPENDED":
             update_status_pill(self.pill_gpu, "dGPU Sleeping", "SUSPENDED")
             self.gpu_detail.set_text("D3cold runtime-suspended · zero-wake")
@@ -321,6 +460,94 @@ class HardwarePage:
         c_mem.append(self.chart_mem)
         self.root.append(c_mem)
 
+        # Silicon & Thermal Matrix (Tier 2 hardware scope)
+        self.root.append(make_section_label("Silicon & Thermal Matrix"))
+
+        # Matrix Card 1: Physical Core Thermals (coretemp)
+        cores_card = make_card(spacing=10)
+        cores_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cores_title = make_section_label("Physical Core Thermals (coretemp)")
+        cores_title.set_hexpand(True)
+        cores_title.set_valign(Gtk.Align.CENTER)
+        self.cores_pill = make_status_pill("Awaiting Tier 2", "UNAVAILABLE")
+        cores_hdr.append(cores_title)
+        cores_hdr.append(self.cores_pill)
+        self.cores_src_lbl = Gtk.Label(label="/sys/class/hwmon/*/temp*_input")
+        self.cores_src_lbl.add_css_class("lsg-mono-muted")
+        self.cores_src_lbl.set_xalign(0.0)
+        self.cores_src_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.cores_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        cores_card.set_tooltip_text("/sys/class/hwmon/.../temp*_input")
+        cores_card.append(cores_hdr)
+        cores_card.append(self.cores_src_lbl)
+        cores_card.append(self.cores_box)
+        self.root.append(cores_card)
+
+        self._cores_sig: Any = None
+        self._core_group_boxes: dict[str, Gtk.Box] = {}
+        self._core_widgets: dict[tuple[Any, str], tuple[Gtk.Box, Gtk.Label, Gtk.ProgressBar]] = {}
+
+        # Matrix Card 2: Logical CPU Load & Frequency
+        cpus_card = make_card(spacing=10)
+        cpus_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cpus_title = make_section_label("Logical CPU Load & Frequency")
+        cpus_title.set_hexpand(True)
+        cpus_title.set_valign(Gtk.Align.CENTER)
+        self.cpus_pill = make_status_pill("0 CPUs", "UNAVAILABLE")
+        cpus_hdr.append(cpus_title)
+        cpus_hdr.append(self.cpus_pill)
+        cpus_src = Gtk.Label(label="/proc/stat · /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
+        cpus_src.add_css_class("lsg-mono-muted")
+        cpus_src.set_xalign(0.0)
+        cpus_src.set_ellipsize(Pango.EllipsizeMode.END)
+        self.cpus_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cpus_card.set_tooltip_text("/proc/stat + /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
+        cpus_card.append(cpus_hdr)
+        cpus_card.append(cpus_src)
+        cpus_card.append(self.cpus_box)
+        self.root.append(cpus_card)
+
+        self._cpus_sig: Any = None
+        self._cpu_widgets: dict[int, tuple[Gtk.Box, Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = {}
+
+        # Matrix Card 3: C-State Residency (cpuidle)
+        cstate_card = make_card(spacing=8)
+        cstate_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cstate_title = make_section_label("C-State Residency (cpuidle)")
+        cstate_title.set_hexpand(True)
+        cstate_title.set_valign(Gtk.Align.CENTER)
+        self.cstate_summary_lbl = Gtk.Label(label="Sampling deltas...")
+        self.cstate_summary_lbl.add_css_class("lsg-mono-muted")
+        cstate_hdr.append(cstate_title)
+        cstate_hdr.append(self.cstate_summary_lbl)
+
+        cstate_src = Gtk.Label(label="/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
+        cstate_src.add_css_class("lsg-mono-muted")
+        cstate_src.set_xalign(0.0)
+        self.cstate_bar = _CStateResidencyBar()
+        self.cstate_bar.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
+        cstate_card.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
+
+        leg_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.leg_c0 = LegendItem("C0 Active", "lsg-dot-crimson")
+        self.leg_c1 = LegendItem("C1", "lsg-dot-warn")
+        self.leg_c6 = LegendItem("C6", "lsg-dot-steel")
+        self.leg_c8 = LegendItem("C8/C10", "lsg-dot-ok")
+        for leg in (self.leg_c0, self.leg_c1, self.leg_c6, self.leg_c8):
+            leg_row.append(leg)
+
+        self.cstate_raw_lbl = Gtk.Label(label="Waiting for Tier 2 cpuidle delta samples...")
+        self.cstate_raw_lbl.add_css_class("lsg-mono-muted")
+        self.cstate_raw_lbl.set_xalign(0.0)
+        self.cstate_raw_lbl.set_wrap(True)
+
+        cstate_card.append(cstate_hdr)
+        cstate_card.append(cstate_src)
+        cstate_card.append(self.cstate_bar)
+        cstate_card.append(leg_row)
+        cstate_card.append(self.cstate_raw_lbl)
+        self.root.append(cstate_card)
+
         # Bottom 2-column grid: Sensors & Filesystems
         bottom = Gtk.Grid(column_spacing=14, row_spacing=14)
         bottom.set_column_homogeneous(True)
@@ -332,6 +559,8 @@ class HardwarePage:
             ("CPU Utilization", "cpu.util_pct"),
             ("CPU Effective Temp", "cpu.temp_c"),
             ("CPU Package Peak", "cpu.package_temp_c"),
+            ("CPU Fan Speed", "fan.cpu_rpm"),
+            ("GPU Fan Speed", "fan.gpu_rpm"),
             ("GPU Temperature", "gpu.temp_c"),
             ("GPU Utilization", "gpu.util_pct"),
             ("GPU VRAM Used", "gpu.vram_used_mib"),
@@ -358,9 +587,23 @@ class HardwarePage:
 
         self.root.append(bottom)
 
+    def cancel_animations(self) -> None:
+        for ch in (self.chart_cpu, self.chart_gpu, self.chart_mem):
+            ch.cancel_animation()
+        for _, _, bar, _ in self._fs_widgets.values():
+            if hasattr(bar, "cancel_animation"):
+                bar.cancel_animation()
+        for _, _, bar in self._core_widgets.values():
+            if hasattr(bar, "cancel_animation"):
+                bar.cancel_animation()
+        for _, _, bar, _ in self._cpu_widgets.values():
+            if hasattr(bar, "cancel_animation"):
+                bar.cancel_animation()
+
     def update(self, data: dict[str, Any], cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         readings = data["readings"]
+        deep = data.get("deep")
         series = data.get("series", {})
 
         self.leg_cpu_t.set_value(format_reading(readings, "cpu.temp_c")[0])
@@ -390,8 +633,13 @@ class HardwarePage:
             ChartSeries("Swap Used", _series_values(series, "swap.used_pct"), RGB_WARN, fill=False),
         ])
 
+        self._update_silicon_matrix(deep, cfg)
+
         for key, row in self.sensor_rows.items():
-            if key == "system.uptime_sec":
+            if key in ("fan.cpu_rpm", "fan.gpu_rpm"):
+                rpm = _extract_fan_rpm(readings, deep, "cpu" if key == "fan.cpu_rpm" else "gpu")
+                row.update(f"{rpm} RPM" if rpm is not None else "—", "OK" if rpm is not None else "UNAVAILABLE")
+            elif key == "system.uptime_sec":
                 r = readings.get(key)
                 if r and r.get("status") == "OK":
                     row.update(format_uptime(r.get("value")), "OK")
@@ -452,6 +700,202 @@ class HardwarePage:
                 update_status_pill(mode_pill, mode.upper(), mode_st)
                 update_progress_bar(bar, used_pct / 100.0, bar_st)
                 sub.set_text(f"{used_pct:.1f}% used  ·  {free_gib} GiB free")
+
+    def _update_silicon_matrix(self, deep: dict[str, Any] | None, cfg: dict[str, Any]) -> None:
+        cores = (deep.get("cores") or []) if isinstance(deep, dict) else []
+        cpus = (deep.get("cpus") or []) if isinstance(deep, dict) else []
+        deep_missing = not isinstance(deep, dict)
+        self._update_core_thermals(cores, deep_missing, cfg)
+        self._update_logical_cpus(cpus, deep_missing)
+        self._update_cstates(cpus, deep_missing)
+
+    def _update_core_thermals(self, cores: list[dict[str, Any]], deep_missing: bool, cfg: dict[str, Any]) -> None:
+        if not cores:
+            empty_sig = ("empty", deep_missing)
+            if self._cores_sig != empty_sig:
+                clear_box(self.cores_box)
+                self._core_widgets.clear()
+                self._core_group_boxes.clear()
+                msg = "Waiting for Tier 2 hardware telemetry..." if deep_missing else "No per-core thermal sensors detected."
+                lbl = Gtk.Label(label=msg)
+                lbl.add_css_class("lsg-muted")
+                lbl.set_xalign(0.0)
+                self.cores_box.append(lbl)
+                self._cores_sig = empty_sig
+            update_status_pill(self.cores_pill, "Awaiting Tier 2" if deep_missing else "0 cores", "UNAVAILABLE")
+            self.cores_src_lbl.set_text("/sys/class/hwmon/*/temp*_input")
+            return
+
+        sig = tuple((c.get("core_id"), str(c.get("kind", "unknown")), str(c.get("label", ""))) for c in cores)
+        if sig != self._cores_sig:
+            clear_box(self.cores_box)
+            self._core_widgets.clear()
+            self._core_group_boxes.clear()
+            for group_name, group_cores in _group_cores_by_kind(cores):
+                grp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                grp_box.append(make_section_label(f"{group_name} ({len(group_cores)})"))
+                grid = Gtk.Grid(column_spacing=8, row_spacing=8)
+                grid.set_column_homogeneous(True)
+                for idx, core in enumerate(group_cores):
+                    kind = str(core.get("kind", "unknown")).upper()
+                    lbl_text = str(core.get("label") or f"Core {core.get('core_id', idx)}")
+                    tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                    tile.add_css_class("lsg-core-tile")
+                    tile.add_css_class("lsg-core-tile-unavailable")
+
+                    top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    name_lbl = Gtk.Label(label=lbl_text)
+                    name_lbl.add_css_class("lsg-mono")
+                    name_lbl.set_xalign(0.0)
+                    name_lbl.set_hexpand(True)
+                    top.append(name_lbl)
+
+                    if kind in ("P", "E"):
+                        k_badge = Gtk.Label(label=kind)
+                        k_badge.add_css_class("lsg-badge")
+                        k_badge.add_css_class("lsg-badge-p" if kind == "P" else "lsg-badge-e")
+                        top.append(k_badge)
+
+                    pill = make_status_pill("—", "UNAVAILABLE")
+                    top.append(pill)
+                    bar = make_progress_bar("OK")
+
+                    tile.append(top)
+                    tile.append(bar)
+                    grid.attach(tile, idx % 4, idx // 4, 1, 1)
+                    self._core_widgets[(core.get("core_id"), lbl_text)] = (tile, pill, bar)
+                grp_box.append(grid)
+                self._core_group_boxes[group_name] = grp_box
+                self.cores_box.append(grp_box)
+            self._cores_sig = sig
+
+        warn_c = cfg["thresholds"]["cpu"]["warn_temp_c"]
+        crit_c = cfg["thresholds"]["cpu"]["crit_temp_c"]
+        worst_rank = 0
+        for core in cores:
+            lbl_text = str(core.get("label") or f"Core {core.get('core_id', '')}")
+            tile, pill, bar = self._core_widgets[(core.get("core_id"), lbl_text)]
+            temp_c = core.get("temp_c")
+            alarm = bool(core.get("crit_alarm", False))
+            num = float(temp_c) if isinstance(temp_c, (int, float)) else None
+            st = "CRIT" if alarm else metric_status(num, "OK" if num is not None else "UNAVAILABLE", warn_c, crit_c)
+            worst_rank = max(worst_rank, 2 if st == "CRIT" else (1 if st == "WARN" else 0))
+
+            update_status_pill(pill, f"{num:.1f}°C" if num is not None else "—", st)
+            frac = max(0.0, min(1.0, (num - 20.0) / max(30.0, float(crit_c) - 10.0))) if num is not None else 0.0
+            update_progress_bar(bar, frac, st)
+            for suf in ("ok", "warn", "crit", "unavailable"):
+                tile.remove_css_class(f"lsg-core-tile-{suf}")
+            tile.add_css_class(f"lsg-core-tile-{st.lower() if st in ('OK', 'WARN', 'CRIT') else 'unavailable'}")
+            tile.set_tooltip_text(str(core.get("source") or "/sys/class/hwmon/.../temp*_input"))
+
+        overall = ("OK", "WARN", "CRIT")[worst_rank]
+        update_status_pill(self.cores_pill, f"{len(cores)} cores", overall)
+        first_src = cores[0].get("source")
+        if isinstance(first_src, str) and first_src:
+            self.cores_src_lbl.set_text(f"{Path(first_src).parent}/temp*_input")
+
+    def _update_logical_cpus(self, cpus: list[dict[str, Any]], deep_missing: bool) -> None:
+        if not cpus:
+            empty_sig = ("empty", deep_missing)
+            if self._cpus_sig != empty_sig:
+                clear_box(self.cpus_box)
+                self._cpu_widgets.clear()
+                msg = "Waiting for Tier 2 hardware telemetry..." if deep_missing else "No logical CPU metrics available."
+                lbl = Gtk.Label(label=msg)
+                lbl.add_css_class("lsg-muted")
+                lbl.set_xalign(0.0)
+                self.cpus_box.append(lbl)
+                self._cpus_sig = empty_sig
+            update_status_pill(self.cpus_pill, "Awaiting Tier 2" if deep_missing else "0 CPUs", "UNAVAILABLE")
+            return
+
+        sig = tuple((int(c["cpu_id"]), str(c.get("kind", "unknown"))) for c in cpus)
+        if sig != self._cpus_sig:
+            clear_box(self.cpus_box)
+            self._cpu_widgets.clear()
+            grid = Gtk.Grid(column_spacing=8, row_spacing=8)
+            grid.set_column_homogeneous(True)
+            for idx, cpu in enumerate(cpus):
+                cpu_id = int(cpu["cpu_id"])
+                kind = str(cpu.get("kind", "unknown")).upper()
+                cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                cell.add_css_class("lsg-cpu-cell")
+                cell.set_tooltip_text(
+                    f"/proc/stat (cpu{cpu_id}) + /sys/devices/system/cpu/cpu{cpu_id}/cpufreq/scaling_cur_freq"
+                )
+
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                id_lbl = Gtk.Label(label=f"cpu{cpu_id}")
+                id_lbl.add_css_class("lsg-mono")
+                id_lbl.set_xalign(0.0)
+                top.append(id_lbl)
+
+                if kind in ("P", "E"):
+                    tag = Gtk.Label(label=kind)
+                    tag.add_css_class("lsg-badge")
+                    tag.add_css_class("lsg-badge-p" if kind == "P" else "lsg-badge-e")
+                    top.append(tag)
+
+                freq_lbl = Gtk.Label(label="— MHz")
+                freq_lbl.add_css_class("lsg-mono-muted")
+                freq_lbl.set_xalign(1.0)
+                freq_lbl.set_hexpand(True)
+                top.append(freq_lbl)
+
+                bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                bar = make_progress_bar("OK")
+                pct_lbl = Gtk.Label(label="—%")
+                pct_lbl.add_css_class("lsg-mono-muted")
+                pct_lbl.set_width_chars(5)
+                pct_lbl.set_xalign(1.0)
+                bot.append(bar)
+                bot.append(pct_lbl)
+
+                cell.append(top)
+                cell.append(bot)
+                grid.attach(cell, idx % 4, idx // 4, 1, 1)
+                self._cpu_widgets[cpu_id] = (cell, freq_lbl, bar, pct_lbl)
+            self.cpus_box.append(grid)
+            self._cpus_sig = sig
+
+        update_status_pill(self.cpus_pill, f"{len(cpus)} CPUs", "OK")
+        for cpu in cpus:
+            cpu_id = int(cpu["cpu_id"])
+            _, freq_lbl, bar, pct_lbl = self._cpu_widgets[cpu_id]
+            freq = cpu.get("freq_mhz")
+            freq_lbl.set_text(f"{int(round(freq))} MHz" if isinstance(freq, (int, float)) else "— MHz")
+            util = cpu.get("util_pct")
+            if isinstance(util, (int, float)):
+                u = float(util)
+                st = "CRIT" if u >= 90.0 else ("WARN" if u >= 70.0 else "OK")
+                update_progress_bar(bar, u / 100.0, st)
+                pct_lbl.set_text(f"{u:.0f}%")
+            else:
+                update_progress_bar(bar, 0.0, "UNAVAILABLE")
+                pct_lbl.set_text("—%")
+
+    def _update_cstates(self, cpus: list[dict[str, Any]], deep_missing: bool) -> None:
+        agg = _aggregate_cstate_residency(cpus)
+        if agg is None:
+            self.cstate_bar.set_buckets(None)
+            self.cstate_summary_lbl.set_text("Awaiting Tier 2" if deep_missing else "Sampling cpuidle deltas...")
+            for leg in (self.leg_c0, self.leg_c1, self.leg_c6, self.leg_c8):
+                leg.set_value("—")
+            self.cstate_raw_lbl.set_text("Waiting for Tier 2 cpuidle delta samples...")
+            return
+
+        buckets, raw_avg = agg
+        self.cstate_bar.set_buckets(buckets)
+        c0 = buckets["C0 Active"]
+        idle = max(0.0, 100.0 - c0)
+        self.cstate_summary_lbl.set_text(f"C0 {c0:.1f}% · Idle {idle:.1f}%")
+        self.leg_c0.set_value(f"{buckets['C0 Active']:.1f}%")
+        self.leg_c1.set_value(f"{buckets['C1']:.1f}%")
+        self.leg_c6.set_value(f"{buckets['C6']:.1f}%")
+        self.leg_c8.set_value(f"{buckets['C8/C10']:.1f}%")
+        raw_str = " · ".join(f"{k} {v:.1f}%" for k, v in raw_avg.items())
+        self.cstate_raw_lbl.set_text(f"Kernel states: {raw_str}")
 
 
 class ProtectionPage:

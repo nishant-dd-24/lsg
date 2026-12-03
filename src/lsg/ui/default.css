@@ -179,6 +179,7 @@ button.lsg-nav-btn.active {
 .lsg-dot-suspended { background-color: #8B92A3; }
 .lsg-dot-unavailable { background-color: #5E6577; }
 .lsg-dot-crimson { background-color: #8C2434; }
+.lsg-dot-steel { background-color: #6EA8E0; }
 
 .lsg-pill {
     background-color: #181A23;
@@ -401,4 +402,119 @@ switch.lsg-switch slider {
 .lsg-row-sep {
     border-bottom: 1px solid #252834;
     padding-bottom: 8px;
+}
+
+/* Silicon & Thermal Matrix (HardwarePage) */
+.lsg-core-tile {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+.lsg-core-tile-ok {
+    border-color: #244738;
+}
+
+.lsg-core-tile-warn {
+    border-color: #4D3A1F;
+    background-color: #1C1712;
+}
+
+.lsg-core-tile-crit {
+    border-color: #57232C;
+    background-color: #221318;
+}
+
+.lsg-core-tile-unavailable {
+    border-color: #252834;
+}
+
+.lsg-badge-p {
+    background-color: #2A131A;
+    color: #ECEEF2;
+    border-color: #8C2434;
+}
+
+.lsg-badge-e {
+    background-color: #13212E;
+    color: #6EA8E0;
+    border-color: #23425E;
+}
+
+.lsg-cpu-cell {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    padding: 7px 9px;
+}
+
+.lsg-cstate-bar {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 6px;
+}
+
+/* Kernel & Process Inspector (InspectorPage) */
+.lsg-runq-cell {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 6px;
+    padding: 5px 7px;
+}
+
+.lsg-runq-busy {
+    background-color: #13251E;
+    border-color: #244738;
+}
+
+.lsg-runq-contended {
+    background-color: #2A1419;
+    border-color: #8C2434;
+}
+
+.lsg-wake-row {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-left: 3px solid #E0A458;
+    border-radius: 7px;
+    padding: 7px 10px;
+}
+
+.lsg-search {
+    background-color: #12141A;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+
+button.lsg-proc-row {
+    background-color: #12141A;
+    background-image: none;
+    color: #ECEEF2;
+    border: 1px solid #252834;
+    border-radius: 7px;
+    padding: 6px 10px;
+    box-shadow: none;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+button.lsg-proc-row:hover {
+    background-color: #181A23;
+    border-color: #5A1A26;
+}
+
+button.lsg-proc-row.active {
+    background-color: #1E151B;
+    border-color: #8C2434;
+    border-left: 3px solid #8C2434;
+}
+
+.lsg-drawer-section {
+    background-color: #12141A;
+    border: 1px solid #252834;
+    border-radius: 8px;
+    padding: 9px 11px;
 }
