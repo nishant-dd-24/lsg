@@ -5,7 +5,7 @@ import curses
 from datetime import datetime
 import locale
 import sys
-from typing import Any
+from typing import Any, Sequence
 
 from lsg.tui.theme import TuiPalette, severity_attr
 
@@ -16,6 +16,9 @@ VIEW_TABS = (
     ("4", "history", "History"),
     ("5", "events", "Events"),
 )
+
+UNICODE_SPARK_BARS = "▁▂▃▄▅▆▇█"
+ASCII_SPARK_BARS = "_.-:=+*#"
 
 
 def supports_utf8() -> bool:
@@ -48,6 +51,19 @@ def format_kib(val: Any) -> str:
     return f"{int(round(kib))} KiB"
 
 
+def format_bytes_compact(val: Any) -> str:
+    if not isinstance(val, (int, float)) or val < 0:
+        return "—"
+    b = float(val)
+    if b >= 1024.0 * 1024.0 * 1024.0:
+        return f"{b / (1024.0 * 1024.0 * 1024.0):.1f}G"
+    if b >= 1024.0 * 1024.0:
+        return f"{b / (1024.0 * 1024.0):.1f}M"
+    if b >= 1024.0:
+        return f"{b / 1024.0:.0f}K"
+    return f"{int(round(b))}B"
+
+
 def format_duration(seconds: Any) -> str:
     if not isinstance(seconds, (int, float)) or seconds < 0:
         return "—"
@@ -71,6 +87,111 @@ def format_local_hhmmss(ts: str | None) -> str:
         return datetime.fromisoformat(str(ts)).astimezone().strftime("%H:%M:%S")
     except ValueError:
         return str(ts)[:8]
+
+
+def format_local_short_dt(ts: str | None) -> str:
+    if not ts:
+        return "—"
+    try:
+        return datetime.fromisoformat(str(ts)).astimezone().strftime("%m-%d %H:%M:%S")
+    except ValueError:
+        return str(ts)[:14]
+
+
+def format_proc_duration(started_at: str | None, ended_at: str | None) -> str:
+    """Format process lifetime duration cleanly, or 'Running' if still active."""
+    if not ended_at:
+        return "Running"
+    if not started_at:
+        return "—"
+    try:
+        dt_s = datetime.fromisoformat(str(started_at))
+        dt_e = datetime.fromisoformat(str(ended_at))
+        if (dt_s.tzinfo is None) != (dt_e.tzinfo is None):
+            dt_s = dt_s.replace(tzinfo=None)
+            dt_e = dt_e.replace(tzinfo=None)
+        sec = max(0.0, (dt_e - dt_s).total_seconds())
+    except ValueError:
+        return "—"
+    if sec < 1.0:
+        return f"{sec:.2f}s"
+    if sec < 60.0:
+        return f"{int(round(sec))}s"
+    mins, rem_s = divmod(int(sec), 60)
+    if mins < 60:
+        return f"{mins}m {rem_s}s"
+    hours, rem_m = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}h {rem_m}m"
+    days, rem_h = divmod(hours, 24)
+    return f"{days}d {rem_h}h"
+
+
+def format_exit_status(exit_code: Any, ended_at: Any) -> tuple[str, str]:
+    """Return (display_text, semantic_status) for a process exit code."""
+    if exit_code is None:
+        return ("RUN", "OK") if not ended_at else ("—", "UNAVAILABLE")
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        return ("—", "UNAVAILABLE")
+    if code == 0:
+        return ("0", "OK")
+    if code >= 128 or code < 0:
+        return (str(code), "CRIT")
+    return (str(code), "WARN")
+
+
+def format_cpu_ms(user_ms: Any, sys_ms: Any) -> str:
+    if user_ms is None and sys_ms is None:
+        return "—"
+    try:
+        total_ms = max(0, int(user_ms or 0) + int(sys_ms or 0))
+    except (TypeError, ValueError):
+        return "—"
+    if total_ms < 1000:
+        return f"{total_ms}ms"
+    if total_ms < 60000:
+        return f"{total_ms / 1000.0:.2f}s"
+    return format_duration(total_ms / 1000.0)
+
+
+def build_sparkline(
+    values: Sequence[float | int],
+    min_val: float | None = 0.0,
+    max_val: float | None = None,
+    width: int | None = None,
+    utf8: bool | None = None,
+) -> str:
+    """Render a compact Unicode (▁▂▃▄▅▆▇█) or ASCII (_.-:=+*#) sparkline."""
+    pts = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not pts:
+        return ""
+    if width is not None and width > 0 and len(pts) > width:
+        bucketed: list[float] = []
+        n = len(pts)
+        for i in range(width):
+            start = (i * n) // width
+            end = max(start + 1, ((i + 1) * n) // width)
+            bucketed.append(max(pts[start:end]))
+        pts = bucketed
+
+    lo = min(pts) if min_val is None else float(min_val)
+    hi = max(pts) if max_val is None else max(float(max_val), max(pts))
+    use_utf8 = supports_utf8() if utf8 is None else utf8
+    glyphs = UNICODE_SPARK_BARS if use_utf8 else ASCII_SPARK_BARS
+    levels = len(glyphs) - 1
+    span = hi - lo
+    out: list[str] = []
+    for val in pts:
+        if span <= 0:
+            idx = levels if val > lo else 0
+        else:
+            norm = max(0.0, min(1.0, (val - lo) / span))
+            idx = int(round(norm * levels))
+            idx = max(0, min(levels, idx))
+        out.append(glyphs[idx])
+    return "".join(out)
 
 
 def truncate_middle(text: str, max_len: int) -> str:
@@ -274,3 +395,40 @@ def draw_footer(
         avail = max_x - len(left) - 3
         msg = truncate_middle(status_msg, avail)
         safe_addstr(win, y, max_x - len(msg) - 2, msg, palette.warn)
+
+
+def render_scrollable_lines(
+    win: Any,
+    lines: Sequence[tuple[str, str]],
+    scroll_offset: int,
+    palette: TuiPalette,
+    y_start: int,
+    y_end: int,
+    width: int,
+    x: int = 1,
+) -> int:
+    """Render styled (style_key, text) rows with clamped scroll; returns clamped offset."""
+    body_h = max(1, y_end - y_start)
+    max_scroll = max(0, len(lines) - body_h)
+    clamped = max(0, min(scroll_offset, max_scroll))
+    style_map = {
+        "section": palette.crimson,
+        "ok": palette.ok,
+        "warn": palette.warn,
+        "crit": palette.crit,
+        "muted": palette.muted,
+        "normal": palette.normal,
+        "accent": palette.accent,
+        "steel": palette.steel,
+        "selected": palette.selected,
+    }
+    y = y_start
+    for s_key, text in lines[clamped : clamped + body_h]:
+        if y >= y_end:
+            break
+        attr = style_map.get(s_key, palette.normal)
+        if s_key == "selected":
+            safe_addstr(win, y, x, " " * max(1, width - x - 1), palette.selected)
+        safe_addstr(win, y, x, truncate_middle(text, max(10, width - x - 1)), attr)
+        y += 1
+    return clamped
