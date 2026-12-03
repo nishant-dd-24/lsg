@@ -1,6 +1,7 @@
-"""Live Kernel & Process Explorer page for the LSG GTK4 dashboard."""
+"""Live Kernel & 90-Day History Explorer page for the LSG GTK4 dashboard."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import threading
 from typing import Any, Callable
 
@@ -11,11 +12,14 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
+from lsg.ui.charts import RGB_CRIMSON, RGB_STEEL, ChartSeries, MultiSeriesChart
 from lsg.ui.widgets import (
+    LegendItem,
     TelemetryRow,
     clear_box,
     format_local_time,
     make_card,
+    make_dot,
     make_section_label,
     make_status_pill,
     update_status_pill,
@@ -28,13 +32,15 @@ SORT_OPTIONS = (
     ("runnable", "Runnable First"),
 )
 
+TIME_FILTERS = ("1h", "24h", "7d", "30d", "90d")
+
 
 def filter_and_sort_processes(
     processes: list[dict[str, Any]],
     query: str = "",
     sort_mode: str = "runnable",
 ) -> list[dict[str, Any]]:
-    """Filter processes by comm/pid/cmdline and sort by the selected mode."""
+    """Filter live processes by comm/pid/cmdline and sort by the selected mode."""
     q = (query or "").strip().lower()
     if q:
         filtered = [
@@ -66,6 +72,92 @@ def filter_and_sort_processes(
     return filtered
 
 
+def since_key_to_iso(since_key: str | None, now: datetime | None = None) -> str | None:
+    """Convert quick time filter key (1h/24h/7d/30d/90d) to a UTC ISO-8601 timestamp."""
+    if not since_key:
+        return None
+    ref = now or datetime.now(timezone.utc)
+    deltas = {
+        "1h": timedelta(hours=1),
+        "24h": timedelta(hours=24),
+        "7d": timedelta(days=7),
+        "30d": timedelta(days=30),
+        "90d": timedelta(days=90),
+    }
+    delta = deltas.get(since_key.strip().lower())
+    if delta is None:
+        return None
+    return (ref - delta).isoformat()
+
+
+def build_history_query_params(
+    boot_id: str | None = None,
+    search_text: str = "",
+    since_key: str | None = "90d",
+    limit: int = 150,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build parameters for the daemon process_history RPC from UI filter state."""
+    params: dict[str, Any] = {"limit": max(1, min(int(limit), 2000))}
+    if boot_id and boot_id != "ALL":
+        params["boot_id"] = str(boot_id)
+    since_iso = since_key_to_iso(since_key, now=now)
+    if since_iso:
+        params["since"] = since_iso
+    q = (search_text or "").strip()
+    if q:
+        if q.isdigit():
+            params["pid"] = int(q)
+        elif q.endswith((".service", ".scope", ".slice")):
+            params["cgroup"] = q
+        elif "/" in q or " " in q or "." in q:
+            params["cmdline"] = q
+        else:
+            params["comm"] = q
+    return params
+
+
+def format_proc_duration(started_at: str | None, ended_at: str | None) -> str:
+    """Format process lifetime duration cleanly, or 'Running' if still active."""
+    if not ended_at:
+        return "Running"
+    if not started_at:
+        return "—"
+    try:
+        dt_s = datetime.fromisoformat(str(started_at))
+        dt_e = datetime.fromisoformat(str(ended_at))
+        sec = max(0.0, (dt_e - dt_s).total_seconds())
+    except ValueError:
+        return "—"
+    if sec < 1.0:
+        return f"{sec:.2f}s"
+    if sec < 60.0:
+        return f"{int(round(sec))}s"
+    mins, rem_s = divmod(int(sec), 60)
+    if mins < 60:
+        return f"{mins}m {rem_s}s"
+    hours, rem_m = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}h {rem_m}m"
+    days, rem_h = divmod(hours, 24)
+    return f"{days}d {rem_h}h"
+
+
+def exit_status_badge(exit_code: Any, ended_at: Any) -> tuple[str, str]:
+    """Return (text, semantic_status) for a process exit code."""
+    if exit_code is None:
+        return ("RUN", "OK") if not ended_at else ("—", "UNAVAILABLE")
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        return ("—", "UNAVAILABLE")
+    if code == 0:
+        return ("0", "OK")
+    if code >= 128:
+        return (str(code), "CRIT")
+    return (str(code), "WARN")
+
+
 def _fmt_kib(val: Any) -> str:
     if not isinstance(val, (int, float)):
         return "—"
@@ -86,33 +178,142 @@ def _fmt_bytes(val: Any) -> str:
     return f"{int(round(b))} B"
 
 
+def _fmt_cpu_ms(user_ms: Any, sys_ms: Any) -> str:
+    if user_ms is None and sys_ms is None:
+        return "—"
+    total_ms = int(user_ms or 0) + int(sys_ms or 0)
+    if total_ms < 100:
+        return f"{total_ms}ms"
+    return f"{total_ms / 1000.0:.2f}s"
+
+
 def _fmt_val(val: Any) -> str:
     if val is None or val == "":
         return "—"
     return str(val)
 
 
+def _format_boot_label(boot: dict[str, Any], current_boot_id: str | None) -> str:
+    bid = str(boot.get("boot_id") or "")
+    tag = "[Current] " if current_boot_id and bid == current_boot_id else ""
+    short_id = bid[:12] if bid else "unknown"
+    start_txt = format_local_time(str(boot.get("started_at") or ""))
+    dur_txt = format_proc_duration(boot.get("started_at"), boot.get("ended_at"))
+    clean = bool(boot.get("clean_shutdown", False))
+    state_txt = "Clean" if clean else ("Active" if not boot.get("ended_at") else "Unclean")
+    kernel = str(boot.get("kernel") or "?")
+    pcount = int(boot.get("process_count") or 0)
+    return f"{tag}{short_id} · {start_txt} ({dur_txt}) · {state_txt} · {kernel} · {pcount} procs"
+
+
 class InspectorPage:
-    """Live Kernel & Process Explorer (Scheduler Queue, gpu_wake Attribution, Process Table, PID Drawer)."""
+    """Dual-mode Explorer: Live Kernel Inspector + On-Demand 90-Day Boot/Process History."""
 
     def __init__(
         self,
         inspect_fn: Callable[[int], dict[str, Any] | None] | None = None,
+        on_mode_changed: Callable[[str], None] | None = None,
+        query_fn: Callable[[str, dict[str, Any] | None], dict[str, Any] | None] | None = None,
     ) -> None:
-        self._inspect_fn = inspect_fn or (lambda pid: query_daemon("inspect_pid", {"pid": pid}, timeout=3.0))
+        self._query_fn = query_fn or (lambda cmd, extra=None: query_daemon(cmd, extra, timeout=3.0))
+        self._inspect_fn = inspect_fn or (lambda pid: self._query_fn("inspect_pid", {"pid": pid}))
+        self._on_mode_changed = on_mode_changed
+        self._mode: str = "live"
+
+        # Live Kernel state
         self._processes: list[dict[str, Any]] = []
         self._search_query: str = ""
         self._sort_mode: str = "runnable"
         self._selected_pid: int | None = None
         self._inspect_seq: int = 0
-
         self._runq_sig: Any = None
         self._runq_widgets: dict[int, tuple[Gtk.Box, Gtk.Label]] = {}
         self._wake_sig: Any = None
         self._proc_sig: Any = None
         self._proc_buttons: dict[int, Gtk.Button] = {}
 
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        # History (90d) state
+        self._procmon_connected: bool = False
+        self._current_boot_id: str | None = None
+        self._history_loaded: bool = False
+        self._hist_boot_id: str | None = None
+        self._hist_since: str = "90d"
+        self._hist_search: str = ""
+        self._hist_search_debounce_id: int | None = None
+        self._boot_choices: list[str | None] = [None]
+        self._updating_boots_ui: bool = False
+        self._boots_seq: int = 0
+        self._hist_seq: int = 0
+        self._tl_seq: int = 0
+        self._selected_hist_key: tuple[str, int, int] | None = None
+        self._hist_row_buttons: dict[tuple[str, int, int], Gtk.Button] = {}
+
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # Top Mode Header Bar
+        mode_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        mode_title = make_section_label("Kernel & Process Explorer")
+        mode_title.set_hexpand(True)
+        mode_title.set_valign(Gtk.Align.CENTER)
+
+        mode_switch = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        mode_switch.add_css_class("lsg-mode-switch")
+        self.btn_mode_live = Gtk.Button(label="Live Kernel")
+        self.btn_mode_live.add_css_class("lsg-mode-btn")
+        self.btn_mode_live.add_css_class("active")
+        self.btn_mode_live.connect("clicked", lambda *_: self.set_mode("live"))
+
+        self.btn_mode_history = Gtk.Button(label="History (90d)")
+        self.btn_mode_history.add_css_class("lsg-mode-btn")
+        self.btn_mode_history.connect("clicked", lambda *_: self.set_mode("history"))
+
+        mode_switch.append(self.btn_mode_live)
+        mode_switch.append(self.btn_mode_history)
+        mode_hdr.append(mode_title)
+        mode_hdr.append(mode_switch)
+        self.root.append(mode_hdr)
+
+        self.mode_stack = Gtk.Stack()
+        self.mode_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.mode_stack.set_transition_duration(120)
+        self.mode_stack.set_hexpand(True)
+        self.mode_stack.set_vexpand(True)
+
+        self._live_box = self._build_live_view()
+        self._history_box = self._build_history_view()
+        self.mode_stack.add_named(self._live_box, "live")
+        self.mode_stack.add_named(self._history_box, "history")
+        self.mode_stack.set_visible_child_name("live")
+        self.root.append(self.mode_stack)
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str, notify: bool = True, load_history: bool = True) -> None:
+        target = "history" if mode == "history" else "live"
+        changed = target != self._mode
+        self._mode = target
+        if target == "live":
+            self.btn_mode_live.add_css_class("active")
+            self.btn_mode_history.remove_css_class("active")
+        else:
+            self.btn_mode_history.add_css_class("active")
+            self.btn_mode_live.remove_css_class("active")
+        self.mode_stack.set_visible_child_name(target)
+        if changed and notify and self._on_mode_changed is not None:
+            self._on_mode_changed(target)
+        if target == "history" and load_history and not self._history_loaded:
+            self.refresh_history(reload_boots=True)
+
+    def cancel_animations(self) -> None:
+        if self._hist_search_debounce_id is not None:
+            GLib.source_remove(self._hist_search_debounce_id)
+            self._hist_search_debounce_id = None
+        self.tl_chart.cancel_animation()
+
+    def _build_live_view(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
         # 1. Scheduler & Runnable Queue Header
         sched_card = make_card(elevated=True, spacing=8)
@@ -153,7 +354,7 @@ class InspectorPage:
         sched_card.append(kpi_row)
         sched_card.append(self.runq_box)
         sched_card.append(self.lbl_runnable_top)
-        self.root.append(sched_card)
+        box.append(sched_card)
 
         # 2. Recent gpu_wake Attribution Strip
         wake_card = make_card(spacing=8)
@@ -175,7 +376,7 @@ class InspectorPage:
         wake_card.append(wake_hdr)
         wake_card.append(wake_src)
         wake_card.append(self.wake_box)
-        self.root.append(wake_card)
+        box.append(wake_card)
 
         # 3 & 4. Split Grid: Live Process & Thread Table | On-Demand Kernel Process Drawer
         split = Gtk.Grid(column_spacing=14, row_spacing=14)
@@ -325,7 +526,197 @@ class InspectorPage:
         drawer_card.append(drawer_scroll)
         split.attach(drawer_card, 1, 0, 1, 1)
 
-        self.root.append(split)
+        box.append(split)
+        return box
+
+    def _build_history_view(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # 1. procmon Status Banner
+        self.procmon_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.procmon_banner.add_css_class("lsg-banner-info")
+        self.procmon_banner.append(make_dot("WARN"))
+        self.procmon_banner_lbl = Gtk.Label(
+            label=(
+                "Real-time boot-to-shutdown capture requires lsg-procmon.service "
+                "(sudo make install-procmon). Previously recorded history remains browsable."
+            )
+        )
+        self.procmon_banner_lbl.add_css_class("lsg-muted")
+        self.procmon_banner_lbl.set_xalign(0.0)
+        self.procmon_banner_lbl.set_hexpand(True)
+        self.procmon_banner_lbl.set_wrap(True)
+        self.procmon_banner_pill = make_status_pill("procmon offline", "WARN")
+        self.procmon_banner.append(self.procmon_banner_lbl)
+        self.procmon_banner.append(self.procmon_banner_pill)
+        box.append(self.procmon_banner)
+
+        # 2. Boot Session Selector & Filter Bar
+        flt_card = make_card(elevated=True, spacing=8)
+        boot_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        boot_lbl = make_section_label("Boot Session")
+        boot_lbl.set_valign(Gtk.Align.CENTER)
+        self.boot_strings = Gtk.StringList.new(["All Boots (90d)"])
+        self.boot_dropdown = Gtk.DropDown.new(self.boot_strings, None)
+        self.boot_dropdown.add_css_class("lsg-dropdown")
+        self.boot_dropdown.set_hexpand(True)
+        self.boot_dropdown.connect("notify::selected", lambda *_: self._on_boot_selected())
+
+        self.btn_hist_refresh = Gtk.Button(label="Refresh")
+        self.btn_hist_refresh.add_css_class("lsg-btn")
+        self.btn_hist_refresh.connect("clicked", lambda *_: self.refresh_history(reload_boots=True))
+        boot_row.append(boot_lbl)
+        boot_row.append(self.boot_dropdown)
+        boot_row.append(self.btn_hist_refresh)
+
+        flt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.hist_search_entry = Gtk.SearchEntry()
+        self.hist_search_entry.add_css_class("lsg-search")
+        self.hist_search_entry.set_hexpand(True)
+        self.hist_search_entry.set_placeholder_text("Filter by comm, cmdline, pid, or cgroup...")
+        self.hist_search_entry.connect("search-changed", lambda *_: self._on_hist_search_changed())
+        self.hist_search_entry.connect("activate", lambda *_: self.load_process_history())
+        flt_row.append(self.hist_search_entry)
+
+        self.time_buttons: dict[str, Gtk.Button] = {}
+        for tkey in TIME_FILTERS:
+            btn = Gtk.Button(label=tkey)
+            btn.add_css_class("lsg-filter-btn")
+            if tkey == self._hist_since:
+                btn.add_css_class("active")
+            btn.connect("clicked", lambda _, k=tkey: self._set_time_filter(k))
+            self.time_buttons[tkey] = btn
+            flt_row.append(btn)
+
+        hist_src = Gtk.Label(
+            label="SQLite 90-day ledger: boot_sessions · process_instances · process_samples (on-demand)"
+        )
+        hist_src.add_css_class("lsg-mono-muted")
+        hist_src.set_xalign(0.0)
+
+        flt_card.append(boot_row)
+        flt_card.append(flt_row)
+        flt_card.append(hist_src)
+        box.append(flt_card)
+
+        # 3 & 4. Split Grid: History Table | Start-to-End Lifecycle Drawer
+        h_split = Gtk.Grid(column_spacing=14, row_spacing=14)
+        h_split.set_column_homogeneous(True)
+        h_split.set_vexpand(True)
+
+        # 3. Process History Table Card
+        htable_card = make_card(spacing=8)
+        htable_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        htable_title = make_section_label("Process History Ledger")
+        htable_title.set_hexpand(True)
+        htable_title.set_valign(Gtk.Align.CENTER)
+        self.hist_count_pill = make_status_pill("0 procs", "UNAVAILABLE")
+        htable_hdr.append(htable_title)
+        htable_hdr.append(self.hist_count_pill)
+
+        col_hdr = Gtk.Label(
+            label="PID   PROCESS · STARTED · DURATION · EXIT · PEAK RSS · CPU · I/O (R/W)"
+        )
+        col_hdr.add_css_class("lsg-mono-muted")
+        col_hdr.set_xalign(0.0)
+        col_hdr.set_ellipsize(Pango.EllipsizeMode.END)
+
+        hist_scroll = Gtk.ScrolledWindow()
+        hist_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        hist_scroll.set_min_content_height(380)
+        hist_scroll.set_vexpand(True)
+        self.hist_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        hist_scroll.set_child(self.hist_list_box)
+
+        htable_card.append(htable_hdr)
+        htable_card.append(col_hdr)
+        htable_card.append(hist_scroll)
+        h_split.attach(htable_card, 0, 0, 1, 1)
+
+        # 4. Start-to-End Lifecycle Drawer Card
+        tl_card = make_card(spacing=8)
+        tl_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.tl_title = make_section_label("Start-to-End Lifecycle Drawer")
+        self.tl_title.set_hexpand(True)
+        self.tl_title.set_valign(Gtk.Align.CENTER)
+        self.tl_exit_pill = make_status_pill("—", "UNAVAILABLE")
+        tl_hdr.append(self.tl_title)
+        tl_hdr.append(self.tl_exit_pill)
+
+        self.tl_provenance = Gtk.Label(label="Netlink PROC_EVENT + /proc/<pid>/*")
+        self.tl_provenance.add_css_class("lsg-mono-muted")
+        self.tl_provenance.set_xalign(0.0)
+
+        self.tl_status = Gtk.Label(label="Select a process row to trace its start-to-end lifecycle.")
+        self.tl_status.add_css_class("lsg-mono-muted")
+        self.tl_status.set_xalign(0.0)
+        self.tl_status.set_wrap(True)
+
+        tl_scroll = Gtk.ScrolledWindow()
+        tl_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        tl_scroll.set_min_content_height(380)
+        tl_scroll.set_vexpand(True)
+        tl_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        # Identity & Counters
+        sec_tl_id, _ = self._make_drawer_section("Lifecycle Identity & Totals", "boot_id · pid · start_ticks")
+        self.tl_rows = {
+            "id_boot": TelemetryRow("PID / Ticks / Boot"),
+            "exe": TelemetryRow("Executable"),
+            "cmdline": TelemetryRow("Cmdline"),
+            "cgroup": TelemetryRow("CGroup Unit"),
+            "window": TelemetryRow("Start → End"),
+            "resources": TelemetryRow("Peak RSS / Threads"),
+            "usage": TelemetryRow("CPU Time / I/O (R/W)"),
+        }
+        for r in self.tl_rows.values():
+            sec_tl_id.append(r)
+
+        # Lineage (Parent & Children)
+        sec_lin, _ = self._make_drawer_section("Lineage (Parent & Children)", "click pill to jump")
+        self.tl_parent_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.tl_children_flow = Gtk.FlowBox()
+        self.tl_children_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.tl_children_flow.set_column_spacing(6)
+        self.tl_children_flow.set_row_spacing(6)
+        self.tl_children_flow.set_min_children_per_line(1)
+        self.tl_children_flow.set_max_children_per_line(6)
+        sec_lin.append(self.tl_parent_box)
+        sec_lin.append(self.tl_children_flow)
+
+        # Resource Curve
+        sec_curve, _ = self._make_drawer_section("Resource Curve (60s Checkpoints)", "process_samples")
+        curve_leg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.tl_leg_cpu = LegendItem("CPU%", "lsg-dot-crimson")
+        self.tl_leg_rss = LegendItem("RSS", "lsg-dot-steel")
+        curve_leg.append(self.tl_leg_cpu)
+        curve_leg.append(self.tl_leg_rss)
+        self.tl_chart = MultiSeriesChart(height=150, unit="")
+        self.tl_chart_note = Gtk.Label(label="Select a process to view CPU/RSS timeline.")
+        self.tl_chart_note.add_css_class("lsg-mono-muted")
+        self.tl_chart_note.set_xalign(0.0)
+        self.tl_chart_note.set_wrap(True)
+        sec_curve.append(curve_leg)
+        sec_curve.append(self.tl_chart)
+        sec_curve.append(self.tl_chart_note)
+
+        # Overlapping Events
+        sec_ev, _ = self._make_drawer_section("Overlapping System Events", "events during lifetime")
+        self.tl_events_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        sec_ev.append(self.tl_events_box)
+
+        for sec in (sec_tl_id, sec_lin, sec_curve, sec_ev):
+            tl_body.append(sec)
+        tl_scroll.set_child(tl_body)
+
+        tl_card.append(tl_hdr)
+        tl_card.append(self.tl_provenance)
+        tl_card.append(self.tl_status)
+        tl_card.append(tl_scroll)
+        h_split.attach(tl_card, 1, 0, 1, 1)
+
+        box.append(h_split)
+        return box
 
     @staticmethod
     def _make_drawer_section(title: str, source_path: str) -> tuple[Gtk.Box, Gtk.Label]:
@@ -345,6 +736,14 @@ class InspectorPage:
         return box, src
 
     def update(self, data: dict[str, Any]) -> None:
+        self._procmon_connected = bool(data.get("procmon_connected", False))
+        if data.get("boot_id"):
+            self._current_boot_id = str(data["boot_id"])
+        self._update_procmon_banner(bool(data.get("daemon_up", False)))
+
+        if self._mode != "live":
+            return
+
         deep = data.get("deep")
         daemon_up = bool(data.get("daemon_up", False))
         tier = data.get("tier")
@@ -365,6 +764,431 @@ class InspectorPage:
         self._processes = list((deep.get("processes") or []) if isinstance(deep, dict) else [])
         self._render_process_table()
 
+    def _update_procmon_banner(self, daemon_up: bool) -> None:
+        if self._procmon_connected:
+            self.procmon_banner.set_visible(False)
+        else:
+            self.procmon_banner.set_visible(True)
+            pill_txt = "procmon offline" if daemon_up else "daemon offline"
+            update_status_pill(self.procmon_banner_pill, pill_txt, "WARN")
+
+    # ------------------------------------------------------------------
+    # History (90d) On-Demand Queries & Rendering
+    # ------------------------------------------------------------------
+    def open_boot_history(self, boot_id: str) -> None:
+        """Switch to History (90d) mode pre-filtered to the given boot_id."""
+        self._hist_boot_id = str(boot_id)
+        self._hist_since = "90d"
+        for k, btn in self.time_buttons.items():
+            if k == "90d":
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+        self.set_mode("history", notify=True, load_history=False)
+        self.refresh_history(reload_boots=True, preferred_boot_id=str(boot_id))
+
+    def refresh_history(self, reload_boots: bool = True, preferred_boot_id: str | None = None) -> None:
+        self._history_loaded = True
+        if not reload_boots:
+            self.load_process_history()
+            return
+
+        self._boots_seq += 1
+        seq = self._boots_seq
+        target_boot = preferred_boot_id if preferred_boot_id is not None else self._hist_boot_id
+
+        def worker() -> None:
+            resp = self._query_fn("boot_sessions", {"limit": 60})
+            GLib.idle_add(self._apply_boot_sessions, seq, resp, target_boot)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_boot_sessions(
+        self,
+        seq: int,
+        resp: dict[str, Any] | None,
+        preferred_boot_id: str | None,
+    ) -> bool:
+        if seq != self._boots_seq:
+            return False
+        sessions = (resp.get("boot_sessions") or []) if (resp and resp.get("ok")) else []
+        self.render_boot_sessions(sessions, preferred_boot_id=preferred_boot_id)
+        self.load_process_history()
+        return False
+
+    def render_boot_sessions(
+        self,
+        sessions: list[dict[str, Any]],
+        preferred_boot_id: str | None = None,
+    ) -> None:
+        self._updating_boots_ui = True
+        try:
+            labels = ["All Boots (90d)"]
+            choices: list[str | None] = [None]
+            for b in sessions:
+                bid = str(b.get("boot_id") or "")
+                if not bid:
+                    continue
+                choices.append(bid)
+                labels.append(_format_boot_label(b, self._current_boot_id))
+
+            if preferred_boot_id and preferred_boot_id not in choices:
+                choices.append(preferred_boot_id)
+                labels.append(f"{preferred_boot_id[:12]} · selected boot")
+
+            self._boot_choices = choices
+            self.boot_strings.splice(0, self.boot_strings.get_n_items(), labels)
+
+            target_idx = 0
+            if preferred_boot_id and preferred_boot_id in choices:
+                target_idx = choices.index(preferred_boot_id)
+            elif self._hist_boot_id and self._hist_boot_id in choices:
+                target_idx = choices.index(self._hist_boot_id)
+            self._hist_boot_id = choices[target_idx]
+            self.boot_dropdown.set_selected(target_idx)
+        finally:
+            self._updating_boots_ui = False
+
+    def _on_boot_selected(self) -> None:
+        if self._updating_boots_ui:
+            return
+        idx = int(self.boot_dropdown.get_selected())
+        self._hist_boot_id = self._boot_choices[idx] if 0 <= idx < len(self._boot_choices) else None
+        self.load_process_history()
+
+    def _on_hist_search_changed(self) -> None:
+        self._hist_search = self.hist_search_entry.get_text() or ""
+        if self._hist_search_debounce_id is not None:
+            GLib.source_remove(self._hist_search_debounce_id)
+            self._hist_search_debounce_id = None
+        self._hist_search_debounce_id = GLib.timeout_add(220, self._fire_debounced_hist_search)
+
+    def _fire_debounced_hist_search(self) -> bool:
+        self._hist_search_debounce_id = None
+        self.load_process_history()
+        return False
+
+    def _set_time_filter(self, key: str) -> None:
+        self._hist_since = key
+        for k, btn in self.time_buttons.items():
+            if k == key:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+        self.load_process_history()
+
+    def load_process_history(self) -> None:
+        self._hist_seq += 1
+        seq = self._hist_seq
+        params = build_history_query_params(
+            boot_id=self._hist_boot_id,
+            search_text=self._hist_search,
+            since_key=self._hist_since,
+            limit=150,
+        )
+
+        def worker() -> None:
+            resp = self._query_fn("process_history", params)
+            GLib.idle_add(self._apply_process_history, seq, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_process_history(self, seq: int, resp: dict[str, Any] | None) -> bool:
+        if seq != self._hist_seq:
+            return False
+        if not resp or not resp.get("ok"):
+            self.render_history_rows([], error_msg="Daemon offline or history unavailable.")
+            return False
+        self.render_history_rows(resp.get("processes") or [])
+        return False
+
+    def render_history_rows(self, rows: list[dict[str, Any]], error_msg: str | None = None) -> None:
+        update_status_pill(
+            self.hist_count_pill,
+            f"{len(rows)} procs",
+            "OK" if rows else ("WARN" if error_msg else "UNAVAILABLE"),
+        )
+        clear_box(self.hist_list_box)
+        self._hist_row_buttons.clear()
+
+        if error_msg:
+            lbl = Gtk.Label(label=error_msg)
+            lbl.add_css_class("lsg-muted")
+            lbl.set_xalign(0.0)
+            self.hist_list_box.append(lbl)
+            return
+
+        if not rows:
+            msg = (
+                "No process lifetimes match the active boot/time/search filters."
+                if self._procmon_connected
+                else "No recorded process history found for these filters."
+            )
+            lbl = Gtk.Label(label=msg)
+            lbl.add_css_class("lsg-muted")
+            lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
+            self.hist_list_box.append(lbl)
+            return
+
+        for proc in rows:
+            b_id = str(proc.get("boot_id") or "")
+            pid = int(proc["pid"])
+            s_ticks = int(proc["start_ticks"])
+            key = (b_id, pid, s_ticks)
+
+            btn = Gtk.Button()
+            btn.add_css_class("lsg-hist-row")
+            if self._selected_hist_key == key:
+                btn.add_css_class("active")
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+            pid_lbl = Gtk.Label(label=str(pid))
+            pid_lbl.add_css_class("lsg-mono-muted")
+            pid_lbl.set_width_chars(6)
+            pid_lbl.set_xalign(0.0)
+
+            comm_lbl = Gtk.Label(label=str(proc.get("comm") or "?"))
+            comm_lbl.add_css_class("lsg-mono")
+            comm_lbl.set_xalign(0.0)
+            comm_lbl.set_hexpand(True)
+            comm_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+
+            started_lbl = Gtk.Label(label=format_local_time(str(proc.get("started_at") or ""))[-8:])
+            started_lbl.add_css_class("lsg-mono-muted")
+
+            dur_lbl = Gtk.Label(label=format_proc_duration(proc.get("started_at"), proc.get("ended_at")))
+            dur_lbl.add_css_class("lsg-mono-muted")
+
+            ex_txt, ex_st = exit_status_badge(proc.get("exit_code"), proc.get("ended_at"))
+            ex_pill = make_status_pill(f"exit {ex_txt}" if ex_txt != "RUN" else "RUN", ex_st)
+            ex_pill.add_css_class(f"lsg-exit-{ex_st.lower()}" if ex_st in ("OK", "WARN", "CRIT") else "lsg-pill-unavailable")
+
+            rss_lbl = Gtk.Label(label=_fmt_kib(proc.get("peak_rss_kib")))
+            rss_lbl.add_css_class("lsg-mono")
+
+            top.append(pid_lbl)
+            top.append(comm_lbl)
+            top.append(started_lbl)
+            top.append(dur_lbl)
+            top.append(ex_pill)
+            top.append(rss_lbl)
+            outer.append(top)
+
+            cpu_txt = _fmt_cpu_ms(proc.get("cpu_user_ms"), proc.get("cpu_sys_ms"))
+            io_txt = f"{_fmt_bytes(proc.get('io_read_bytes'))}/{_fmt_bytes(proc.get('io_write_bytes'))}"
+            cg_txt = str(proc.get("cgroup_unit") or "—")
+            cmd_txt = str(proc.get("cmdline") or "")
+            sub = Gtk.Label(label=f"CPU {cpu_txt} · I/O {io_txt} · {cg_txt}" + (f" · {cmd_txt}" if cmd_txt else ""))
+            sub.add_css_class("lsg-mono-muted")
+            sub.set_xalign(0.0)
+            sub.set_ellipsize(Pango.EllipsizeMode.END)
+            outer.append(sub)
+
+            btn.set_child(outer)
+            btn.connect("clicked", lambda _, k=key: self.select_history_process(*k))
+            self._hist_row_buttons[key] = btn
+            self.hist_list_box.append(btn)
+
+    def select_history_process(self, boot_id: str, pid: int, start_ticks: int | None = None) -> None:
+        if start_ticks is not None:
+            self._selected_hist_key = (str(boot_id), int(pid), int(start_ticks))
+        for k, btn in self._hist_row_buttons.items():
+            if k == self._selected_hist_key:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+
+        self._tl_seq += 1
+        seq = self._tl_seq
+        self.tl_title.set_text(f"LIFECYCLE · PID {pid}")
+        self.tl_status.set_text(f"Loading process_timeline for PID {pid}...")
+
+        payload: dict[str, Any] = {"boot_id": str(boot_id), "pid": int(pid)}
+        if start_ticks is not None:
+            payload["start_ticks"] = int(start_ticks)
+
+        def worker() -> None:
+            resp = self._query_fn("process_timeline", payload)
+            GLib.idle_add(self._apply_timeline_result, seq, pid, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_timeline_result(self, seq: int, pid: int, resp: dict[str, Any] | None) -> bool:
+        if seq != self._tl_seq:
+            return False
+        if not resp:
+            self.render_process_timeline({"ok": False, "pid": pid, "error": "Daemon offline or unreachable"})
+        else:
+            self.render_process_timeline(resp)
+        return False
+
+    def render_process_timeline(self, resp: dict[str, Any]) -> None:
+        """Render a process_timeline RPC payload into the Start-to-End Lifecycle Drawer."""
+        if not resp.get("ok") or not isinstance(resp.get("instance"), dict):
+            err = str(resp.get("error") or "Timeline unavailable")
+            pid = resp.get("pid", "?")
+            self.tl_title.set_text(f"LIFECYCLE · PID {pid}")
+            update_status_pill(self.tl_exit_pill, "N/A", "UNAVAILABLE")
+            self.tl_status.set_text(f"PID {pid}: {err}")
+            for row in self.tl_rows.values():
+                row.update("—", "UNAVAILABLE")
+            clear_box(self.tl_parent_box)
+            while (child := self.tl_children_flow.get_first_child()) is not None:
+                self.tl_children_flow.remove(child)
+            self.tl_chart.set_series_list([], empty_text="No timeline selected")
+            self.tl_leg_cpu.set_value("—")
+            self.tl_leg_rss.set_value("—")
+            self.tl_chart_note.set_text("—")
+            clear_box(self.tl_events_box)
+            return
+
+        inst = resp["instance"]
+        b_id = str(inst.get("boot_id") or "")
+        pid = int(inst["pid"])
+        s_ticks = int(inst["start_ticks"])
+        comm = str(inst.get("comm") or "?")
+        self._selected_hist_key = (b_id, pid, s_ticks)
+
+        ex_txt, ex_st = exit_status_badge(inst.get("exit_code"), inst.get("ended_at"))
+        self.tl_title.set_text(f"{comm} · PID {pid} (ticks {s_ticks})")
+        update_status_pill(
+            self.tl_exit_pill,
+            "Running" if ex_txt == "RUN" else f"Exit {ex_txt}",
+            ex_st,
+        )
+        dur = format_proc_duration(inst.get("started_at"), inst.get("ended_at"))
+        self.tl_status.set_text(f"Boot {b_id[:12]} · Duration {dur}")
+
+        self.tl_rows["id_boot"].update(f"{pid} / ticks {s_ticks} / {b_id[:12]}", "OK")
+        self.tl_rows["exe"].update(_fmt_val(inst.get("exe")), "OK" if inst.get("exe") else "UNAVAILABLE")
+        self.tl_rows["cmdline"].update(_fmt_val(inst.get("cmdline")), "OK" if inst.get("cmdline") else "UNAVAILABLE")
+        self.tl_rows["cgroup"].update(_fmt_val(inst.get("cgroup_unit")), "OK" if inst.get("cgroup_unit") else "UNAVAILABLE")
+        end_lbl = format_local_time(str(inst["ended_at"])) if inst.get("ended_at") else "Running"
+        self.tl_rows["window"].update(
+            f"{format_local_time(str(inst.get('started_at') or ''))} → {end_lbl}",
+            "OK",
+        )
+        self.tl_rows["resources"].update(
+            f"{_fmt_kib(inst.get('peak_rss_kib'))} / {_fmt_val(inst.get('thread_peak'))} threads",
+            "OK" if inst.get("peak_rss_kib") is not None else "UNAVAILABLE",
+        )
+        self.tl_rows["usage"].update(
+            f"{_fmt_cpu_ms(inst.get('cpu_user_ms'), inst.get('cpu_sys_ms'))} · "
+            f"{_fmt_bytes(inst.get('io_read_bytes'))} / {_fmt_bytes(inst.get('io_write_bytes'))}",
+            "OK",
+        )
+
+        # Lineage: Parent pill + Children pills
+        clear_box(self.tl_parent_box)
+        parent = resp.get("parent")
+        if isinstance(parent, dict):
+            p_btn = Gtk.Button(label=f"↑ Parent: {parent.get('comm', '?')} (PID {parent.get('pid', '?')})")
+            p_btn.add_css_class("lsg-lineage-pill")
+            p_btn.connect(
+                "clicked",
+                lambda _, pb=str(parent.get("boot_id") or b_id), pp=int(parent["pid"]), pt=int(parent["start_ticks"]):
+                self.select_history_process(pb, pp, pt),
+            )
+            self.tl_parent_box.append(p_btn)
+        else:
+            ppid = inst.get("ppid")
+            plbl = Gtk.Label(label=f"Parent: PID {ppid} (not in ledger)" if ppid else "Parent: —")
+            plbl.add_css_class("lsg-mono-muted")
+            plbl.set_xalign(0.0)
+            self.tl_parent_box.append(plbl)
+
+        while (child := self.tl_children_flow.get_first_child()) is not None:
+            self.tl_children_flow.remove(child)
+        children = resp.get("children") or []
+        if not children:
+            clbl = Gtk.Label(label="No child processes spawned during this lifetime.")
+            clbl.add_css_class("lsg-muted")
+            clbl.set_xalign(0.0)
+            self.tl_children_flow.append(clbl)
+        else:
+            for ch in children:
+                cex, _ = exit_status_badge(ch.get("exit_code"), ch.get("ended_at"))
+                c_btn = Gtk.Button(label=f"↓ {ch.get('comm', '?')} (PID {ch.get('pid', '?')} · {cex})")
+                c_btn.add_css_class("lsg-lineage-pill")
+                c_btn.connect(
+                    "clicked",
+                    lambda _, cb=str(ch.get("boot_id") or b_id), cp=int(ch["pid"]), ct=int(ch["start_ticks"]):
+                    self.select_history_process(cb, cp, ct),
+                )
+                self.tl_children_flow.append(c_btn)
+
+        # Resource Curve (MultiSeriesChart)
+        samples = resp.get("samples") or []
+        cpu_vals = [float(s["cpu_pct"]) for s in samples if isinstance(s.get("cpu_pct"), (int, float))]
+        rss_vals = [float(s["rss_kib"]) / 1024.0 for s in samples if isinstance(s.get("rss_kib"), (int, float))]
+        self.tl_leg_cpu.set_value(f"{cpu_vals[-1]:.1f}%" if cpu_vals else "—")
+        self.tl_leg_rss.set_value(f"{rss_vals[-1]:.1f} MiB" if rss_vals else "—")
+
+        if len(samples) >= 2 and (len(cpu_vals) >= 2 or len(rss_vals) >= 2):
+            series_list: list[ChartSeries] = []
+            if len(cpu_vals) >= 2:
+                series_list.append(
+                    ChartSeries("CPU%", cpu_vals, RGB_CRIMSON, unit="%", min_val=0.0, max_val=max(100.0, max(cpu_vals)), fill=True)
+                )
+            if len(rss_vals) >= 2:
+                series_list.append(
+                    ChartSeries("RSS", rss_vals, RGB_STEEL, unit="MiB", min_val=0.0, max_val=max(10.0, max(rss_vals) * 1.15), fill=False)
+                )
+            self.tl_chart.set_series_list(series_list)
+            self.tl_chart_note.set_text(
+                f"{len(samples)} sparse checkpoint sample(s) plotted across lifetime."
+            )
+        else:
+            self.tl_chart.set_series_list(
+                [],
+                empty_text="Short-lived or steady process (< 2 sparse 60s checkpoints)",
+            )
+            if len(samples) == 1:
+                s0 = samples[0]
+                self.tl_chart_note.set_text(
+                    f"1 checkpoint recorded at {format_local_time(str(s0.get('ts') or ''))}: "
+                    f"CPU {s0.get('cpu_pct', '—')}% · RSS {_fmt_kib(s0.get('rss_kib'))}."
+                )
+            else:
+                self.tl_chart_note.set_text(
+                    "No 60s checkpoint samples recorded (exited before checkpoint or stayed below 8 MiB / 2% CPU delta)."
+                )
+
+        # Overlapping System Events
+        clear_box(self.tl_events_box)
+        ov_events = resp.get("overlapping_events") or []
+        if not ov_events:
+            elbl = Gtk.Label(label="No overlapping system events occurred during this process lifetime.")
+            elbl.add_css_class("lsg-muted")
+            elbl.set_xalign(0.0)
+            self.tl_events_box.append(elbl)
+        else:
+            for ev in ov_events[:40]:
+                erow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                erow.add_css_class("lsg-wake-row")
+                ts_l = Gtk.Label(label=format_local_time(str(ev.get("ts") or "")))
+                ts_l.add_css_class("lsg-mono-muted")
+                sev = str(ev.get("severity") or "INFO").upper()
+                sev_p = make_status_pill(sev, sev)
+                cat_l = Gtk.Label(label=str(ev.get("category") or ""))
+                cat_l.add_css_class("lsg-mono")
+                msg_l = Gtk.Label(label=str(ev.get("message") or ""))
+                msg_l.add_css_class("lsg-mono-muted")
+                msg_l.set_xalign(0.0)
+                msg_l.set_hexpand(True)
+                msg_l.set_ellipsize(Pango.EllipsizeMode.END)
+                erow.append(ts_l)
+                erow.append(sev_p)
+                erow.append(cat_l)
+                erow.append(msg_l)
+                self.tl_events_box.append(erow)
+
+    # ------------------------------------------------------------------
+    # Live Kernel Mode Methods
+    # ------------------------------------------------------------------
     def _update_scheduler_section(self, deep: dict[str, Any] | None) -> None:
         sched = deep.get("scheduler") if isinstance(deep, dict) else None
         cpus = (deep.get("cpus") or []) if isinstance(deep, dict) else []
