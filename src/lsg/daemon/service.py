@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import os
@@ -22,6 +22,8 @@ from lsg.common.logging import configure_logging
 from lsg.common.models import Reading
 from lsg.daemon.notifier import Notifier
 from lsg.daemon.policy import PolicyEngine, Severity, ThresholdRule
+from lsg.procmon.service import default_procmon_socket_path
+from lsg.recovery import tracker as _recovery_tracker
 from lsg.recovery.tracker import check_and_update_boot_session, mark_clean_shutdown
 from lsg.storage.db import Storage
 
@@ -209,12 +211,16 @@ class LSGDaemon:
         socket_path: Path | None = None,
         collectors: list[Callable[[], list[Reading]]] | None = None,
         proc_root: Path = Path("/proc"),
+        procmon_socket_path: Path | None = None,
     ) -> None:
         self.cfg = cfg
         self.logger = configure_logging(cfg["logging"]["level"])
         self.storage = storage or Storage()
         self.socket_path = socket_path or default_socket_path()
+        self.procmon_socket_path = procmon_socket_path or default_procmon_socket_path()
         self.proc_root = proc_root
+        self.boot_id = _recovery_tracker.read_boot_id(self.proc_root)
+        self.procmon_connected = False
         self.policy = PolicyEngine(build_rules_from_config(cfg))
         self.notifier = Notifier(
             enabled=cfg["notifications"]["enabled"],
@@ -243,6 +249,16 @@ class LSGDaemon:
         self._pending_db_readings: list[Reading] = []
         self._last_db_flush_ts: float = 0.0
         self._db_flush_interval_sec: float = float(cfg["polling"].get("db_flush_interval_sec", 30))
+        self._last_rollup_ts: float = time.monotonic()
+
+        # Buffered procmon lifecycle ingestion (single-writer batching into SQLite)
+        self._procmon_lock = threading.Lock()
+        self._procmon_boots_buf: list[dict[str, Any]] = []
+        self._procmon_instances_buf: list[dict[str, Any]] = []
+        self._procmon_samples_buf: list[dict[str, Any]] = []
+        self._procmon_last_flush_ts: float = time.monotonic()
+        self._procmon_flush_interval_sec: float = 15.0
+        self._procmon_flush_batch_size: int = 200
 
         # GPU D3cold wake attribution state
         self._prev_gpu_runtime_status: str | None = None
@@ -563,6 +579,17 @@ class LSGDaemon:
             if force_flush or (now_t - self._last_db_flush_ts) >= self._db_flush_interval_sec:
                 self.flush_storage(now=now_t)
 
+            # Periodic 1m/5m rollups every 5 minutes
+            if (now_t - self._last_rollup_ts) >= 300.0:
+                try:
+                    self.flush_storage(now=now_t)
+                    since_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+                    self.storage.rollup_metrics(resolution_sec=60, since_ts=since_iso)
+                    self.storage.rollup_metrics(resolution_sec=300, since_ts=since_iso)
+                    self._last_rollup_ts = now_t
+                except Exception as exc:
+                    self.logger.error("rollup_failed", extra={"lsg_extra": {"error": str(exc)}})
+
             # Periodic rollup & retention pruning (roughly hourly)
             fast = self.effective_interval_sec(now=now_t)
             prune_interval = max(1, round(3600.0 / fast))
@@ -571,6 +598,7 @@ class LSGDaemon:
                     self.flush_storage(now=now_t)
                     self.storage.rollup_metrics(resolution_sec=60)
                     self.storage.rollup_metrics(resolution_sec=300)
+                    self._last_rollup_ts = now_t
                     st_cfg = self.cfg["storage"]
                     raw_pruned, evt_pruned = self.storage.prune(
                         raw_retention_hours=st_cfg["raw_retention_hours"],
@@ -585,6 +613,105 @@ class LSGDaemon:
                     self.logger.error("prune_failed", extra={"lsg_extra": {"error": str(exc)}})
 
             return collected
+
+    def flush_procmon_buffer(self, now: float | None = None) -> tuple[int, int]:
+        """Persist buffered procmon lifecycle events in batches to SQLite."""
+        now_t = time.monotonic() if now is None else now
+        with self._procmon_lock:
+            boots = self._procmon_boots_buf
+            instances = self._procmon_instances_buf
+            samples = self._procmon_samples_buf
+            self._procmon_boots_buf = []
+            self._procmon_instances_buf = []
+            self._procmon_samples_buf = []
+            self._procmon_last_flush_ts = now_t
+
+        for b in boots:
+            bid = b.get("boot_id")
+            if bid:
+                self.storage.upsert_boot_session(
+                    boot_id=str(bid),
+                    started_at=b.get("started_at"),
+                    kernel=str(b.get("kernel") or ""),
+                )
+        inst_n = self.storage.upsert_process_instances(instances) if instances else 0
+        samp_n = self.storage.record_process_samples(samples) if samples else 0
+        return inst_n, samp_n
+
+    def _ingest_procmon_line(self, raw_line: bytes) -> bool:
+        """Buffer one JSONL procmon envelope; returns True if batch threshold reached."""
+        text = raw_line.decode("utf-8", errors="replace").strip()
+        if not text:
+            return False
+        try:
+            msg = json.loads(text)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(msg, dict):
+            return False
+
+        ev_type = msg.get("type")
+        with self._procmon_lock:
+            if ev_type == "boot_init":
+                self._procmon_boots_buf.append(msg)
+            elif ev_type in ("proc_start", "proc_exec", "proc_exit") and isinstance(msg.get("data"), dict):
+                self._procmon_instances_buf.append(msg["data"])
+            elif ev_type == "proc_sample" and isinstance(msg.get("data"), dict):
+                self._procmon_samples_buf.append(msg["data"])
+            total = len(self._procmon_boots_buf) + len(self._procmon_instances_buf) + len(self._procmon_samples_buf)
+            return total >= self._procmon_flush_batch_size
+
+    async def _procmon_listener_loop(self) -> None:
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            writer: asyncio.StreamWriter | None = None
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(self.procmon_socket_path))
+                self.procmon_connected = True
+                backoff = 1.0
+                self.logger.info(
+                    "procmon_connected",
+                    extra={"lsg_extra": {"socket": str(self.procmon_socket_path)}},
+                )
+                while not self._stop_event.is_set():
+                    try:
+                        line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        if (time.monotonic() - self._procmon_last_flush_ts) >= self._procmon_flush_interval_sec:
+                            await asyncio.to_thread(self.flush_procmon_buffer)
+                        continue
+
+                    if not line:
+                        break
+                    hit_batch = self._ingest_procmon_line(line)
+                    if hit_batch or (time.monotonic() - self._procmon_last_flush_ts) >= self._procmon_flush_interval_sec:
+                        await asyncio.to_thread(self.flush_procmon_buffer)
+            except asyncio.CancelledError:
+                raise
+            except (FileNotFoundError, ConnectionRefusedError, OSError):
+                pass
+            finally:
+                if self.procmon_connected:
+                    self.procmon_connected = False
+                    self.logger.info("procmon_disconnected")
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except OSError:
+                        pass
+                try:
+                    await asyncio.to_thread(self.flush_procmon_buffer)
+                except Exception:
+                    pass
+
+            if self._stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                break
+            except asyncio.TimeoutError:
+                backoff = min(30.0, backoff * 2.0)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -635,6 +762,53 @@ class LSGDaemon:
             elif cmd == "events":
                 limit = max(1, min(int(req.get("limit", 30)), 1000))
                 resp = {"ok": True, "events": self.storage.recent_events(limit=limit)}
+            elif cmd == "boot_sessions":
+                limit = max(1, min(int(req.get("limit", 30)), 500))
+                await asyncio.to_thread(self.flush_procmon_buffer)
+                sessions = await asyncio.to_thread(self.storage.list_boot_sessions, limit)
+                resp = {"ok": True, "boot_sessions": sessions}
+            elif cmd == "process_history":
+                await asyncio.to_thread(self.flush_procmon_buffer)
+                raw_pid = req.get("pid")
+                pid_filter: int | None = None
+                if raw_pid is not None:
+                    if isinstance(raw_pid, bool):
+                        raise ValueError("process_history 'pid' must be an integer")
+                    pid_filter = int(raw_pid)
+                limit = max(1, min(int(req.get("limit", 200)), 2000))
+                procs = await asyncio.to_thread(
+                    self.storage.query_process_history,
+                    boot_id=req.get("boot_id"),
+                    comm=req.get("comm"),
+                    cmdline=req.get("cmdline"),
+                    cgroup=req.get("cgroup"),
+                    pid=pid_filter,
+                    since=req.get("since"),
+                    until=req.get("until"),
+                    limit=limit,
+                )
+                resp = {"ok": True, "processes": procs, "count": len(procs)}
+            elif cmd == "process_timeline":
+                raw_pid = req.get("pid")
+                if isinstance(raw_pid, bool) or raw_pid is None:
+                    raise ValueError("process_timeline requires integer 'pid'")
+                try:
+                    pid = int(raw_pid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("process_timeline requires integer 'pid'") from exc
+                raw_ticks = req.get("start_ticks")
+                start_ticks: int | None = None
+                if raw_ticks is not None:
+                    if isinstance(raw_ticks, bool):
+                        raise ValueError("process_timeline 'start_ticks' must be an integer")
+                    start_ticks = int(raw_ticks)
+                boot_id = str(req.get("boot_id") or self.boot_id)
+                await asyncio.to_thread(self.flush_procmon_buffer)
+                tl = await asyncio.to_thread(self.storage.get_process_timeline, boot_id, pid, start_ticks)
+                if tl is None:
+                    resp = {"ok": False, "error": "process instance not found", "boot_id": boot_id, "pid": pid}
+                else:
+                    resp = {"ok": True, "boot_id": boot_id, "pid": pid, **tl}
             elif cmd == "series":
                 if req.get("ui_active") is True:
                     self.touch_ui_lease()
@@ -659,6 +833,8 @@ class LSGDaemon:
                 resp = {
                     "ok": True,
                     "version": __version__,
+                    "boot_id": self.boot_id,
+                    "procmon_connected": self.procmon_connected,
                     "paused": self.paused,
                     "started_at": self.started_at,
                     "observe_only": self.cfg["protection"]["observe_only"],
@@ -714,7 +890,11 @@ class LSGDaemon:
             except NotImplementedError:
                 pass
 
-        rec = check_and_update_boot_session(self.storage)
+        rec = check_and_update_boot_session(
+            self.storage,
+            current_boot_id=None if self.proc_root == Path("/proc") else self.boot_id,
+        )
+        self.boot_id = rec["boot_id"]
         if rec["unclean_shutdown"]:
             await asyncio.to_thread(
                 self.notifier.send,
@@ -724,6 +904,7 @@ class LSGDaemon:
             )
         self.storage.record_event("daemon", "INFO", f"LSG daemon v{__version__} started")
         self.logger.info("daemon_started", extra={"lsg_extra": {"socket": str(self.socket_path)}})
+        procmon_task = asyncio.create_task(self._procmon_listener_loop())
         try:
             while not self._stop_event.is_set():
                 self._wake_event.clear()
@@ -745,6 +926,11 @@ class LSGDaemon:
                     wake_task.cancel()
                     raise
         finally:
+            procmon_task.cancel()
+            try:
+                await procmon_task
+            except asyncio.CancelledError:
+                pass
             try:
                 server.close()
                 await server.wait_closed()
@@ -753,8 +939,15 @@ class LSGDaemon:
             finally:
                 self.socket_path.unlink(missing_ok=True)
                 try:
+                    self.flush_procmon_buffer()
                     self.flush_storage()
-                    mark_clean_shutdown(self.storage)
+                    try:
+                        since_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+                        self.storage.rollup_metrics(resolution_sec=60, since_ts=since_iso)
+                        self.storage.rollup_metrics(resolution_sec=300, since_ts=since_iso)
+                    except Exception:
+                        pass
+                    mark_clean_shutdown(self.storage, current_boot_id=self.boot_id)
                     self.storage.record_event("daemon", "INFO", "LSG daemon stopped cleanly")
                 finally:
                     self.storage.close()

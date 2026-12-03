@@ -21,7 +21,7 @@ def _noop_collectors():
     return [collect]
 
 
-async def _start_daemon(cfg, tmp_path, collectors=None):
+async def _start_daemon(cfg, tmp_path, collectors=None, procmon_socket_path=None):
     st = Storage(db_path=tmp_path / "daemon.db")
     sock = tmp_path / "run" / "lsgd.sock"
     daemon = LSGDaemon(
@@ -29,6 +29,7 @@ async def _start_daemon(cfg, tmp_path, collectors=None):
         storage=st,
         socket_path=sock,
         collectors=collectors or _noop_collectors(),
+        procmon_socket_path=procmon_socket_path or (tmp_path / "absent-procmon.sock"),
     )
     task = asyncio.create_task(daemon.serve())
     await asyncio.sleep(0)
@@ -431,5 +432,141 @@ def test_daemon_subscribe_deep_snapshot_and_inspect_pid_rpc(cfg, tmp_path):
         finally:
             daemon._stop_event.set()
             await task
+
+    asyncio.run(_run())
+
+
+def test_daemon_procmon_graceful_degradation_and_end_to_end_rpcs(cfg, tmp_path):
+    async def _run():
+        # 1. Graceful degradation when procmon.sock is absent
+        daemon_off, task_off, sock_off, _ = await _start_daemon(cfg, tmp_path / "off")
+        try:
+            await asyncio.sleep(0.1)
+            st_off = await _query(sock_off, "status")
+            assert st_off["ok"] is True
+            assert st_off["procmon_connected"] is False
+            assert isinstance(st_off["boot_id"], str) and st_off["boot_id"]
+        finally:
+            daemon_off._stop_event.set()
+            await task_off
+
+        # 2. Mock procmon Unix socket streaming lifecycle events -> LSGDaemon -> SQLite -> RPCs
+        procmon_sock = tmp_path / "run_pm" / "procmon.sock"
+        procmon_sock.parent.mkdir(parents=True, exist_ok=True)
+        boot_id = "boot-e2e-90d"
+        t0 = "2026-12-03T08:00:00+00:00"
+        t1 = "2026-12-03T08:01:00+00:00"
+        t2 = "2026-12-03T08:02:00+00:00"
+        t3 = "2026-12-03T08:03:00+00:00"
+
+        stream_events = [
+            {"type": "boot_init", "boot_id": boot_id, "started_at": t0, "kernel": "7.0.0-test"},
+            {
+                "type": "proc_start",
+                "data": {
+                    "boot_id": boot_id, "pid": 100, "start_ticks": 10, "ppid": 1, "uid": 1000,
+                    "comm": "bash", "exe": "/bin/bash", "cmdline": "bash", "cgroup_unit": "app.scope",
+                    "started_at": t0, "peak_rss_kib": 4096, "thread_peak": 1,
+                },
+            },
+            {
+                "type": "proc_start",
+                "data": {
+                    "boot_id": boot_id, "pid": 500, "start_ticks": 50, "ppid": 100, "uid": 1000,
+                    "comm": "sh", "exe": "/bin/sh", "cmdline": "sh", "cgroup_unit": "app.scope",
+                    "started_at": t1, "peak_rss_kib": 2048, "thread_peak": 1,
+                },
+            },
+            {
+                "type": "proc_exec",
+                "data": {
+                    "boot_id": boot_id, "pid": 500, "start_ticks": 50, "ppid": 100, "uid": 1000,
+                    "comm": "ollama", "exe": "/usr/local/bin/ollama", "cmdline": "ollama serve",
+                    "cgroup_unit": "ollama.service", "started_at": t1, "peak_rss_kib": 32768, "thread_peak": 4,
+                },
+            },
+            {
+                "type": "proc_sample",
+                "data": {
+                    "boot_id": boot_id, "pid": 500, "start_ticks": 50, "ts": t2,
+                    "state": "R", "cpu_pct": 18.5, "rss_kib": 65536, "num_threads": 6,
+                },
+            },
+            {
+                "type": "proc_exit",
+                "data": {
+                    "boot_id": boot_id, "pid": 500, "start_ticks": 50, "ppid": 100, "uid": 1000,
+                    "comm": "ollama", "exe": "/usr/local/bin/ollama", "cmdline": "ollama serve",
+                    "cgroup_unit": "ollama.service", "started_at": t1, "ended_at": t3, "exit_code": 0,
+                    "peak_rss_kib": 65536, "thread_peak": 6,
+                },
+            },
+        ]
+
+        async def _mock_procmon(reader, writer):
+            for ev in stream_events:
+                writer.write((json.dumps(ev) + "\n").encode())
+            await writer.drain()
+            try:
+                while not reader.at_eof():
+                    data = await reader.read(1024)
+                    if not data:
+                        break
+            except OSError:
+                pass
+            finally:
+                writer.close()
+
+        pm_srv = await asyncio.start_unix_server(_mock_procmon, path=str(procmon_sock))
+        daemon, task, sock, st = await _start_daemon(cfg, tmp_path / "on", procmon_socket_path=procmon_sock)
+        try:
+            for _ in range(50):
+                if daemon.procmon_connected:
+                    break
+                await asyncio.sleep(0.02)
+            assert daemon.procmon_connected is True
+
+            # Record an overlapping gpu_wake event during PID 500 lifetime
+            st.record_event("gpu_wake", "INFO", "dGPU woke during ollama", ts=t2, data={"culprits": [{"pid": 500}]})
+
+            st_live = await _query(sock, "status")
+            assert st_live["procmon_connected"] is True
+
+            await asyncio.sleep(0.1)
+
+            boots_resp = await _query(sock, "boot_sessions", {"limit": 10})
+            assert boots_resp["ok"] is True
+            by_boot = {b["boot_id"]: b for b in boots_resp["boot_sessions"]}
+            assert boot_id in by_boot
+            assert by_boot[boot_id]["process_count"] == 2
+
+            hist_resp = await _query(sock, "process_history", {"boot_id": boot_id, "comm": "ollama"})
+            assert hist_resp["ok"] is True
+            assert hist_resp["count"] == 1
+            assert hist_resp["processes"][0]["peak_rss_kib"] == 65536
+            assert hist_resp["processes"][0]["exit_code"] == 0
+
+            # Parent timeline shows child PID 500
+            parent_tl = await _query(sock, "process_timeline", {"boot_id": boot_id, "pid": 100})
+            assert parent_tl["ok"] is True
+            assert [c["pid"] for c in parent_tl["children"]] == [500]
+
+            # Child timeline shows parent PID 100, sample, and overlapping gpu_wake event
+            tl_resp = await _query(sock, "process_timeline", {"boot_id": boot_id, "pid": 500, "start_ticks": 50})
+            assert tl_resp["ok"] is True
+            assert tl_resp["instance"]["comm"] == "ollama"
+            assert tl_resp["parent"]["pid"] == 100
+            assert len(tl_resp["samples"]) == 1
+            assert tl_resp["samples"][0]["cpu_pct"] == 18.5
+            assert [e["category"] for e in tl_resp["overlapping_events"]] == ["gpu_wake"]
+
+            # Missing timeline returns ok=False cleanly
+            tl_miss = await _query(sock, "process_timeline", {"boot_id": boot_id, "pid": 999999})
+            assert tl_miss["ok"] is False
+        finally:
+            daemon._stop_event.set()
+            await task
+            pm_srv.close()
+            await pm_srv.wait_closed()
 
     asyncio.run(_run())
