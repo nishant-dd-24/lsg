@@ -80,6 +80,152 @@ def test_cli_config_status_and_export_isolated(tmp_path, monkeypatch, capsys):
     assert "exported_at" in exported
 
 
+def test_headless_imports_zero_gi_or_gtk():
+    """Verify CLI, common client, daemon, and collectors import cleanly without gi/Gtk."""
+    code = (
+        "import sys\n"
+        "import lsg.cli, lsg.common.client, lsg.daemon.service, lsg.collectors.system\n"
+        "assert 'gi' not in sys.modules, list(sys.modules)\n"
+        "assert 'gi.repository.Gtk' not in sys.modules\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"Headless import failed:\n{proc.stderr}"
+
+
+def test_cli_socket_flag_and_subcommands(tmp_path, monkeypatch, capsys):
+    import os
+    from lsg.storage.db import Storage
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("LSG_SOCKET", raising=False)
+
+    # Seed isolated Storage events for offline fallback tests
+    with Storage() as st:
+        st.record_event("daemon", "INFO", "started")
+        st.record_event("gpu_wake", "INFO", "dGPU woke", metric="gpu.runtime_status", data={"culprits": [{"pid": 777}]})
+
+    # 1. --socket works both before and after subcommand, and restores LSG_SOCKET afterward
+    seen_env = {}
+
+    def fake_query(cmd, extra=None, **_kw):
+        seen_env["LSG_SOCKET"] = os.environ.get("LSG_SOCKET")
+        if cmd == "status":
+            return {"ok": True, "tier": 0, "scopes": [], "readings": {}, "deep": None}
+        return None
+
+    with patch("lsg.cli.query_daemon", side_effect=fake_query):
+        assert cli.main(["--socket", "/tmp/ssh-a.sock", "status"]) == 0
+        assert seen_env["LSG_SOCKET"] == "/tmp/ssh-a.sock"
+        assert "LSG_SOCKET" not in os.environ
+        capsys.readouterr()
+
+        assert cli.main(["status", "--socket", "/tmp/ssh-b.sock"]) == 0
+        assert seen_env["LSG_SOCKET"] == "/tmp/ssh-b.sock"
+        assert "LSG_SOCKET" not in os.environ
+        capsys.readouterr()
+
+    # 2. lsg status --deep subscribes Tier 2 (hardware, tasks) and unsubscribes tier 0 on exit
+    calls = []
+
+    def fake_deep_query(cmd, extra=None, **_kw):
+        calls.append((cmd, extra))
+        if cmd == "subscribe" and extra and extra.get("tier") == 2:
+            return {"ok": True, "tier": 2, "scopes": ["hardware", "tasks"]}
+        if cmd == "subscribe" and extra and extra.get("tier") == 0:
+            return {"ok": True, "tier": 0, "scopes": []}
+        if cmd == "status":
+            has_sub = any(c == "subscribe" and e.get("tier") == 2 for c, e in calls)
+            if has_sub:
+                return {
+                    "ok": True,
+                    "tier": 2,
+                    "scopes": ["hardware", "tasks"],
+                    "readings": {},
+                    "deep": {"tier": 2, "scopes": ["hardware", "tasks"], "cores": [], "cpus": []},
+                }
+            return {"ok": True, "tier": 0, "scopes": [], "readings": {}, "deep": None}
+        return None
+
+    with patch("lsg.cli.query_daemon", side_effect=fake_deep_query):
+        assert cli.main(["status", "--deep"]) == 0
+    deep_out = json.loads(capsys.readouterr().out)
+    assert deep_out["daemon_running"] is True
+    assert deep_out["deep"]["scopes"] == ["hardware", "tasks"]
+    assert any(c == "subscribe" and e.get("tier") == 2 and e.get("scopes") == ["hardware", "tasks"] for c, e in calls)
+    assert calls[-1][0] == "subscribe" and calls[-1][1]["tier"] == 0
+
+    # 3. lsg inspect <pid>: daemon path + offline fallback + invalid PID
+    with patch("lsg.cli.query_daemon", return_value={"ok": True, "pid": 4242, "identity": {"comm": "demo"}}):
+        assert cli.main(["inspect", "4242"]) == 0
+    insp_live = json.loads(capsys.readouterr().out)
+    assert insp_live["identity"]["comm"] == "demo"
+
+    with patch("lsg.cli.query_daemon", return_value=None):
+        assert cli.main(["inspect", str(os.getpid())]) == 0
+        insp_self = json.loads(capsys.readouterr().out)
+        assert insp_self["ok"] is True
+        assert insp_self["pid"] == os.getpid()
+
+        assert cli.main(["inspect", "999999999"]) == 1
+        insp_miss = json.loads(capsys.readouterr().out)
+        assert insp_miss["ok"] is False
+
+    # 4. lsg events --category gpu_wake (offline fallback + live daemon)
+    with patch("lsg.cli.query_daemon", return_value=None):
+        assert cli.main(["events", "--category", "gpu_wake", "--limit", "5"]) == 0
+    ev_off = json.loads(capsys.readouterr().out)
+    assert ev_off["daemon_running"] is False
+    assert ev_off["count"] == 1
+    assert ev_off["events"][0]["category"] == "gpu_wake"
+
+    live_events = [
+        {"id": 1, "category": "daemon", "severity": "INFO", "message": "boot"},
+        {"id": 2, "category": "gpu_wake", "severity": "INFO", "message": "wake"},
+    ]
+    with patch("lsg.cli.query_daemon", return_value={"ok": True, "events": live_events}):
+        assert cli.main(["events", "--category", "gpu_wake"]) == 0
+    ev_on = json.loads(capsys.readouterr().out)
+    assert ev_on["daemon_running"] is True
+    assert ev_on["count"] == 1
+    assert ev_on["events"][0]["id"] == 2
+
+    # 5. lsg watch --count 1 --jsonl emits one compact JSON line & unsubscribes tier 0
+    watch_calls = []
+
+    def fake_watch_query(cmd, extra=None, **_kw):
+        watch_calls.append((cmd, extra))
+        if cmd == "subscribe":
+            return {"ok": True, "tier": extra["tier"], "scopes": extra.get("scopes", [])}
+        if cmd == "status":
+            return {
+                "ok": True,
+                "tier": 2,
+                "scopes": ["hardware", "tasks"],
+                "paused": False,
+                "poll_interval_sec": 1.0,
+                "readings": {"cpu.temp_c": {"value": 55.0, "status": "OK"}},
+                "deep": {"tier": 2, "scopes": ["hardware", "tasks"], "cores": [], "cpus": []},
+            }
+        return None
+
+    with patch("lsg.cli.query_daemon", side_effect=fake_watch_query):
+        assert cli.main(["watch", "--interval", "0.2", "--tier", "2", "--scopes", "hardware,tasks", "--jsonl", "--count", "1"]) == 0
+    watch_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(watch_lines) == 1
+    watch_obj = json.loads(watch_lines[0])
+    assert watch_obj["tier"] == 2
+    assert watch_obj["deep"]["scopes"] == ["hardware", "tasks"]
+    assert watch_calls[0][0] == "subscribe" and watch_calls[0][1]["tier"] == 2
+    assert watch_calls[-1][0] == "subscribe" and watch_calls[-1][1]["tier"] == 0
+
+
 def test_ui_modules_import_without_pygi_warnings():
     """Verify GTK4 dashboard/charts/widgets/pages and GTK3 tray import with zero warnings."""
     for mod in ("lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.dashboard", "lsg.ui.tray"):

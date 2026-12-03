@@ -394,6 +394,40 @@ def test_daemon_subscribe_deep_snapshot_and_inspect_pid_rpc(cfg, tmp_path):
 
             insp_bad = await _query(sock, "inspect_pid", {"pid": "notanint"})
             assert insp_bad["ok"] is False
+
+            # End-to-end CLI commands against live socket + automatic tier 0 teardown
+            from lsg import cli
+            import io
+            from contextlib import redirect_stdout
+
+            await _query(sock, "subscribe", {"client_id": "hw-tab", "tier": 0})
+            assert daemon.effective_tier() == 0
+
+            buf_status = io.StringIO()
+            with redirect_stdout(buf_status):
+                rc_s = await asyncio.to_thread(cli.main, ["status", "--socket", str(sock), "--deep"])
+            assert rc_s == 0
+            st_cli = json.loads(buf_status.getvalue())
+            assert st_cli["daemon_running"] is True
+            assert st_cli["deep"]["cores"][0]["kind"] == "P"
+            assert daemon.effective_tier() == 0
+
+            buf_insp = io.StringIO()
+            with redirect_stdout(buf_insp):
+                rc_i = await asyncio.to_thread(cli.main, ["inspect", "--socket", str(sock), "31337"])
+            assert rc_i == 0
+            assert json.loads(buf_insp.getvalue())["identity"]["comm"] == "demo-proc"
+
+            buf_watch = io.StringIO()
+            with redirect_stdout(buf_watch):
+                rc_w = await asyncio.to_thread(
+                    cli.main,
+                    ["watch", "--socket", str(sock), "--tier", "2", "--scopes", "hardware", "--count", "1", "--jsonl"],
+                )
+            assert rc_w == 0
+            watch_tick = json.loads(buf_watch.getvalue().strip())
+            assert watch_tick["deep"]["cpus"][0]["freq_mhz"] == 2500.0
+            assert daemon.effective_tier() == 0
         finally:
             daemon._stop_event.set()
             await task

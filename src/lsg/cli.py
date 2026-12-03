@@ -2,126 +2,378 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
-import sys
 from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
+import signal
+import sys
+import threading
+import time
+import uuid
+from typing import Any
 
 from lsg import __version__
+from lsg.collectors.system import inspect_pid
+from lsg.common.client import query_daemon
 from lsg.common.config import ConfigError, load_config
-from lsg.daemon.service import LSGDaemon
+from lsg.daemon.service import LSGDaemon, default_socket_path
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
-from lsg.ui.client import query_daemon
 from lsg.workloads.manager import snapshot_workloads
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="lsg", description="Linux System Guard CLI")
-    parser.add_argument("--version", action="version", version=f"lsg {__version__}")
+def _has_deep_scopes(live: dict[str, Any] | None, required_scopes: tuple[str, ...]) -> bool:
+    if not isinstance(live, dict):
+        return False
+    deep = live.get("deep")
+    if not isinstance(deep, dict):
+        return False
+    present = set(deep.get("scopes") or [])
+    return set(required_scopes).issubset(present)
 
-    sub = parser.add_subparsers(dest="command")
 
-    cfg_parser = sub.add_parser("config", help="Inspect or validate LSG configuration")
-    cfg_sub = cfg_parser.add_subparsers(dest="cfg_action")
-    check_p = cfg_sub.add_parser("check", help="Validate configuration")
-    check_p.add_argument("--config", type=Path, default=None)
-    show_p = cfg_sub.add_parser("show", help="Print effective merged configuration as JSON")
-    show_p.add_argument("--config", type=Path, default=None)
-
-    daemon_p = sub.add_parser("daemon", help="Run the LSG background service")
-    daemon_p.add_argument("--once", action="store_true", help="Run a single collection cycle and exit")
-    daemon_p.add_argument("--config", type=Path, default=None)
-
-    sub.add_parser("status", help="Show LSG daemon status and latest readings")
-    sub.add_parser("doctor", help="Run Protection Center and Workload audit")
-    sub.add_parser("dashboard", help="Open the Crimson Nocturne GTK4 dashboard")
-    sub.add_parser("tray", help="Run the lightweight GNOME AppIndicator tray")
-
-    exp_p = sub.add_parser("export", help="Export diagnostic bundle as JSON")
-    exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
-
-    args = parser.parse_args(argv)
-
-    if args.command == "config" and args.cfg_action in ("check", "show"):
-        try:
-            cfg = load_config(user_path=args.config)
-        except ConfigError as exc:
-            print(f"Config error: {exc}", file=sys.stderr)
-            return 2
-        if args.cfg_action == "check":
-            print("Configuration OK.")
-            return 0
-        print(json.dumps(cfg, indent=2))
-        return 0
-
-    if args.command == "daemon":
-        try:
-            cfg = load_config(user_path=args.config)
-        except ConfigError as exc:
-            print(f"Config error: {exc}", file=sys.stderr)
-            return 2
-        daemon = LSGDaemon(cfg)
-        if args.once:
-            daemon.run_cycle()
-            daemon.storage.close()
-            print("Cycle complete.")
-            return 0
-        asyncio.run(daemon.serve())
-        return 0
-
-    if args.command == "status":
-        live = query_daemon("status")
-        if live:
-            print(json.dumps({"daemon_running": True, **live}, indent=2))
-            return 0
-        st = Storage()
-        out = {
-            "daemon_running": False,
-            "last_daemon_state": st.get_state("daemon"),
-            "readings": st.latest_readings(),
-        }
-        st.close()
+def _cmd_status(deep: bool = False) -> int:
+    live = query_daemon("status")
+    if not live:
+        with Storage() as st:
+            out: dict[str, Any] = {
+                "daemon_running": False,
+                "last_daemon_state": st.get_state("daemon"),
+                "readings": st.latest_readings(),
+            }
+            if deep:
+                out["deep"] = None
         print(json.dumps(out, indent=2))
         return 0
 
-    if args.command == "dashboard":
-        from lsg.ui.dashboard import run_dashboard
-        return run_dashboard()
+    if deep and not _has_deep_scopes(live, ("hardware", "tasks")):
+        cid = f"cli-status-{uuid.uuid4().hex[:8]}"
+        sub = query_daemon(
+            "subscribe",
+            {"client_id": cid, "tier": 2, "scopes": ["hardware", "tasks"], "ttl_sec": 5.0},
+        )
+        try:
+            if sub and sub.get("ok"):
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    polled = query_daemon("status")
+                    if polled:
+                        live = polled
+                        if _has_deep_scopes(live, ("hardware", "tasks")):
+                            break
+                    time.sleep(0.05)
+        finally:
+            query_daemon("subscribe", {"client_id": cid, "tier": 0}, timeout=1.0)
 
-    if args.command == "tray":
-        from lsg.ui.tray import run_tray
-        return run_tray()
-
-    if args.command == "doctor":
-        audit = run_protection_audit()
-        wl = snapshot_workloads()
-        print(json.dumps({"protection": audit, "workloads": wl}, indent=2))
-        return 0
-
-    if args.command == "export":
-        st = Storage()
-        bundle = {
-            "exported_at": datetime.now(timezone.utc).isoformat(),
-            "version": __version__,
-            "readings": st.latest_readings(),
-            "events": st.recent_events(limit=100),
-            "last_recovery_report": st.get_state("last_recovery_report"),
-            "protection": run_protection_audit(),
-            "workloads": snapshot_workloads(),
-        }
-        st.close()
-        text = json.dumps(bundle, indent=2)
-        if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(text + "\n")
-            print(f"Exported diagnostic report to {args.out}")
-        else:
-            print(text)
-        return 0
-
-    parser.print_help()
+    print(json.dumps({"daemon_running": True, **live}, indent=2))
     return 0
+
+
+def _cmd_inspect(pid: int) -> int:
+    resp = query_daemon("inspect_pid", {"pid": pid})
+    if resp is None:
+        resp = inspect_pid(pid)
+    print(json.dumps(resp, indent=2))
+    return 0 if resp.get("ok") else 1
+
+
+def _cmd_events(category: str | None, limit: int) -> int:
+    clamped = max(1, min(int(limit), 1000))
+    cat_filter = category.strip() if category else None
+    fetch_limit = max(clamped, 500) if cat_filter else clamped
+    fetch_limit = min(fetch_limit, 1000)
+
+    resp = query_daemon("events", {"limit": fetch_limit})
+    if resp and resp.get("ok") and isinstance(resp.get("events"), list):
+        events = list(resp["events"])
+        daemon_running = True
+    else:
+        with Storage() as st:
+            events = st.recent_events(limit=fetch_limit)
+        daemon_running = False
+
+    if cat_filter:
+        cat_low = cat_filter.lower()
+        events = [ev for ev in events if str(ev.get("category", "")).strip().lower() == cat_low]
+
+    events = events[:clamped]
+    out = {
+        "daemon_running": daemon_running,
+        "category": cat_filter,
+        "count": len(events),
+        "events": events,
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _cmd_watch(
+    interval: float,
+    tier: int | None,
+    scopes_raw: str,
+    jsonl: bool,
+    count: int | None,
+) -> int:
+    step = max(0.2, float(interval))
+    scopes = [s.strip() for s in (scopes_raw or "").split(",") if s.strip()]
+    eff_tier = tier if tier is not None else (2 if scopes else 1)
+    if eff_tier < 2:
+        scopes = []
+    ttl_sec = max(10.0, step * 3.0)
+    cid = f"cli-watch-{uuid.uuid4().hex[:8]}"
+
+    sub = query_daemon(
+        "subscribe",
+        {"client_id": cid, "tier": eff_tier, "scopes": scopes, "ttl_sec": ttl_sec},
+    )
+    if not sub or not sub.get("ok"):
+        print(f"LSG daemon offline or unreachable at {default_socket_path()}", file=sys.stderr)
+        return 1
+
+    stop_event = threading.Event()
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, lambda *_args: stop_event.set())
+            except (OSError, ValueError):
+                pass
+
+    last_sub = time.monotonic()
+    emitted = 0
+    try:
+        while not stop_event.is_set():
+            if count is not None and emitted >= count:
+                break
+
+            now_t = time.monotonic()
+            if (now_t - last_sub) >= min(5.0, ttl_sec * 0.5):
+                query_daemon(
+                    "subscribe",
+                    {"client_id": cid, "tier": eff_tier, "scopes": scopes, "ttl_sec": ttl_sec},
+                )
+                last_sub = now_t
+
+            live = query_daemon("status")
+            needs_deep_wait = (
+                emitted == 0
+                and live is not None
+                and (
+                    live.get("deep") is None
+                    or (eff_tier >= 2 and scopes and not _has_deep_scopes(live, tuple(scopes)))
+                )
+            )
+            if needs_deep_wait:
+                deadline = time.monotonic() + 0.8
+                while time.monotonic() < deadline and not stop_event.is_set():
+                    time.sleep(0.05)
+                    polled = query_daemon("status")
+                    if polled:
+                        live = polled
+                        if live.get("deep") is not None and (
+                            eff_tier < 2 or not scopes or _has_deep_scopes(live, tuple(scopes))
+                        ):
+                            break
+
+            if not live:
+                if emitted == 0:
+                    print(f"LSG daemon offline or unreachable at {default_socket_path()}", file=sys.stderr)
+                    return 1
+                break
+
+            tick_obj = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "tier": live.get("tier"),
+                "scopes": live.get("scopes", []),
+                "paused": bool(live.get("paused", False)),
+                "poll_interval_sec": live.get("poll_interval_sec"),
+                "readings": live.get("readings", {}),
+                "deep": live.get("deep"),
+            }
+            line = (
+                json.dumps(tick_obj, separators=(",", ":"))
+                if jsonl
+                else json.dumps(tick_obj, indent=2)
+            )
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                break
+
+            emitted += 1
+            if count is not None and emitted >= count:
+                break
+            stop_event.wait(timeout=step)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        query_daemon("subscribe", {"client_id": cid, "tier": 0}, timeout=1.0)
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    sock_parent = argparse.ArgumentParser(add_help=False)
+    sock_parent.add_argument(
+        "--socket",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Override daemon UNIX socket path (or set LSG_SOCKET)",
+    )
+
+    parser = argparse.ArgumentParser(prog="lsg", description="Linux System Guard CLI")
+    parser.add_argument("--version", action="version", version=f"lsg {__version__}")
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Override daemon UNIX socket path (or set LSG_SOCKET)",
+    )
+
+    sub = parser.add_subparsers(dest="command")
+
+    cfg_parser = sub.add_parser("config", parents=[sock_parent], help="Inspect or validate LSG configuration")
+    cfg_sub = cfg_parser.add_subparsers(dest="cfg_action")
+    check_p = cfg_sub.add_parser("check", parents=[sock_parent], help="Validate configuration")
+    check_p.add_argument("--config", type=Path, default=None)
+    show_p = cfg_sub.add_parser("show", parents=[sock_parent], help="Print effective merged configuration as JSON")
+    show_p.add_argument("--config", type=Path, default=None)
+
+    daemon_p = sub.add_parser("daemon", parents=[sock_parent], help="Run the LSG background service")
+    daemon_p.add_argument("--once", action="store_true", help="Run a single collection cycle and exit")
+    daemon_p.add_argument("--config", type=Path, default=None)
+
+    status_p = sub.add_parser("status", parents=[sock_parent], help="Show LSG daemon status and latest readings")
+    status_p.add_argument("--deep", action="store_true", help="Include Tier 2 hardware/tasks deep telemetry")
+
+    insp_p = sub.add_parser("inspect", parents=[sock_parent], help="Inspect kernel/proc internals for a PID as JSON")
+    insp_p.add_argument("pid", type=int, help="Target process ID")
+
+    ev_p = sub.add_parser("events", parents=[sock_parent], help="Print recent LSG events as JSON")
+    ev_p.add_argument("--category", type=str, default=None, help="Filter events by category (e.g. gpu_wake)")
+    ev_p.add_argument("--limit", type=int, default=30, help="Maximum number of events to return")
+
+    watch_p = sub.add_parser("watch", parents=[sock_parent], help="Stream live telemetry from lsgd as JSONL")
+    watch_p.add_argument("--interval", type=float, default=1.0, help="Polling interval in seconds")
+    watch_p.add_argument("--tier", type=int, choices=(1, 2), default=None, help="Subscription tier (1 or 2)")
+    watch_p.add_argument("--scopes", type=str, default="", help="Comma-separated Tier 2 scopes (e.g. hardware,tasks)")
+    watch_p.add_argument("--jsonl", action="store_true", default=True, help="Emit compact JSON Lines (default)")
+    watch_p.add_argument("--count", type=int, default=None, help="Stop after N samples")
+
+    sub.add_parser("doctor", parents=[sock_parent], help="Run Protection Center and Workload audit")
+    sub.add_parser("dashboard", parents=[sock_parent], help="Open the Crimson Nocturne GTK4 dashboard")
+    sub.add_parser("tray", parents=[sock_parent], help="Run the lightweight GNOME AppIndicator tray")
+
+    exp_p = sub.add_parser("export", parents=[sock_parent], help="Export diagnostic bundle as JSON")
+    exp_p.add_argument("--out", type=Path, default=None, help="Output file path (stdout if omitted)")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    sock_override = getattr(args, "socket", None)
+    had_prev_sock = "LSG_SOCKET" in os.environ
+    prev_sock = os.environ.get("LSG_SOCKET")
+    if sock_override is not None:
+        os.environ["LSG_SOCKET"] = str(sock_override)
+
+    try:
+        if args.command == "config" and args.cfg_action in ("check", "show"):
+            try:
+                cfg = load_config(user_path=args.config)
+            except ConfigError as exc:
+                print(f"Config error: {exc}", file=sys.stderr)
+                return 2
+            if args.cfg_action == "check":
+                print("Configuration OK.")
+                return 0
+            print(json.dumps(cfg, indent=2))
+            return 0
+
+        if args.command == "daemon":
+            try:
+                cfg = load_config(user_path=args.config)
+            except ConfigError as exc:
+                print(f"Config error: {exc}", file=sys.stderr)
+                return 2
+            daemon = LSGDaemon(cfg)
+            if args.once:
+                daemon.run_cycle()
+                daemon.storage.close()
+                print("Cycle complete.")
+                return 0
+            asyncio.run(daemon.serve())
+            return 0
+
+        if args.command == "status":
+            return _cmd_status(deep=bool(args.deep))
+
+        if args.command == "inspect":
+            return _cmd_inspect(args.pid)
+
+        if args.command == "events":
+            return _cmd_events(category=args.category, limit=args.limit)
+
+        if args.command == "watch":
+            return _cmd_watch(
+                interval=args.interval,
+                tier=args.tier,
+                scopes_raw=args.scopes,
+                jsonl=bool(args.jsonl),
+                count=args.count,
+            )
+
+        if args.command == "dashboard":
+            from lsg.ui.dashboard import run_dashboard
+            return run_dashboard()
+
+        if args.command == "tray":
+            from lsg.ui.tray import run_tray
+            return run_tray()
+
+        if args.command == "doctor":
+            audit = run_protection_audit()
+            wl = snapshot_workloads()
+            print(json.dumps({"protection": audit, "workloads": wl}, indent=2))
+            return 0
+
+        if args.command == "export":
+            with Storage() as st:
+                bundle = {
+                    "exported_at": datetime.now(timezone.utc).isoformat(),
+                    "version": __version__,
+                    "readings": st.latest_readings(),
+                    "events": st.recent_events(limit=100),
+                    "last_recovery_report": st.get_state("last_recovery_report"),
+                    "protection": run_protection_audit(),
+                    "workloads": snapshot_workloads(),
+                }
+            text = json.dumps(bundle, indent=2)
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(text + "\n")
+                print(f"Exported diagnostic report to {args.out}")
+            else:
+                print(text)
+            return 0
+
+        parser.print_help()
+        return 0
+    finally:
+        if sock_override is not None:
+            if had_prev_sock and prev_sock is not None:
+                os.environ["LSG_SOCKET"] = prev_sock
+            else:
+                os.environ.pop("LSG_SOCKET", None)
 
 
 if __name__ == "__main__":
