@@ -1,6 +1,7 @@
 """Tests for daemon service: tiered polling helpers and edge cases."""
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 from lsg.common.models import Reading, ReadingStatus
@@ -47,10 +48,44 @@ def test_build_rules_from_config(cfg):
     assert by_m["cpu.temp_c"].dwell_checks >= 3
 
 
-def test_default_socket_path():
-    with patch.dict("os.environ", {"XDG_RUNTIME_DIR": "/run/user/1000"}):
-        p = default_socket_path()
-    assert str(p) == "/run/user/1000/lsg/lsgd.sock"
+def test_default_socket_path(monkeypatch):
+    monkeypatch.delenv("LSG_SOCKET", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    assert str(default_socket_path()) == "/run/user/1000/lsg/lsgd.sock"
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    with patch("lsg.daemon.service.os.getuid", return_value=1234):
+        assert str(default_socket_path()) == "/run/user/1234/lsg/lsgd.sock"
+
+    monkeypatch.setenv("LSG_SOCKET", "~/forwarded/remote.sock")
+    assert default_socket_path() == (Path("~/forwarded/remote.sock").expanduser())
+
+
+def test_common_client_query_daemon_explicit_socket_path(tmp_path):
+    import asyncio
+    import json
+    from lsg.common.client import query_daemon
+
+    sock = tmp_path / "explicit.sock"
+
+    async def _run():
+        async def _handler(reader, writer):
+            raw = await reader.readline()
+            req = json.loads(raw.decode())
+            writer.write((json.dumps({"ok": True, "echo": req}) + "\n").encode())
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        srv = await asyncio.start_unix_server(_handler, path=str(sock))
+        try:
+            resp = await asyncio.to_thread(query_daemon, "ping", {"k": 1}, socket_path=sock)
+            assert resp == {"ok": True, "echo": {"cmd": "ping", "k": 1}}
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
 
 
 def test_daemon_cycle_count_increments(cfg, tmp_path):

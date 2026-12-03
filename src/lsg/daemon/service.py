@@ -30,7 +30,10 @@ _LEGACY_UI_CLIENT_ID = "__legacy_ui__"
 
 
 def default_socket_path() -> Path:
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    env_val = os.environ.get("LSG_SOCKET", "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     return runtime / "lsg" / "lsgd.sock"
 
 
