@@ -227,8 +227,8 @@ def test_cli_socket_flag_and_subcommands(tmp_path, monkeypatch, capsys):
 
 
 def test_ui_modules_import_without_pygi_warnings():
-    """Verify GTK4 dashboard/charts/widgets/pages and GTK3 tray import with zero warnings."""
-    for mod in ("lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.dashboard", "lsg.ui.tray"):
+    """Verify GTK4 dashboard/charts/widgets/pages/inspector and GTK3 tray import with zero warnings."""
+    for mod in ("lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.inspector", "lsg.ui.dashboard", "lsg.ui.tray"):
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],
             capture_output=True,
@@ -402,6 +402,108 @@ def test_overview_fans_and_hardware_silicon_matrix():
         timeout=10,
     )
     assert proc.returncode == 0, f"Overview/Hardware matrix test failed:\n{proc.stderr}"
+
+
+def test_inspector_page_search_sort_gpu_wake_and_pid_drawer():
+    """Verify InspectorPage search/sort, runnable queue contention, gpu_wake, and inspect_pid drawer."""
+    code = (
+        "import threading\n"
+        "from unittest.mock import patch\n"
+        "import gi\n"
+        "gi.require_version('Gtk', '4.0')\n"
+        "gi.require_version('GLib', '2.0')\n"
+        "from gi.repository import GLib, Gtk\n"
+        "if not Gtk.init_check():\n"
+        "    raise SystemExit(0)\n"
+        "from lsg.ui.inspector import InspectorPage, filter_and_sort_processes\n"
+        "procs = [\n"
+        "  {'pid': 200, 'ppid': 1, 'comm': 'python3', 'state': 'S', 'cpu_id': 0, 'threads': 2, 'rss_kib': 40960, 'cmdline': '/usr/bin/python3 app.py'},\n"
+        "  {'pid': 101, 'ppid': 1, 'comm': 'worker', 'state': 'R', 'cpu_id': 1, 'threads': 8, 'rss_kib': 10240, 'cmdline': '/usr/bin/worker --fast'},\n"
+        "  {'pid': 305, 'ppid': 1, 'comm': 'ollama', 'state': 'S', 'cpu_id': 2, 'threads': 12, 'rss_kib': 204800, 'cmdline': 'ollama serve'},\n"
+        "]\n"
+        "# Pure search + sort modes\n"
+        "assert [p['pid'] for p in filter_and_sort_processes(procs, '', 'rss')] == [305, 200, 101]\n"
+        "assert [p['pid'] for p in filter_and_sort_processes(procs, '', 'threads')] == [305, 101, 200]\n"
+        "assert [p['pid'] for p in filter_and_sort_processes(procs, '', 'pid')] == [101, 200, 305]\n"
+        "assert [p['pid'] for p in filter_and_sort_processes(procs, '', 'runnable')] == [101, 305, 200]\n"
+        "assert [p['pid'] for p in filter_and_sort_processes(procs, 'app.py', 'pid')] == [200]\n"
+        "assert [p['pid'] for p in filter_and_sort_processes(procs, '305', 'pid')] == [305]\n"
+        "# InspectorPage widget lifecycle + gpu_wake + runnable contention + drawer\n"
+        "inspect_responses = {\n"
+        "  101: {\n"
+        "    'ok': True, 'pid': 101, 'source': '/proc/101',\n"
+        "    'identity': {'pid': 101, 'ppid': 1, 'uid': 1000, 'comm': 'worker', 'exe': '/usr/bin/worker', 'cmdline': '/usr/bin/worker --fast', 'cgroup': '0::/user.slice', 'source': '/proc/101/stat'},\n"
+        "    'scheduler': {'state': 'R', 'wchan': '0', 'last_cpu': 1, 'num_threads': 8, 'nice': 0, 'voluntary_ctxt_switches': 40, 'nonvoluntary_ctxt_switches': 5, 'source': '/proc/101/stat'},\n"
+        "    'memory': {'rss_kib': 10240, 'pss_kib': 8192, 'swap_kib': 0, 'vsize_kib': 51200, 'source': '/proc/101/smaps_rollup'},\n"
+        "    'io': {'rchar': 2048, 'wchar': 1024, 'read_bytes': 4096, 'write_bytes': 0, 'source': '/proc/101/io'},\n"
+        "    'fds': {'count': 2, 'sample': [{'fd': '0', 'target': '/dev/null'}, {'fd': '3', 'target': '/dev/nvidia0'}], 'source': '/proc/101/fd'},\n"
+        "    'threads': [{'tid': 101, 'comm': 'worker', 'state': 'R', 'cpu_id': 1}],\n"
+        "  },\n"
+        "  200: {\n"
+        "    'ok': True, 'pid': 200, 'source': '/proc/200',\n"
+        "    'identity': {'pid': 200, 'ppid': 1, 'uid': 0, 'comm': 'python3', 'exe': None, 'exe_reason': 'permission denied', 'cmdline': '', 'cgroup': None, 'source': '/proc/200/stat'},\n"
+        "    'scheduler': {'state': 'S', 'wchan': None, 'last_cpu': 0, 'num_threads': 2, 'nice': 0, 'voluntary_ctxt_switches': None, 'nonvoluntary_ctxt_switches': None, 'source': '/proc/200/stat'},\n"
+        "    'memory': {'rss_kib': 40960, 'pss_kib': None, 'swap_kib': None, 'vsize_kib': 100000, 'source': '/proc/200/status', 'reason': 'permission denied'},\n"
+        "    'io': {'rchar': None, 'wchar': None, 'read_bytes': None, 'write_bytes': None, 'source': '/proc/200/io', 'reason': 'permission denied'},\n"
+        "    'fds': {'count': None, 'sample': [], 'source': '/proc/200/fd', 'reason': 'permission denied'},\n"
+        "    'threads': [],\n"
+        "  },\n"
+        "  999: {'ok': False, 'pid': 999, 'error': 'process not found'},\n"
+        "}\n"
+        "page = InspectorPage(inspect_fn=lambda pid: inspect_responses.get(pid))\n"
+        "# Empty / calm D3cold state\n"
+        "page.update({'daemon_up': True, 'tier': 1, 'scopes': [], 'deep': None, 'events': [], 'gpu_wake_events': []})\n"
+        "assert page.wake_pill.get_text() == 'D3cold Calm'\n"
+        "# Live Tier 2 state with contention and gpu_wake\n"
+        "cpus = [{'cpu_id': i, 'runnable_threads': (2 if i == 1 else (1 if i == 0 else 0))} for i in range(16)]\n"
+        "ev_wake = {'id': 10, 'ts': '2026-12-03T06:00:00+00:00', 'category': 'gpu_wake', 'data': {'started_at': '2026-12-03T06:00:00+00:00', 'culprits': [{'pid': 305, 'comm': 'ollama', 'cmdline': 'ollama serve'}]}}\n"
+        "ev_sleep = {'id': 11, 'ts': '2026-12-03T06:00:12+00:00', 'category': 'gpu_sleep', 'data': {'started_at': '2026-12-03T06:00:00+00:00', 'active_duration_sec': 12.0}}\n"
+        "page.update({\n"
+        "  'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'],\n"
+        "  'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'scheduler': {'procs_running': 3, 'ctxt_per_sec': 1420.5}, 'cpus': cpus, 'runnable_top': [{'pid': 101, 'tid': 101, 'comm': 'worker', 'cpu_id': 1}], 'processes': procs},\n"
+        "  'events': [ev_sleep, ev_wake], 'gpu_wake_events': [ev_wake],\n"
+        "})\n"
+        "assert 'lsg-runq-contended' in page._runq_widgets[1][0].get_css_classes()\n"
+        "assert 'lsg-runq-busy' in page._runq_widgets[0][0].get_css_classes()\n"
+        "assert page.wake_pill.get_text() == '1 wake(s)'\n"
+        "assert set(page._proc_buttons) == {101, 200, 305}\n"
+        "page.search_entry.set_text('ollama')\n"
+        "page._on_search_changed()\n"
+        "assert list(page._proc_buttons) == [305]\n"
+        "page.search_entry.set_text('')\n"
+        "page._on_search_changed()\n"
+        "page._set_sort_mode('pid')\n"
+        "assert list(page._proc_buttons) == [101, 200, 305]\n"
+        "# Worker-thread inspect_pid via GLib.idle_add\n"
+        "scheduled = []\n"
+        "with patch('lsg.ui.inspector.GLib.idle_add', side_effect=lambda fn, *a: scheduled.append((fn, a))):\n"
+        "    page.select_pid(101)\n"
+        "    # wait briefly for daemon worker thread\n"
+        "    import time\n"
+        "    for _ in range(50):\n"
+        "        if scheduled: break\n"
+        "        time.sleep(0.01)\n"
+        "assert scheduled, 'GLib.idle_add was not called from worker thread'\n"
+        "fn, args = scheduled.pop(0)\n"
+        "fn(*args)\n"
+        "assert 'PID 101 (worker)' in page.drawer_title.get_text()\n"
+        "assert page.id_rows['exe'].val_lbl.get_text() == '/usr/bin/worker'\n"
+        "assert '2' in page.fds_summary_lbl.get_text()\n"
+        "# Permission-restricted + exited PID handled cleanly\n"
+        "page.render_inspect_payload(inspect_responses[200])\n"
+        "assert 'permission denied' in page.id_rows['exe'].val_lbl.get_text()\n"
+        "assert 'permission denied' in page.fds_summary_lbl.get_text()\n"
+        "page.render_inspect_payload(inspect_responses[999])\n"
+        "assert 'process not found' in page.drawer_status.get_text()\n"
+        "assert page.id_rows['comm'].val_lbl.get_text() == '—'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"InspectorPage test failed:\n{proc.stderr}"
 
 
 def test_ui_micro_animations_easing_and_zero_idle_cpu():
