@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import platform
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ def check_and_update_boot_session(
         )
         storage.set_state("last_recovery_report", report)
 
+    storage.record_boot_session(boot_id, kernel=platform.release())
     storage.set_state(
         "session_tracker",
         {
@@ -60,7 +62,10 @@ def check_and_update_boot_session(
 
 def mark_clean_shutdown(storage: Storage, current_boot_id: str | None = None) -> None:
     cur = storage.get_state("session_tracker") or {}
-    cur["boot_id"] = current_boot_id or cur.get("boot_id") or read_boot_id()
+    boot_id = current_boot_id or cur.get("boot_id") or read_boot_id()
+    stopped_at = datetime.now(timezone.utc).isoformat()
+    cur["boot_id"] = boot_id
     cur["clean_shutdown"] = True
-    cur["stopped_at"] = datetime.now(timezone.utc).isoformat()
+    cur["stopped_at"] = stopped_at
     storage.set_state("session_tracker", cur)
+    storage.end_boot_session(boot_id, ended_at=stopped_at, clean_shutdown=True)
