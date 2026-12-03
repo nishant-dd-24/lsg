@@ -29,7 +29,13 @@ from lsg.collectors.system import (
 )
 from lsg.common.logging import configure_logging
 from lsg.procmon.netlink import NetlinkProcConnector
-from lsg.recovery.tracker import read_boot_id
+
+
+def _read_boot_id(proc_root: Path = Path("/proc")) -> str:
+    try:
+        return (proc_root / "sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return "unknown"
 
 try:
     _CLK_TCK = max(1, int(os.sysconf("SC_CLK_TCK")))
@@ -225,7 +231,7 @@ class ProcmonService:
         self.socket_mode = socket_mode
         self.connector = connector or NetlinkProcConnector()
 
-        self.boot_id = read_boot_id(self.proc_root)
+        self.boot_id = _read_boot_id(self.proc_root)
         self.kernel = platform.release()
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._btime_sec = _read_boot_time_sec(self.proc_root)

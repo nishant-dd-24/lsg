@@ -309,3 +309,18 @@ def test_procmon_socket_stream_and_systemd_unit(tmp_path, monkeypatch):
         "IOSchedulingClass=idle",
     ):
         assert required in unit
+
+
+def test_procmon_never_imports_sqlite_or_storage():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "import lsg.procmon.netlink, lsg.procmon.service\n"
+        "assert 'sqlite3' not in sys.modules, list(sys.modules)\n"
+        "assert 'lsg.storage' not in sys.modules\n"
+        "assert 'lsg.storage.db' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-W", "error", "-c", code], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
