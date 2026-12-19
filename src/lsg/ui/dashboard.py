@@ -36,9 +36,9 @@ from lsg.ui.pages import (
 from lsg.ui.widgets import make_dot, update_dot
 from lsg.workloads.manager import (
     classify_gpu_process,
-    signal_process,
+    request_ollama_unload,
+    request_signal,
     snapshot_workloads,
-    unload_ollama_model,
 )
 
 CHART_METRICS = [
@@ -339,7 +339,7 @@ class LsgDashboardApp(Gtk.Application):
         self.page_hardware = HardwarePage(self.cfg)
         self.page_inspector = InspectorPage(on_mode_changed=self._on_inspector_mode_changed)
         self.page_protection = ProtectionPage()
-        self.page_workloads = WorkloadsPage(self._run_action, unload_ollama_model, signal_process)
+        self.page_workloads = WorkloadsPage(self._run_action, request_ollama_unload, request_signal)
         self.page_recovery = RecoveryPage(on_inspect_boot=self.open_boot_history)
         self.page_events = EventsPage(self._export_report)
         self.page_settings = SettingsPage(self.cfg, self._on_config_saved)
@@ -537,7 +537,7 @@ class LsgDashboardApp(Gtk.Application):
                         recovery = st.get_state("last_recovery_report")
                         series = st.recent_series_batch(CHART_METRICS, limit=60)
                 gpu_wake_events = [ev for ev in events if ev.get("category") == "gpu_wake"]
-                audit = run_protection_audit()
+                audit = run_protection_audit(target_sysrq=self.cfg["protection"]["target_sysrq"])
                 workloads = snapshot_workloads()
                 data: dict[str, Any] = {
                     "daemon_up": daemon_up,

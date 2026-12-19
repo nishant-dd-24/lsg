@@ -11,6 +11,9 @@ from lsg.common.paths import default_config_file, user_config_file
 
 VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 
+# Removed settings that older config files may still contain. Ignored on load, dropped on save.
+RETIRED_KEYS = {"workloads.allow_gpu_power_limit", "workloads.docker_allowlist"}
+
 
 class ConfigError(ValueError):
     """Raised when LSG configuration contains unknown keys or invalid values."""
@@ -20,6 +23,8 @@ def _deep_merge_strict(defaults: dict[str, Any], override: dict[str, Any], prefi
     merged = copy.deepcopy(defaults)
     for key, val in override.items():
         dotted = f"{prefix}.{key}" if prefix else key
+        if dotted in RETIRED_KEYS:
+            continue
         if key not in defaults:
             raise ConfigError(f"Unknown configuration key: '{dotted}'")
         default_val = defaults[key]
@@ -100,12 +105,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
     ):
         raise ConfigError("Key 'protection.watch_mounts' must be a list of mount path strings")
 
-    _check_bool(cfg, "workloads.allow_gpu_power_limit")
     _check_bool(cfg, "workloads.allow_ollama_unload")
-    if not isinstance(cfg["workloads"]["docker_allowlist"], list) or not all(
-        isinstance(c, str) for c in cfg["workloads"]["docker_allowlist"]
-    ):
-        raise ConfigError("Key 'workloads.docker_allowlist' must be a list of container name strings")
 
     _check_int_range(cfg, "storage.raw_retention_hours", 1, 720)
     if "rollup_retention_days" in cfg["storage"]:

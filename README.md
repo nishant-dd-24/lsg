@@ -104,10 +104,21 @@ watch_mounts = ["/", "/home"]
 
 Unknown keys are rejected. Restart the daemon after editing the file by hand.
 
-`protection.observe_only`, `protection.target_sysrq`,
-`workloads.allow_gpu_power_limit`, `workloads.allow_ollama_unload` and
-`workloads.docker_allowlist` are accepted but **not enforced yet**. In particular,
-they do not disable the dashboard's actions.
+### Allowing actions
+
+By default LSG only observes. Two settings, also on the dashboard's Settings page,
+control what the Workloads page may do:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `protection.observe_only` | `true` | Refuses to stop processes or unload models |
+| `workloads.allow_ollama_unload` | `false` | Must be `true`, with `observe_only` off, to unload Ollama models |
+
+These two are checked before every action, so changes apply without a restart. If
+the configuration is invalid, actions are refused.
+
+`protection.target_sysrq` is the `kernel.sysrq` value the protection audit expects.
+LSG reports whether the system meets it and never changes the kernel setting.
 
 ## Privacy and security
 
@@ -122,9 +133,9 @@ they do not disable the dashboard's actions.
   on shared machines or where `/proc` is mounted with `hidepid`.
 - **Check exports before sharing them.** `lsg export` output can include
   process command lines and container names.
-- **The dashboard can act on processes.** On the Workloads page it can signal GPU
-  processes, asking for elevation through `pkexec` if needed, and unload Ollama
-  models. Known desktop session processes are protected.
+- **Actions are off by default.** If you turn off `observe_only`, the Workloads page
+  can signal GPU processes, asking for elevation through `pkexec` if needed. Known
+  desktop session processes are always protected.
 
 ## Hardware support
 

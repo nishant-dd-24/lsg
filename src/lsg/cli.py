@@ -20,7 +20,7 @@ from lsg.common.client import query_daemon
 from lsg.common.config import ConfigError, load_config
 from lsg.daemon.service import LSGDaemon, default_socket_path
 from lsg.procmon.service import ProcmonService, default_procmon_socket_path
-from lsg.protection.audit import run_protection_audit
+from lsg.protection.audit import REISUB_MASK, run_protection_audit
 from lsg.recovery.tracker import read_boot_id
 from lsg.storage.db import Storage
 from lsg.workloads.manager import snapshot_workloads
@@ -334,6 +334,15 @@ def _cmd_history_trace(pid: int, boot_id: str | None, start_ticks: int | None) -
     return 0 if resp.get("ok") else 1
 
 
+def _target_sysrq() -> int:
+    """Configured SysRq target; diagnostics must still run when the config is broken."""
+    try:
+        return load_config()["protection"]["target_sysrq"]
+    except ConfigError as exc:
+        print(f"Config error: {exc}; using default SysRq target {REISUB_MASK}", file=sys.stderr)
+        return REISUB_MASK
+
+
 def build_parser() -> argparse.ArgumentParser:
     sock_parent = argparse.ArgumentParser(add_help=False)
     sock_parent.add_argument(
@@ -540,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_tray()
 
         if args.command == "doctor":
-            audit = run_protection_audit()
+            audit = run_protection_audit(target_sysrq=_target_sysrq())
             wl = snapshot_workloads()
             print(json.dumps({"protection": audit, "workloads": wl}, indent=2))
             return 0
@@ -553,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                     "readings": st.latest_readings(),
                     "events": st.recent_events(limit=100),
                     "last_recovery_report": st.get_state("last_recovery_report"),
-                    "protection": run_protection_audit(),
+                    "protection": run_protection_audit(target_sysrq=_target_sysrq()),
                     "workloads": snapshot_workloads(),
                 }
             text = json.dumps(bundle, indent=2)

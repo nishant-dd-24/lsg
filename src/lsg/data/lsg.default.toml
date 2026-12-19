@@ -38,15 +38,13 @@ dwell_checks = 2
 cooldown_sec = 300
 
 [protection]
-observe_only = true
+observe_only = true # Block every dashboard action that changes a workload
 dry_run = false
-target_sysrq = 244
+target_sysrq = 244 # kernel.sysrq bits the protection audit expects (244 = full REISUB)
 watch_mounts = ["/", "/mnt/shared"]
 
 [workloads]
-allow_gpu_power_limit = false
-allow_ollama_unload = false
-docker_allowlist = []
+allow_ollama_unload = false # Also requires protection.observe_only = false
 
 [storage]
 raw_retention_hours = 24

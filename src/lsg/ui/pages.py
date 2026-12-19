@@ -162,6 +162,15 @@ class _CStateResidencyBar(Gtk.DrawingArea):
             x += seg_w
 
 
+def sysrq_status(sr: dict[str, Any]) -> tuple[str, str]:
+    """Pill text and severity for the SysRq audit measured against the configured target."""
+    if not sr.get("target_met", sr.get("reisub_ready", False)):
+        return f"SysRq {sr.get('value')} (target {sr.get('target', 244)})", "WARN"
+    if sr.get("reisub_ready"):
+        return "REISUB Ready", "OK"
+    return f"SysRq {sr.get('value')} (target met)", "OK"
+
+
 class OverviewPage:
     """Overview page with hero banner, 3 sparkline KPI cards, and full-width history chart."""
 
@@ -322,10 +331,7 @@ class OverviewPage:
             f"/mnt/shared: {ntfs_mode} ({ntfs.get('fstype', 'n/a')})  ·  "
             f"Writeback expire: {wb.get('dirty_expire_sec', '?')}s"
         )
-        if sr.get("reisub_ready"):
-            update_status_pill(self.pill_sysrq, "REISUB Ready", "OK")
-        else:
-            update_status_pill(self.pill_sysrq, f"SysRq {sr.get('value')}", "WARN")
+        update_status_pill(self.pill_sysrq, *sysrq_status(sr))
 
         # CPU KPI
         cpu_txt, cpu_raw_st = format_reading(readings, "cpu.temp_c")
@@ -975,10 +981,10 @@ class ProtectionPage:
         wb = audit.get("writeback", {})
         ntfs = audit.get("ntfs_shared", {})
 
-        ready = bool(sr.get("reisub_ready", False))
-        update_status_pill(self.sr_pill, "REISUB Ready" if ready else "Partial (target 244)", "OK" if ready else "WARN")
-        self.sr_val.update(str(sr.get("value", "—")), "OK" if ready else "WARN")
-        self.sr_src.update(str(sr.get("persistent_source", "kernel default")), "OK" if ready else "WARN")
+        sr_text, sr_st = sysrq_status(sr)
+        update_status_pill(self.sr_pill, sr_text, sr_st)
+        self.sr_val.update(str(sr.get("value", "—")), sr_st)
+        self.sr_src.update(str(sr.get("persistent_source", "kernel default")), sr_st)
         self.sr_flags.set_text(f"Enabled flags: {', '.join(sr.get('flags', [])) or 'none'}")
 
         self.wb_exp.update(f"{wb.get('dirty_expire_sec', '?')}s", "OK")
@@ -1351,12 +1357,7 @@ class RecoveryPage:
             self.last_seen_row.update("None recorded", "OK")
             self.prev_svcs_lbl.set_text("No unclean shutdown recorded.")
 
-        ready = bool(sr.get("reisub_ready", False))
-        update_status_pill(
-            self.reisub_pill,
-            "kernel.sysrq=244 Ready" if ready else f"kernel.sysrq={sr.get('value')} (need 244)",
-            "OK" if ready else "WARN",
-        )
+        update_status_pill(self.reisub_pill, *sysrq_status(sr))
 
 
 class EventsPage:
@@ -1481,7 +1482,8 @@ class SettingsPage:
 
         self.root.append(make_section_label("Monitoring & Protection Controls"))
         c_prot = make_card(spacing=10)
-        self.sw_observe = self._add_switch_row(c_prot, "Observe-Only Mode", "Never auto-kill or modify system workloads in daemon")
+        self.sw_observe = self._add_switch_row(c_prot, "Observe-Only Mode", "Block stopping processes and unloading models from the Workloads page")
+        self.sw_ollama_unload = self._add_switch_row(c_prot, "Allow Ollama Unload", "Let the Workloads page unload models (needs Observe-Only Mode off)")
         self.sw_dry_run = self._add_switch_row(c_prot, "Dry-Run Notifications", "Log alert transitions without sending desktop popups")
         self.sw_notify = self._add_switch_row(c_prot, "Desktop Notifications Enabled", "Send notify-send alerts on threshold transitions")
         self.sp_sys_int = self._add_spin_row(c_prot, "System Poll Interval (sec)", 1, 300, 1)
@@ -1571,6 +1573,7 @@ class SettingsPage:
     def load_from_config(self, cfg: dict[str, Any]) -> None:
         self._cfg = copy.deepcopy(cfg)
         self.sw_observe.set_active(bool(cfg["protection"]["observe_only"]))
+        self.sw_ollama_unload.set_active(bool(cfg["workloads"]["allow_ollama_unload"]))
         self.sw_dry_run.set_active(bool(cfg["protection"]["dry_run"]))
         self.sw_notify.set_active(bool(cfg["notifications"]["enabled"]))
         self.sp_sys_int.set_value(cfg["polling"]["system_interval_sec"])
@@ -1589,6 +1592,7 @@ class SettingsPage:
     def collect_config(self) -> dict[str, Any]:
         candidate = copy.deepcopy(self._cfg)
         candidate["protection"]["observe_only"] = bool(self.sw_observe.get_active())
+        candidate["workloads"]["allow_ollama_unload"] = bool(self.sw_ollama_unload.get_active())
         candidate["protection"]["dry_run"] = bool(self.sw_dry_run.get_active())
         candidate["notifications"]["enabled"] = bool(self.sw_notify.get_active())
         candidate["polling"]["system_interval_sec"] = self.sp_sys_int.get_value_as_int()

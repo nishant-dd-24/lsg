@@ -6,6 +6,7 @@ from typing import Any
 from lsg.collectors.filesystems import parse_mountinfo
 from lsg.common.runner import run_command
 
+REISUB_MASK = 244
 SYSRQ_BITS = {
     4: "keyboard(R)",
     16: "sync(S)",
@@ -23,12 +24,19 @@ def decode_sysrq_mask(val: int) -> list[str]:
     return [label for bit, label in SYSRQ_BITS.items() if val & bit]
 
 
-def inspect_sysrq(proc_root: Path = Path("/proc")) -> dict[str, Any]:
+def _sysrq_target_met(val: int, target: int) -> bool:
+    # 0 (disabled) and 1 (all functions) are special kernel values, not bitmask members
+    if target in (0, 1):
+        return val == target
+    return val == 1 or (val & target) == target
+
+
+def inspect_sysrq(proc_root: Path = Path("/proc"), target: int = REISUB_MASK) -> dict[str, Any]:
     path = proc_root / "sys/kernel/sysrq"
     try:
         val = int(path.read_text().strip())
     except Exception as exc:
-        return {"value": None, "flags": [], "error": str(exc)}
+        return {"value": None, "flags": [], "target": target, "target_met": False, "error": str(exc)}
 
     source = ""
     res = run_command(["systemd-analyze", "cat-config", "sysctl.d"], timeout=3.0)
@@ -47,7 +55,9 @@ def inspect_sysrq(proc_root: Path = Path("/proc")) -> dict[str, Any]:
         "value": val,
         "flags": decode_sysrq_mask(val),
         "persistent_source": source or "kernel default",
-        "reisub_ready": val == 1 or (val & 244) == 244,
+        "reisub_ready": _sysrq_target_met(val, REISUB_MASK),
+        "target": target,
+        "target_met": _sysrq_target_met(val, target),
     }
 
 
@@ -87,9 +97,10 @@ def inspect_ntfs_shared(mountpoint: str = "/mnt/shared", mountinfo_path: Path = 
 def run_protection_audit(
     proc_root: Path = Path("/proc"),
     mountinfo_path: Path = Path("/proc/self/mountinfo"),
+    target_sysrq: int = REISUB_MASK,
 ) -> dict[str, Any]:
     return {
-        "sysrq": inspect_sysrq(proc_root=proc_root),
+        "sysrq": inspect_sysrq(proc_root=proc_root, target=target_sysrq),
         "writeback": inspect_writeback(proc_root=proc_root),
         "ntfs_shared": inspect_ntfs_shared(mountinfo_path=mountinfo_path),
     }

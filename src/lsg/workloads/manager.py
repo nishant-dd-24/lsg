@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from lsg.common.config import ConfigError, load_config
 from lsg.common.runner import run_command
 
 OLLAMA_BASE = "http://127.0.0.1:11434"
@@ -199,6 +200,35 @@ def signal_process(pid: int, force: bool = False, proc_root: Path = Path("/proc"
         return True, f"PID {pid} already exited"
     except OSError as exc:
         return False, str(exc)
+
+
+def _action_refusal(*, needs_ollama_unload: bool = False) -> str | None:
+    """Return why the current config forbids workload actions, or None if they are allowed.
+
+    The config is read on every call so a change applies to the next action. An unreadable
+    config refuses the action.
+    """
+    try:
+        cfg = load_config()
+    except (ConfigError, OSError) as exc:
+        return f"Refused: cannot verify permissions, config error: {exc}"
+    if cfg["protection"]["observe_only"]:
+        return "Refused: Observe-Only Mode is on (turn it off in Settings to allow actions)"
+    if needs_ollama_unload and not cfg["workloads"]["allow_ollama_unload"]:
+        return "Refused: Ollama unload is not allowed (enable it in Settings)"
+    return None
+
+
+def request_signal(pid: int, force: bool = False) -> tuple[bool, str]:
+    """Signal a process on the user's behalf if the config allows it."""
+    refusal = _action_refusal()
+    return (False, refusal) if refusal else signal_process(pid, force)
+
+
+def request_ollama_unload(model: str) -> tuple[bool, str]:
+    """Unload an Ollama model on the user's behalf if the config allows it."""
+    refusal = _action_refusal(needs_ollama_unload=True)
+    return (False, refusal) if refusal else unload_ollama_model(model)
 
 
 def snapshot_workloads() -> dict[str, Any]:
