@@ -1,16 +1,24 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "lsg"
 version = "0.1.0"
 description = "Linux System Guard — local-first desktop monitoring and protection utility"
+readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Nishant Dwivedi" }]
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+
+[project.urls]
+Repository = "https://github.com/nishant-dd-24/lsg"
+Issues = "https://github.com/nishant-dd-24/lsg/issues"
 
 [project.scripts]
 lsg = "lsg.cli:main"
@@ -19,7 +27,7 @@ lsg = "lsg.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-lsg = ["ui/*.css"]
+lsg = ["ui/*.css", "data/*.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -277,9 +277,9 @@ def render_overview_view(
         )
         y += 2
 
-    # RTX 3050 dGPU section
+    # NVIDIA dGPU section
     if y < y_end:
-        draw_section_rule(win, y, 1, max(1, width - 2), "RTX 3050 dGPU", palette, "sysfs runtime_pm")
+        draw_section_rule(win, y, 1, max(1, width - 2), "NVIDIA dGPU", palette, "sysfs runtime_pm")
         y += 1
     if y < y_end:
         gpu_t_str, gpu_t_st = _fmt_temp(readings, "gpu.temp_c")

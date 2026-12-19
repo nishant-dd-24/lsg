@@ -106,7 +106,8 @@ def test_storage_90day_schema_upgrade_rollups_and_prune(tmp_path):
     }.issubset(indexes)
 
     # Record raw metrics within same 60s bucket and verify rollup_metrics computes min/avg/max
-    t_base = datetime(2026, 12, 1, 12, 0, 10, tzinfo=timezone.utc)
+    # Keep this inside the 7-day 1m retention window so prune_all below never removes it
+    t_base = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(second=10, microsecond=0)
     st.record_readings([
         Reading("cpu.temp_c", 50.0, ReadingStatus.OK, "test", ts=t_base.isoformat()),
         Reading("cpu.temp_c", 70.0, ReadingStatus.OK, "test", ts=(t_base + timedelta(seconds=20)).isoformat()),

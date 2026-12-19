@@ -5,7 +5,8 @@ Wants=lsg.service
 
 [Service]
 Type=simple
-ExecStart=%h/Code/Python/lsg/.venv/bin/lsg tray
+# Substituted by `make install-user` using the active .venv/bin/lsg path
+ExecStart=@LSG_BIN@ tray
 Restart=on-failure
 RestartSec=5
 

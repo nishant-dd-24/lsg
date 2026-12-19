@@ -1,0 +1,151 @@
+# LSG: Linux System Guard
+
+A local-first monitor for Linux desktops and laptops. A small user daemon
+collects system telemetry, stores it in SQLite and sends desktop alerts. You can
+view the data in a GTK4 dashboard, a curses TUI, a tray icon or the CLI.
+
+LSG has no telemetry and no cloud service, and its core needs only the Python
+standard library.
+
+## Features
+
+- **Thermals, memory, disks and services**, with configurable thresholds,
+  hysteresis and notification cooldowns.
+- **NVIDIA GPU monitoring that lets the GPU sleep.** LSG reads the runtime power
+  state from sysfs and skips `nvidia-smi` while the GPU is suspended. It also
+  records what woke the GPU.
+- **Process history.** An optional root helper follows process starts and exits
+  through the kernel's netlink connector. History is kept for 90 days by default.
+- **Boot and recovery tracking**, including detection of unclean shutdowns.
+- **Protection audit** of SysRq, dirty writeback and NTFS mount state.
+- **Workload view** of GPU processes, Ollama models, Docker containers and
+  libvirt VMs.
+
+## Requirements
+
+- Linux with systemd, and Python 3.12 or newer
+- For the dashboard: GTK 4, PyGObject and pycairo
+- For the tray: GTK 3 and AyatanaAppIndicator3
+- Optional: `nvidia-smi` for GPU readings, `notify-send` for alerts
+
+On Ubuntu or Debian:
+
+```bash
+sudo apt install python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-ayatanaappindicator3-0.1 libnotify-bin
+```
+
+The daemon, CLI and TUI work without the GTK packages.
+
+## Install
+
+```bash
+git clone https://github.com/nishant-dd-24/lsg.git
+cd lsg
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -e .
+.venv/bin/lsg config check
+```
+
+`--system-site-packages` lets the virtual environment use your distribution's
+GTK bindings.
+
+Install the user services, desktop entry and icons, then start them:
+
+```bash
+make install-user
+systemctl --user daemon-reload
+systemctl --user enable --now lsg.service lsg-tray.service
+```
+
+The installed units point at this checkout's `.venv`, so run `make install-user`
+again if you move the directory.
+
+### Process history helper (optional)
+
+The helper runs as a root system service limited to `CAP_NET_ADMIN` and
+`CAP_DAC_READ_SEARCH`. Read [Privacy and security](#privacy-and-security) before
+enabling it.
+
+```bash
+make install-procmon
+sudo systemctl enable --now lsg-procmon.service
+```
+
+## Usage
+
+The commands below assume that `.venv/bin` is on your `PATH`.
+
+| Command | Purpose |
+| --- | --- |
+| `lsg status [--deep]` | Daemon status and latest readings |
+| `lsg dashboard` | GTK4 dashboard |
+| `lsg tui [--offline]` | Terminal UI; `--offline` reads the database without the daemon |
+| `lsg watch` | Stream live readings as JSON Lines |
+| `lsg inspect <pid>` | Kernel and `/proc` details for a process |
+| `lsg events` | Recent events |
+| `lsg history boots\|procs\|trace` | Boot and process history |
+| `lsg doctor` | Protection and workload audit |
+| `lsg export --out report.json` | Diagnostic bundle |
+| `lsg config check\|show` | Validate or print the configuration |
+
+## Configuration
+
+Defaults are in [`lsg.default.toml`](src/lsg/data/lsg.default.toml). Override only
+what you need in `~/.config/lsg/config.toml`:
+
+```toml
+[thresholds.cpu]
+warn_temp_c = 85
+crit_temp_c = 95
+
+[protection]
+watch_mounts = ["/", "/home"]
+```
+
+Unknown keys are rejected. Restart the daemon after editing the file by hand.
+
+`protection.observe_only`, `protection.target_sysrq`,
+`workloads.allow_gpu_power_limit`, `workloads.allow_ollama_unload` and
+`workloads.docker_allowlist` are accepted but **not enforced yet**. In particular,
+they do not disable the dashboard's actions.
+
+## Privacy and security
+
+- **Data stays on your machine.** It is stored in `~/.local/state/lsg/lsg.db`. The
+  only HTTP requests go to a local Ollama server at `127.0.0.1:11434`.
+- **Command lines are recorded.** With the helper enabled, LSG stores the command
+  line of every process it sees, including any secrets passed as arguments.
+  Without it, command lines are still recorded for processes linked to a GPU
+  wake. The database is created with your default file permissions.
+- **The helper's socket is readable by every local user.** It broadcasts process
+  details, including command lines, on `/run/lsg/procmon.sock`. Avoid enabling it
+  on shared machines or where `/proc` is mounted with `hidepid`.
+- **Check exports before sharing them.** `lsg export` output can include
+  process command lines and container names.
+- **The dashboard can act on processes.** On the Workloads page it can signal GPU
+  processes, asking for elevation through `pkexec` if needed, and unload Ollama
+  models. Known desktop session processes are protected.
+
+## Hardware support
+
+LSG was built on a Dell laptop running Ubuntu with an NVIDIA GPU. Readings that
+your hardware does not provide show as unavailable.
+
+- GPU readings are NVIDIA only.
+- Fan speeds need the `dell_smm` hwmon driver.
+- The NTFS audit checks only `/mnt/shared`.
+- The monitored services are a fixed list in
+  [`services.py`](src/lsg/collectors/services.py).
+
+## Development
+
+```bash
+.venv/bin/pip install -e ".[dev]"
+make test
+```
+
+The dashboard tests need the GTK packages listed above.
+
+## License
+
+[MIT](LICENSE)

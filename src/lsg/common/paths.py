@@ -25,4 +25,4 @@ def user_css_file() -> Path:
 
 
 def default_config_file() -> Path:
-    return Path(__file__).resolve().parents[3] / "config" / "lsg.default.toml"
+    return Path(__file__).resolve().parents[1] / "data" / "lsg.default.toml"

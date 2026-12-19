@@ -4,7 +4,8 @@ After=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/Code/Python/lsg/.venv/bin/lsg daemon
+# Substituted by `make install-user` using the active .venv/bin/lsg path
+ExecStart=@LSG_BIN@ daemon
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10

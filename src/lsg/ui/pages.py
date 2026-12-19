@@ -212,7 +212,7 @@ class OverviewPage:
             fan_placeholder="CPU Fan —",
         )
         self.gpu_card, self.gpu_val, self.gpu_pill, self.gpu_detail, self.gpu_chart, self.gpu_fan_badge = self._make_kpi_card(
-            "RTX 3050 dGPU",
+            "NVIDIA dGPU",
             SparklineChart(min_val=25.0, max_val=95.0, warn_threshold=gpu_t["warn_temp_c"], crit_threshold=gpu_t["crit_temp_c"], height=78),
             fan_placeholder="GPU Fan —",
         )
@@ -430,7 +430,7 @@ class HardwarePage:
         # Card 2: GPU
         c_gpu = make_card(spacing=8)
         h_gpu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        l_gpu = make_section_label("RTX 3050 Telemetry")
+        l_gpu = make_section_label("NVIDIA dGPU Telemetry")
         l_gpu.set_hexpand(True)
         self.leg_gpu_t = LegendItem("Temp", "lsg-dot-warn")
         self.leg_gpu_v = LegendItem("VRAM%", "lsg-dot-crimson")
