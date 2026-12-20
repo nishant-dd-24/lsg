@@ -12,7 +12,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
-from lsg.ui.charts import RGB_CRIMSON, RGB_STEEL, ChartSeries, MultiSeriesChart
+from lsg.ui.charts import ChartSeries, MultiSeriesChart
 from lsg.ui.layouts import Columns, WrapRow
 from lsg.ui.widgets import (
     LegendItem,
@@ -1138,11 +1138,11 @@ class InspectorPage:
             series_list: list[ChartSeries] = []
             if len(cpu_vals) >= 2:
                 series_list.append(
-                    ChartSeries("CPU%", cpu_vals, RGB_CRIMSON, unit="%", min_val=0.0, max_val=max(100.0, max(cpu_vals)), fill=True)
+                    ChartSeries("CPU%", cpu_vals, "accent", unit="%", min_val=0.0, max_val=max(100.0, max(cpu_vals)), fill=True)
                 )
             if len(rss_vals) >= 2:
                 series_list.append(
-                    ChartSeries("RSS", rss_vals, RGB_STEEL, unit="MiB", min_val=0.0, max_val=max(10.0, max(rss_vals) * 1.15), fill=False)
+                    ChartSeries("RSS", rss_vals, "secondary", unit="MiB", min_val=0.0, max_val=max(10.0, max(rss_vals) * 1.15), fill=False)
                 )
             self.tl_chart.set_series_list(series_list)
             self.tl_chart_note.set_text(

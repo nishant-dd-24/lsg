@@ -12,17 +12,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk
 
 from lsg.ui.layouts import text_px
-
-# Crimson Nocturne palette (normalized RGB tuples)
-RGB_BG = (0x12 / 255.0, 0x14 / 255.0, 0x1A / 255.0)
-RGB_BORDER = (0x25 / 255.0, 0x28 / 255.0, 0x34 / 255.0)
-RGB_MUTED = (0x8B / 255.0, 0x92 / 255.0, 0xA3 / 255.0)
-RGB_TEXT = (0xEC / 255.0, 0xEE / 255.0, 0xF2 / 255.0)
-RGB_CRIMSON = (0x8C / 255.0, 0x24 / 255.0, 0x34 / 255.0)
-RGB_OK = (0x6E / 255.0, 0xC8 / 255.0, 0x9B / 255.0)
-RGB_WARN = (0xE0 / 255.0, 0xA4 / 255.0, 0x58 / 255.0)
-RGB_CRIT = (0xE0 / 255.0, 0x4F / 255.0, 0x5F / 255.0)
-RGB_STEEL = (0x6E / 255.0, 0xA8 / 255.0, 0xE0 / 255.0)
+from lsg.ui.palette import rgb
 
 _CHART_ANIM_US = 350_000  # ~350ms VSync eased transition
 _BASE_TEXT_PX = 13.0  # chart font sizes and label gaps below are drawn for this text size
@@ -32,7 +22,7 @@ _BASE_TEXT_PX = 13.0  # chart font sizes and label gaps below are drawn for this
 class ChartSeries:
     label: str
     values: list[float]
-    color: tuple[float, float, float]
+    color: str
     unit: str = ""
     min_val: float = 0.0
     max_val: float = 100.0
@@ -164,9 +154,9 @@ def _draw_surface_and_grid(
     scale: float = 1.0,
 ) -> tuple[float, float, float, float]:
     _rounded_rect(cr, 0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0), 8.0)
-    cr.set_source_rgb(*RGB_BG)
+    cr.set_source_rgb(*rgb("surface"))
     cr.fill_preserve()
-    cr.set_source_rgb(*RGB_BORDER)
+    cr.set_source_rgb(*rgb("border"))
     cr.set_line_width(1.0)
     cr.stroke()
 
@@ -178,9 +168,10 @@ def _draw_surface_and_grid(
     cr.select_font_face("JetBrainsMono Nerd Font", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
     cr.set_font_size(10.0 * scale)
 
+    muted_rgb = rgb("text_muted")
     for frac in (0.25, 0.5, 0.75):
         gy = round(plot_y + plot_h * frac) + 0.5
-        cr.set_source_rgba(*RGB_MUTED, 0.14)
+        cr.set_source_rgba(*muted_rgb, 0.14)
         cr.set_line_width(1.0)
         cr.move_to(plot_x, gy)
         cr.line_to(plot_x + plot_w, gy)
@@ -189,12 +180,12 @@ def _draw_surface_and_grid(
         if show_labels:
             val = max_val - (max_val - min_val) * frac
             txt = f"{int(round(val))}{unit}"
-            cr.set_source_rgba(*RGB_MUTED, 0.65)
+            cr.set_source_rgba(*muted_rgb, 0.65)
             cr.move_to(8.0, gy + 3.5 * scale)
             cr.show_text(txt)
 
     if show_labels:
-        cr.set_source_rgba(*RGB_MUTED, 0.65)
+        cr.set_source_rgba(*muted_rgb, 0.65)
         cr.move_to(8.0, plot_y + 9.0 * scale)
         cr.show_text(f"{int(round(max_val))}{unit}")
         cr.move_to(8.0, plot_y + plot_h)
@@ -211,7 +202,7 @@ def _draw_empty_text(cr: cairo.Context, text: str, size: float, px: float, pw: f
     if width > pw:
         cr.set_font_size(size * pw / width)
         width = pw
-    cr.set_source_rgba(*RGB_MUTED, 0.85)
+    cr.set_source_rgba(*rgb("text_muted"), 0.85)
     cr.move_to(px + (pw - width) / 2.0, y)
     cr.show_text(text)
 
@@ -228,7 +219,7 @@ class SparklineChart(Gtk.DrawingArea):
         unit: str = "",
         height: int = 72,
         show_labels: bool = False,
-        base_color: tuple[float, float, float] = RGB_CRIMSON,
+        base_color: str = "accent",
     ) -> None:
         super().__init__()
         self.min_val = min_val
@@ -344,13 +335,13 @@ class SparklineChart(Gtk.DrawingArea):
     def _active_color(self) -> tuple[float, float, float]:
         vals = self._target_values if self._target_values else self._values
         if not vals:
-            return self.base_color
+            return rgb(self.base_color)
         latest = vals[-1]
         if self.crit_threshold is not None and latest >= self.crit_threshold:
-            return RGB_CRIT
+            return rgb("crit")
         if self.warn_threshold is not None and latest >= self.warn_threshold:
-            return RGB_WARN
-        return self.base_color
+            return rgb("warn")
+        return rgb(self.base_color)
 
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         scale = text_px(self) / _BASE_TEXT_PX
@@ -373,7 +364,7 @@ class SparklineChart(Gtk.DrawingArea):
             cr, w, h, left_pad, right_pad, top_pad, bottom_pad, lo, hi, self.show_labels, self.unit, scale
         )
 
-        for thr, col in ((self.warn_threshold, RGB_WARN), (self.crit_threshold, RGB_CRIT)):
+        for thr, col in ((self.warn_threshold, rgb("warn")), (self.crit_threshold, rgb("crit"))):
             if thr is not None and lo < thr < hi:
                 ty = py + ph * (1.0 - (thr - lo) / (hi - lo))
                 cr.save()
@@ -388,7 +379,7 @@ class SparklineChart(Gtk.DrawingArea):
         active_vals = self._target_values if self._slide_shift > 0 else self._values
         if len(active_vals) < 2:
             mid_y = round(py + ph * 0.65) + 0.5
-            cr.set_source_rgba(*RGB_MUTED, 0.25)
+            cr.set_source_rgba(*rgb("text_muted"), 0.25)
             cr.set_line_width(1.2)
             cr.move_to(px, mid_y)
             cr.line_to(px + pw, mid_y)
@@ -440,7 +431,7 @@ class SparklineChart(Gtk.DrawingArea):
         cr.set_source_rgba(*color, 0.28)
         cr.arc(lx, ly, 5.5, 0.0, 6.28318530718)
         cr.fill()
-        cr.set_source_rgb(*RGB_TEXT)
+        cr.set_source_rgb(*rgb("text"))
         cr.arc(lx, ly, 2.5, 0.0, 6.28318530718)
         cr.fill()
 
@@ -616,6 +607,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
                     y = py + ph * (1.0 - norm)
                     pts.append((x, y))
 
+            series_rgb = rgb(series.color)
             cr.save()
             cr.rectangle(px, py - 6.0, pw + 2.0, ph + 12.0)
             cr.clip()
@@ -626,13 +618,13 @@ class MultiSeriesChart(Gtk.DrawingArea):
                 cr.line_to(pts[0][0], py + ph)
                 cr.close_path()
                 grad = cairo.LinearGradient(0.0, py, 0.0, py + ph)
-                grad.add_color_stop_rgba(0.0, *series.color, 0.24)
-                grad.add_color_stop_rgba(1.0, *series.color, 0.01)
+                grad.add_color_stop_rgba(0.0, *series_rgb, 0.24)
+                grad.add_color_stop_rgba(1.0, *series_rgb, 0.01)
                 cr.set_source(grad)
                 cr.fill()
 
             _trace_smooth_points(cr, pts, py, py + ph)
-            cr.set_source_rgb(*series.color)
+            cr.set_source_rgb(*series_rgb)
             cr.set_line_width(2.0)
             cr.set_line_cap(cairo.LINE_CAP_ROUND)
             cr.set_line_join(cairo.LINE_JOIN_ROUND)
@@ -640,6 +632,6 @@ class MultiSeriesChart(Gtk.DrawingArea):
             cr.restore()
 
             lx, ly = pts[-1]
-            cr.set_source_rgb(*series.color)
+            cr.set_source_rgb(*series_rgb)
             cr.arc(lx, ly, 3.0, 0.0, 6.28318530718)
             cr.fill()

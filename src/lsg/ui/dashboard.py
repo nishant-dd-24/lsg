@@ -25,6 +25,8 @@ from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
 from lsg.ui.inspector import InspectorPage
 from lsg.ui.layouts import SidebarShell
+from lsg.ui.palette import active as active_palette
+from lsg.ui.palette import css as palette_css
 from lsg.ui.pages import (
     EventsPage,
     HardwarePage,
@@ -95,6 +97,7 @@ class LsgDashboardApp(Gtk.Application):
         self._timer_interval_ms: int | None = None
         self._heartbeat_id: int | None = None
         self._toast_until: float = 0.0
+        self._palette_provider: Gtk.CssProvider | None = None
 
         self.page_overview: OverviewPage | None = None
         self.page_hardware: HardwarePage | None = None
@@ -198,6 +201,17 @@ class LsgDashboardApp(Gtk.Application):
         theme = Gtk.IconTheme.get_for_display(display)
         if not theme.has_icon("lsg") and repo_icons.is_dir():
             theme.add_search_path(str(repo_icons))
+
+        if self._palette_provider is None:
+            self._palette_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                display, self._palette_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+            )
+        pal_css = palette_css(active_palette())
+        if hasattr(self._palette_provider, "load_from_string"):
+            self._palette_provider.load_from_string(pal_css)
+        else:
+            self._palette_provider.load_from_data(pal_css.encode("utf-8"))
 
         css_path = user_css_file()
         if not css_path.is_file():

@@ -342,7 +342,7 @@ def test_cli_history_boots_procs_trace_and_procmon(tmp_path, monkeypatch, capsys
 
 def test_ui_modules_import_without_pygi_warnings():
     """Verify GTK4 dashboard/charts/widgets/pages/inspector and GTK3 tray import with zero warnings."""
-    for mod in ("lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.inspector", "lsg.ui.dashboard", "lsg.ui.tray"):
+    for mod in ("lsg.ui.palette", "lsg.ui.charts", "lsg.ui.widgets", "lsg.ui.pages", "lsg.ui.inspector", "lsg.ui.dashboard", "lsg.ui.tray"):
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],
             capture_output=True,
@@ -360,11 +360,19 @@ def test_ui_css_and_cairo_charts_render_cleanly():
         "import gi\n"
         "gi.require_version('Gtk', '4.0')\n"
         "from gi.repository import Gtk\n"
-        "from lsg.ui.charts import SparklineChart, MultiSeriesChart, ChartSeries, RGB_CRIMSON, RGB_OK\n"
+        "from lsg.ui.charts import SparklineChart, MultiSeriesChart, ChartSeries\n"
+        "from lsg.ui.palette import active, css\n"
         "if not Gtk.init_check():\n"
         "    raise SystemExit(0)\n"
-        "p = Gtk.CssProvider()\n"
+        "pal_p = Gtk.CssProvider()\n"
         "errs = []\n"
+        "pal_p.connect('parsing-error', lambda _p, s, e: errs.append(e.message))\n"
+        "pal_css = css(active())\n"
+        "if hasattr(pal_p, 'load_from_string'):\n"
+        "    pal_p.load_from_string(pal_css)\n"
+        "else:\n"
+        "    pal_p.load_from_data(pal_css.encode('utf-8'))\n"
+        "p = Gtk.CssProvider()\n"
         "p.connect('parsing-error', lambda _p, s, e: errs.append(e.message))\n"
         "p.load_from_path('src/lsg/ui/default.css')\n"
         "assert not errs, errs\n"
@@ -376,7 +384,7 @@ def test_ui_css_and_cairo_charts_render_cleanly():
         "sp._on_draw(sp, cr, 320, 120)\n"
         "ms = MultiSeriesChart()\n"
         "ms._on_draw(ms, cr, 320, 120)\n"
-        "ms.set_series_list([ChartSeries('CPU', [40, 50, 60], RGB_CRIMSON, fill=True), ChartSeries('Util', [10, 20, 30], RGB_OK)])\n"
+        "ms.set_series_list([ChartSeries('CPU', [40, 50, 60], 'accent', fill=True), ChartSeries('Util', [10, 20, 30], 'ok')])\n"
         "ms._on_draw(ms, cr, 320, 120)\n"
     )
     proc = subprocess.run(
@@ -743,7 +751,7 @@ def test_ui_micro_animations_easing_and_zero_idle_cpu():
         "if not Gtk.init_check():\n"
         "    raise SystemExit(0)\n"
         "from lsg.ui.charts import (\n"
-        "    SparklineChart, MultiSeriesChart, ChartSeries, RGB_CRIMSON,\n"
+        "    SparklineChart, MultiSeriesChart, ChartSeries,\n"
         "    ease_out_cubic, align_series, interpolate_series, detect_slide_shift, compute_slide_points,\n"
         ")\n"
         "from lsg.ui.widgets import AnimatedProgressBar, AnimatedNumberLabel\n"
@@ -803,7 +811,7 @@ def test_ui_micro_animations_easing_and_zero_idle_cpu():
         "    assert num._on_tick(num, clk_num) == GLib.SOURCE_REMOVE\n"
         "    assert num._tick_id is None and num.get_text() == '60.0°C'\n"
         "ms = MultiSeriesChart()\n"
-        "ms.set_series_list([ChartSeries('CPU', [40.0, 50.0], RGB_CRIMSON)])\n"
+        "ms.set_series_list([ChartSeries('CPU', [40.0, 50.0], 'accent')])\n"
         "assert ms._tick_id is None\n"
         "# Destroy-safe teardown: cancel_animation(snap=False) stops ticks without mutating GTK widgets\n"
         "with patch.object(bar, 'get_mapped', return_value=True), patch.object(bar, 'add_tick_callback', return_value=91), patch.object(bar, 'remove_tick_callback') as rm_bar:\n"
@@ -821,7 +829,7 @@ def test_ui_micro_animations_easing_and_zero_idle_cpu():
         "    sp.cancel_animation(snap=False)\n"
         "    assert sp._tick_id is None and rm_sp.called and sp._values == [60.0, 70.0, 80.0, 90.0]\n"
         "with patch.object(ms, 'get_mapped', return_value=True), patch.object(ms, 'add_tick_callback', return_value=94), patch.object(ms, 'remove_tick_callback') as rm_ms:\n"
-        "    ms.set_series_list([ChartSeries('CPU', [50.0, 60.0], RGB_CRIMSON)])\n"
+        "    ms.set_series_list([ChartSeries('CPU', [50.0, 60.0], 'accent')])\n"
         "    ms.cancel_animation(snap=False)\n"
         "    assert ms._tick_id is None and rm_ms.called and ms._series[0].values == [40.0, 50.0]\n"
     )

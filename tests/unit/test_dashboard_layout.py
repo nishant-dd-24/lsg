@@ -215,3 +215,176 @@ ram = next(w for w in walk(page.root) if isinstance(w, Gtk.Label) and w.get_text
 classes = [c for s in walk(ram.get_parent()) for c in s.get_css_classes()]
 assert 'lsg-dot-steel' in classes, classes
 """)
+
+
+def test_palette_api_and_no_gtk_dependency():
+    from dataclasses import FrozenInstanceError, fields, replace
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-W",
+            "error",
+            "-c",
+            "import sys; import lsg.ui.palette as p; "
+            "assert not any(m == 'gi' or m.startswith('gi.') for m in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    from lsg.ui import palette
+
+    assert palette.active() is palette.DARK
+    for field in fields(palette.DARK):
+        val = getattr(palette.DARK, field.name)
+        assert re.fullmatch(r"#[0-9A-Fa-f]{6}", val), (field.name, val)
+
+    with pytest.raises(FrozenInstanceError):
+        palette.DARK.accent = "#000000"  # type: ignore[misc]
+
+    with pytest.raises(KeyError):
+        palette.rgb("nonexistent_role")
+
+    css_text = palette.css(palette.DARK)
+    for field in fields(palette.DARK):
+        assert f"@define-color lsg_{field.name} {getattr(palette.DARK, field.name)};" in css_text
+
+    alt = replace(palette.DARK, accent="#102030")
+    try:
+        palette.set_active(alt)
+        assert palette.active() is alt
+        assert palette.rgb("accent") == (0x10 / 255.0, 0x20 / 255.0, 0x30 / 255.0)
+    finally:
+        palette.set_active(palette.DARK)
+    assert palette.active() is palette.DARK
+
+
+def test_ui_files_have_no_raw_colours_and_css_references_defined_roles():
+    from lsg.ui import palette
+
+    ui_pkg = resources.files("lsg.ui")
+    css = ui_pkg.joinpath("default.css").read_text()
+    assert "#" not in css
+
+    used_roles = set(re.findall(r"@(lsg_[A-Za-z0-9_]+)", css))
+    defined_roles = set(re.findall(r"@define-color\s+(lsg_[A-Za-z0-9_]+)\s+#[0-9A-Fa-f]{6};", palette.css(palette.DARK)))
+    assert used_roles
+    assert used_roles <= defined_roles, f"Undefined palette roles in CSS: {used_roles - defined_roles}"
+
+    for entry in ui_pkg.iterdir():
+        name = entry.name
+        if not name.endswith(".py") or name in ("palette.py", "tray.py"):
+            continue
+        src = entry.read_text()
+        assert not re.search(r"#[0-9A-Fa-f]{3,8}", src), f"Hex colour in {name}"
+        assert not re.search(r"0x[0-9A-Fa-f]+\s*/\s*255", src), f"0x/255 colour in {name}"
+        assert not re.search(r"\bRGB_[A-Z_]+\b", src), f"RGB_* constant in {name}"
+
+
+def test_css_loads_with_palette_and_allows_user_overrides(tmp_path):
+    user_css = tmp_path / "lsg" / "lsg.css"
+    user_css.parent.mkdir()
+    user_css.write_text(
+        "@define-color lsg_accent #112233;\n"
+        "label.test-pal-text { color: @lsg_text; }\n"
+        "label.test-pal-accent { color: @lsg_accent; }\n"
+    )
+    run_gtk(f"""
+import os
+os.environ['XDG_CONFIG_HOME'] = {repr(str(tmp_path))}
+gi.require_version('Gdk', '4.0')
+from gi.repository import Gdk, GLib
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.palette import DARK, css
+
+display = Gdk.Display.get_default()
+assert display is not None
+
+pal_provider = Gtk.CssProvider()
+css_provider = Gtk.CssProvider()
+errs = []
+pal_provider.connect('parsing-error', lambda _p, _s, e: errs.append(e.message))
+css_provider.connect('parsing-error', lambda _p, _s, e: errs.append(e.message))
+pal_text = css(DARK)
+if hasattr(pal_provider, 'load_from_string'):
+    pal_provider.load_from_string(pal_text)
+else:
+    pal_provider.load_from_data(pal_text.encode('utf-8'))
+css_provider.load_from_path('src/lsg/ui/default.css')
+Gtk.StyleContext.add_provider_for_display(display, pal_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+Gtk.StyleContext.add_provider_for_display(display, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+assert not errs, errs
+Gtk.StyleContext.remove_provider_for_display(display, css_provider)
+Gtk.StyleContext.remove_provider_for_display(display, pal_provider)
+
+app = LsgDashboardApp()
+app._load_css()
+assert app._palette_provider is not None
+
+win = Gtk.Window()
+box = Gtk.Box()
+lbl_text = Gtk.Label(label='t'); lbl_text.add_css_class('test-pal-text')
+lbl_accent = Gtk.Label(label='a'); lbl_accent.add_css_class('test-pal-accent')
+box.append(lbl_text); box.append(lbl_accent)
+win.set_child(box)
+win.present()
+ctx = GLib.MainContext.default()
+for _ in range(5):
+    while ctx.pending():
+        ctx.iteration(False)
+c_text = lbl_text.get_color()
+c_accent = lbl_accent.get_color()
+assert (round(c_text.red * 255), round(c_text.green * 255), round(c_text.blue * 255)) == (0xEC, 0xEE, 0xF2)
+assert (round(c_accent.red * 255), round(c_accent.green * 255), round(c_accent.blue * 255)) == (0x11, 0x22, 0x33)
+win.destroy()
+""")
+
+
+def test_charts_and_cstate_bar_read_active_palette_at_draw_time():
+    run_gtk("""
+from dataclasses import replace
+import cairo
+from lsg.ui.charts import ChartSeries, MultiSeriesChart, SparklineChart
+from lsg.ui.pages import _CStateResidencyBar
+from lsg.ui.palette import DARK, set_active
+
+def draw_pixel(draw_fn, w, h, x, y):
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surf)
+    draw_fn(cr, w, h)
+    surf.flush()
+    data = bytes(surf.get_data())
+    off = (y * surf.get_stride()) + (x * 4)
+    b, g, r, _a = data[off:off + 4]
+    return (r, g, b)
+
+sp = SparklineChart()
+ms = MultiSeriesChart()
+ms.set_series_list([ChartSeries('CPU', [50.0, 50.0], 'accent')])
+cs = _CStateResidencyBar()
+cs.set_buckets({'C0 Active': 100.0, 'C1': 0.0, 'C6': 0.0, 'C8/C10': 0.0})
+
+alt = replace(DARK, surface='#204060', accent='#A03050')
+try:
+    set_active(DARK)
+    sp_dark = draw_pixel(lambda cr, w, h: sp._on_draw(sp, cr, w, h), 80, 40, 12, 4)
+    cs_dark = draw_pixel(lambda cr, w, h: cs._on_draw(cs, cr, w, h), 80, 16, 40, 8)
+    ms_bg_dark = draw_pixel(lambda cr, w, h: ms._on_draw(ms, cr, w, h), 120, 60, 16, 4)
+    ms_line_dark = draw_pixel(lambda cr, w, h: ms._on_draw(ms, cr, w, h), 120, 60, 70, 30)
+
+    set_active(alt)
+    sp_alt = draw_pixel(lambda cr, w, h: sp._on_draw(sp, cr, w, h), 80, 40, 12, 4)
+    cs_alt = draw_pixel(lambda cr, w, h: cs._on_draw(cs, cr, w, h), 80, 16, 40, 8)
+    ms_bg_alt = draw_pixel(lambda cr, w, h: ms._on_draw(ms, cr, w, h), 120, 60, 16, 4)
+    ms_line_alt = draw_pixel(lambda cr, w, h: ms._on_draw(ms, cr, w, h), 120, 60, 70, 30)
+finally:
+    set_active(DARK)
+
+assert sp_dark == (0x12, 0x14, 0x1A) and sp_alt == (0x20, 0x40, 0x60), (sp_dark, sp_alt)
+assert cs_dark == (0x8C, 0x24, 0x34) and cs_alt == (0xA0, 0x30, 0x50), (cs_dark, cs_alt)
+assert ms_bg_dark == (0x12, 0x14, 0x1A) and ms_bg_alt == (0x20, 0x40, 0x60), (ms_bg_dark, ms_bg_alt)
+assert ms_line_dark == (0x8C, 0x24, 0x34) and ms_line_alt == (0xA0, 0x30, 0x50), (ms_line_dark, ms_line_alt)
+""")

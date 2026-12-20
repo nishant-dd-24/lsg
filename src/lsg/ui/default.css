@@ -1,40 +1,40 @@
 /* Linux System Guard — Hybrid Gothic Futurism / Crimson Nocturne */
 
 window.lsg-window {
-    background-color: #0E1015;
-    color: #ECEEF2;
+    background-color: @lsg_window;
+    color: @lsg_text;
     font-family: "Inter", sans-serif;
     font-size: 1rem;
 }
 
 headerbar.lsg-header {
-    background-color: #12141A;
-    border-bottom: 1px solid #252834;
-    color: #ECEEF2;
+    background-color: @lsg_surface;
+    border-bottom: 1px solid @lsg_border;
+    color: @lsg_text;
     padding: 4px 10px;
     box-shadow: none;
 }
 
 /* Custom Icon Navigation Sidebar */
 .lsg-sidebar {
-    background-color: #12141A;
-    border-right: 1px solid #252834;
+    background-color: @lsg_surface;
+    border-right: 1px solid @lsg_border;
     min-width: 214px;
     padding: 12px 10px;
 }
 
 .lsg-brand {
-    background-color: #181A23;
-    border: 1px solid #252834;
-    border-left: 3px solid #8C2434;
+    background-color: @lsg_raised;
+    border: 1px solid @lsg_border;
+    border-left: 3px solid @lsg_accent;
     border-radius: 9px;
     padding: 10px 12px;
     margin-bottom: 10px;
 }
 
 .lsg-brand-mark {
-    background-color: #8C2434;
-    color: #ECEEF2;
+    background-color: @lsg_accent;
+    color: @lsg_text;
     font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 0.92rem;
     font-weight: 800;
@@ -44,14 +44,14 @@ headerbar.lsg-header {
 }
 
 .lsg-brand-title {
-    color: #ECEEF2;
+    color: @lsg_text;
     font-size: 1rem;
     font-weight: 700;
     letter-spacing: 0.3px;
 }
 
 .lsg-brand-sub {
-    color: #8B92A3;
+    color: @lsg_text_muted;
     font-size: 0.77rem;
     font-weight: 600;
     letter-spacing: 0.8px;
@@ -60,7 +60,7 @@ headerbar.lsg-header {
 button.lsg-nav-btn {
     background-color: transparent;
     background-image: none;
-    color: #8B92A3;
+    color: @lsg_text_muted;
     border: 1px solid transparent;
     border-left: 3px solid transparent;
     border-radius: 8px;
@@ -71,38 +71,38 @@ button.lsg-nav-btn {
 }
 
 button.lsg-nav-btn:hover {
-    background-color: #161820;
-    color: #ECEEF2;
-    border-color: #252834;
-    border-left-color: #5A1A26;
+    background-color: @lsg_card;
+    color: @lsg_text;
+    border-color: @lsg_border;
+    border-left-color: @lsg_accent_dim;
 }
 
 /* Icon-only sidebar for narrow windows */
 .lsg-rail {
-    background-color: #12141A;
-    border-right: 1px solid #252834;
+    background-color: @lsg_surface;
+    border-right: 1px solid @lsg_border;
     padding: 12px 6px;
 }
 
 button.lsg-nav-btn.active {
-    background-color: #181A23;
-    color: #ECEEF2;
-    border-color: #252834;
-    border-left: 3px solid #8C2434;
+    background-color: @lsg_raised;
+    color: @lsg_text;
+    border-color: @lsg_border;
+    border-left: 3px solid @lsg_accent;
     font-weight: 600;
 }
 
 /* Status Bar */
 .lsg-statusbar {
-    background-color: #12141A;
-    border-top: 1px solid #252834;
+    background-color: @lsg_surface;
+    border-top: 1px solid @lsg_border;
     padding: 7px 18px;
 }
 
 /* Cards & Typography */
 .lsg-card {
-    background-color: #161820;
-    border: 1px solid #252834;
+    background-color: @lsg_card;
+    border: 1px solid @lsg_border;
     border-radius: 10px;
     padding: 14px 16px;
     transition: border-color 150ms ease-out, background-color 150ms ease-out;
@@ -110,8 +110,8 @@ button.lsg-nav-btn.active {
 
 .lsg-card-hero,
 .lsg-card-elevated {
-    background-color: #181A23;
-    border: 1px solid #252834;
+    background-color: @lsg_raised;
+    border: 1px solid @lsg_border;
     border-radius: 10px;
     padding: 15px 18px;
     transition: border-color 150ms ease-out, background-color 150ms ease-out;
@@ -120,17 +120,17 @@ button.lsg-nav-btn.active {
 .lsg-card:hover,
 .lsg-card-hero:hover,
 .lsg-card-elevated:hover {
-    border-color: #5A1A26;
+    border-color: @lsg_accent_dim;
 }
 
 .lsg-chart-surface {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 8px;
 }
 
 .lsg-section {
-    color: #8B92A3;
+    color: @lsg_text_muted;
     font-size: 0.85rem;
     font-weight: 700;
     letter-spacing: 1px;
@@ -139,36 +139,36 @@ button.lsg-nav-btn.active {
 .lsg-title {
     font-size: 1.23rem;
     font-weight: 700;
-    color: #ECEEF2;
+    color: @lsg_text;
 }
 
 .lsg-card-title {
     font-size: 1rem;
     font-weight: 600;
-    color: #ECEEF2;
+    color: @lsg_text;
 }
 
 .lsg-big {
     font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 2rem;
     font-weight: 700;
-    color: #ECEEF2;
+    color: @lsg_text;
 }
 
 .lsg-mono {
     font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 0.92rem;
-    color: #ECEEF2;
+    color: @lsg_text;
 }
 
 .lsg-mono-muted {
     font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 0.85rem;
-    color: #8B92A3;
+    color: @lsg_text_muted;
 }
 
 .lsg-muted {
-    color: #8B92A3;
+    color: @lsg_text_muted;
     font-size: 0.92rem;
 }
 
@@ -177,21 +177,21 @@ button.lsg-nav-btn.active {
     min-width: 8px;
     min-height: 8px;
     border-radius: 4px;
-    background-color: #8B92A3;
+    background-color: @lsg_text_muted;
 }
 
-.lsg-dot-ok { background-color: #6EC89B; }
-.lsg-dot-warn { background-color: #E0A458; }
-.lsg-dot-crit { background-color: #E04F5F; }
-.lsg-dot-suspended { background-color: #8B92A3; }
-.lsg-dot-unavailable { background-color: #5E6577; }
-.lsg-dot-crimson { background-color: #8C2434; }
-.lsg-dot-steel { background-color: #6EA8E0; }
+.lsg-dot-ok { background-color: @lsg_ok; }
+.lsg-dot-warn { background-color: @lsg_warn; }
+.lsg-dot-crit { background-color: @lsg_crit; }
+.lsg-dot-suspended { background-color: @lsg_text_muted; }
+.lsg-dot-unavailable { background-color: @lsg_unavailable_dot; }
+.lsg-dot-crimson { background-color: @lsg_accent; }
+.lsg-dot-steel { background-color: @lsg_secondary; }
 
 .lsg-pill {
-    background-color: #181A23;
-    color: #8B92A3;
-    border: 1px solid #252834;
+    background-color: @lsg_raised;
+    color: @lsg_text_muted;
+    border: 1px solid @lsg_border;
     border-radius: 999px;
     padding: 2px 9px;
     font-size: 0.85rem;
@@ -199,52 +199,52 @@ button.lsg-nav-btn.active {
 }
 
 .lsg-pill-ok {
-    background-color: #13251E;
-    color: #6EC89B;
-    border-color: #244738;
+    background-color: @lsg_ok_bg;
+    color: @lsg_ok;
+    border-color: @lsg_ok_border;
 }
 
 .lsg-pill-warn {
-    background-color: #271E12;
-    color: #E0A458;
-    border-color: #4D3A1F;
+    background-color: @lsg_warn_bg;
+    color: @lsg_warn;
+    border-color: @lsg_warn_border;
 }
 
 .lsg-pill-crit {
-    background-color: #2A1419;
-    color: #E04F5F;
-    border-color: #57232C;
+    background-color: @lsg_crit_bg;
+    color: @lsg_crit;
+    border-color: @lsg_crit_border;
 }
 
 .lsg-pill-suspended {
-    background-color: #181A23;
-    color: #8B92A3;
-    border-color: #252834;
+    background-color: @lsg_raised;
+    color: @lsg_text_muted;
+    border-color: @lsg_border;
 }
 
 .lsg-pill-unavailable {
-    background-color: #14161D;
-    color: #6E7687;
-    border-color: #252834;
+    background-color: @lsg_unavailable_bg;
+    color: @lsg_unavailable;
+    border-color: @lsg_border;
 }
 
 .lsg-pill-crimson {
-    background-color: #2A131A;
-    color: #ECEEF2;
-    border-color: #8C2434;
+    background-color: @lsg_accent_bg;
+    color: @lsg_text;
+    border-color: @lsg_accent;
 }
 
 .lsg-service-pill {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 999px;
     padding: 4px 11px;
 }
 
 .lsg-badge {
-    background-color: #181A23;
-    color: #8B92A3;
-    border: 1px solid #252834;
+    background-color: @lsg_raised;
+    color: @lsg_text_muted;
+    border: 1px solid @lsg_border;
     border-radius: 6px;
     padding: 2px 8px;
     font-size: 0.85rem;
@@ -252,10 +252,10 @@ button.lsg-nav-btn.active {
 }
 
 .lsg-keycap {
-    background-color: #12141A;
-    color: #ECEEF2;
-    border: 1px solid #252834;
-    border-bottom: 2px solid #8C2434;
+    background-color: @lsg_surface;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
+    border-bottom: 2px solid @lsg_accent;
     border-radius: 6px;
     padding: 4px 9px;
     font-family: "JetBrainsMono Nerd Font", monospace;
@@ -264,18 +264,18 @@ button.lsg-nav-btn.active {
 }
 
 /* Status text accents (for icons/labels, not primary big numbers) */
-.lsg-status-ok { color: #6EC89B; }
-.lsg-status-warn { color: #E0A458; }
-.lsg-status-crit { color: #E04F5F; }
-.lsg-status-suspended { color: #8B92A3; }
-.lsg-status-unavailable { color: #6E7687; }
+.lsg-status-ok { color: @lsg_ok; }
+.lsg-status-warn { color: @lsg_warn; }
+.lsg-status-crit { color: @lsg_crit; }
+.lsg-status-suspended { color: @lsg_text_muted; }
+.lsg-status-unavailable { color: @lsg_unavailable; }
 
 /* Buttons */
 button.lsg-btn {
-    background-color: #181A23;
+    background-color: @lsg_raised;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 6px 12px;
     font-weight: 600;
@@ -284,15 +284,15 @@ button.lsg-btn {
 }
 
 button.lsg-btn:hover {
-    background-color: #202330;
-    border-color: #5A1A26;
+    background-color: @lsg_raised_hover;
+    border-color: @lsg_accent_dim;
 }
 
 button.lsg-btn-primary {
-    background-color: #8C2434;
+    background-color: @lsg_accent;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #A83043;
+    color: @lsg_text;
+    border: 1px solid @lsg_accent_border;
     border-radius: 7px;
     padding: 6px 14px;
     font-weight: 600;
@@ -301,14 +301,14 @@ button.lsg-btn-primary {
 }
 
 button.lsg-btn-primary:hover {
-    background-color: #9E2B3D;
+    background-color: @lsg_accent_hover;
 }
 
 button.lsg-btn-danger {
-    background-color: #5A1A26;
+    background-color: @lsg_accent_dim;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #8C2434;
+    color: @lsg_text;
+    border: 1px solid @lsg_accent;
     border-radius: 7px;
     padding: 5px 11px;
     font-weight: 600;
@@ -317,14 +317,14 @@ button.lsg-btn-danger {
 }
 
 button.lsg-btn-danger:hover {
-    background-color: #8C2434;
+    background-color: @lsg_accent;
 }
 
 button.lsg-filter-btn {
-    background-color: #161820;
+    background-color: @lsg_card;
     background-image: none;
-    color: #8B92A3;
-    border: 1px solid #252834;
+    color: @lsg_text_muted;
+    border: 1px solid @lsg_border;
     border-radius: 999px;
     padding: 4px 12px;
     font-size: 0.85rem;
@@ -334,168 +334,168 @@ button.lsg-filter-btn {
 }
 
 button.lsg-filter-btn:hover {
-    color: #ECEEF2;
-    background-color: #181A23;
+    color: @lsg_text;
+    background-color: @lsg_raised;
 }
 
 button.lsg-filter-btn.active {
-    background-color: #5A1A26;
-    color: #ECEEF2;
-    border-color: #8C2434;
+    background-color: @lsg_accent_dim;
+    color: @lsg_text;
+    border-color: @lsg_accent;
 }
 
 /* Progress Bars */
 progressbar.lsg-bar trough {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 5px;
     min-height: 7px;
 }
 
 progressbar.lsg-bar progress {
-    background-color: #8C2434;
+    background-color: @lsg_accent;
     border-radius: 4px;
     min-height: 7px;
 }
 
-progressbar.lsg-bar-ok progress { background-color: #6EC89B; }
-progressbar.lsg-bar-warn progress { background-color: #E0A458; }
-progressbar.lsg-bar-crit progress { background-color: #E04F5F; }
+progressbar.lsg-bar-ok progress { background-color: @lsg_ok; }
+progressbar.lsg-bar-warn progress { background-color: @lsg_warn; }
+progressbar.lsg-bar-crit progress { background-color: @lsg_crit; }
 
 /* Settings Controls */
 spinbutton.lsg-spin {
-    background-color: #12141A;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     font-family: "JetBrainsMono Nerd Font", monospace;
 }
 
 spinbutton.lsg-spin text {
-    color: #ECEEF2;
+    color: @lsg_text;
     background-color: transparent;
 }
 
 spinbutton.lsg-spin button {
-    background-color: #181A23;
+    background-color: @lsg_raised;
     background-image: none;
-    color: #ECEEF2;
-    border-left: 1px solid #252834;
+    color: @lsg_text;
+    border-left: 1px solid @lsg_border;
 }
 
 switch.lsg-switch {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 999px;
     transition: background-color 150ms ease-out, border-color 150ms ease-out;
 }
 
 switch.lsg-switch:checked {
-    background-color: #8C2434;
-    border-color: #A83043;
+    background-color: @lsg_accent;
+    border-color: @lsg_accent_border;
 }
 
 switch.lsg-switch slider {
-    background-color: #ECEEF2;
+    background-color: @lsg_text;
     border-radius: 999px;
 }
 
 .lsg-row-sep {
-    border-bottom: 1px solid #252834;
+    border-bottom: 1px solid @lsg_border;
     padding-bottom: 8px;
 }
 
 /* Silicon & Thermal Matrix (HardwarePage) */
 .lsg-core-tile {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 8px;
     padding: 8px 10px;
 }
 
 .lsg-core-tile-ok {
-    border-color: #244738;
+    border-color: @lsg_ok_border;
 }
 
 .lsg-core-tile-warn {
-    border-color: #4D3A1F;
-    background-color: #1C1712;
+    border-color: @lsg_warn_border;
+    background-color: @lsg_warn_tile_bg;
 }
 
 .lsg-core-tile-crit {
-    border-color: #57232C;
-    background-color: #221318;
+    border-color: @lsg_crit_border;
+    background-color: @lsg_crit_tile_bg;
 }
 
 .lsg-core-tile-unavailable {
-    border-color: #252834;
+    border-color: @lsg_border;
 }
 
 .lsg-badge-p {
-    background-color: #2A131A;
-    color: #ECEEF2;
-    border-color: #8C2434;
+    background-color: @lsg_accent_bg;
+    color: @lsg_text;
+    border-color: @lsg_accent;
 }
 
 .lsg-badge-e {
-    background-color: #13212E;
-    color: #6EA8E0;
-    border-color: #23425E;
+    background-color: @lsg_secondary_bg;
+    color: @lsg_secondary;
+    border-color: @lsg_secondary_border;
 }
 
 .lsg-cpu-cell {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 7px 9px;
 }
 
 .lsg-cstate-bar {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 6px;
 }
 
 /* Kernel & Process Inspector (InspectorPage) */
 .lsg-runq-cell {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 6px;
     padding: 5px 7px;
 }
 
 .lsg-runq-busy {
-    background-color: #13251E;
-    border-color: #244738;
+    background-color: @lsg_ok_bg;
+    border-color: @lsg_ok_border;
 }
 
 .lsg-runq-contended {
-    background-color: #2A1419;
-    border-color: #8C2434;
+    background-color: @lsg_crit_bg;
+    border-color: @lsg_accent;
 }
 
 .lsg-wake-row {
-    background-color: #12141A;
-    border: 1px solid #252834;
-    border-left: 3px solid #E0A458;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
+    border-left: 3px solid @lsg_warn;
     border-radius: 7px;
     padding: 7px 10px;
 }
 
 .lsg-search {
-    background-color: #12141A;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 4px 10px;
     font-size: 0.92rem;
 }
 
 button.lsg-proc-row {
-    background-color: #12141A;
+    background-color: @lsg_surface;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 6px 10px;
     box-shadow: none;
@@ -503,27 +503,27 @@ button.lsg-proc-row {
 }
 
 button.lsg-proc-row:hover {
-    background-color: #181A23;
-    border-color: #5A1A26;
+    background-color: @lsg_raised;
+    border-color: @lsg_accent_dim;
 }
 
 button.lsg-proc-row.active {
-    background-color: #1E151B;
-    border-color: #8C2434;
-    border-left: 3px solid #8C2434;
+    background-color: @lsg_selection_bg;
+    border-color: @lsg_accent;
+    border-left: 3px solid @lsg_accent;
 }
 
 .lsg-drawer-section {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 8px;
     padding: 9px 11px;
 }
 
 /* Inspector History (90d) Mode & Lifecycle Drawer */
 .lsg-mode-switch {
-    background-color: #12141A;
-    border: 1px solid #252834;
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
     border-radius: 8px;
     padding: 3px;
 }
@@ -531,7 +531,7 @@ button.lsg-proc-row.active {
 button.lsg-mode-btn {
     background-color: transparent;
     background-image: none;
-    color: #8B92A3;
+    color: @lsg_text_muted;
     border: 1px solid transparent;
     border-radius: 6px;
     padding: 5px 14px;
@@ -542,29 +542,29 @@ button.lsg-mode-btn {
 }
 
 button.lsg-mode-btn:hover {
-    color: #ECEEF2;
-    background-color: #181A23;
+    color: @lsg_text;
+    background-color: @lsg_raised;
 }
 
 button.lsg-mode-btn.active {
-    background-color: #5A1A26;
-    color: #ECEEF2;
-    border-color: #8C2434;
+    background-color: @lsg_accent_dim;
+    color: @lsg_text;
+    border-color: @lsg_accent;
 }
 
 .lsg-banner-info {
-    background-color: #1A1714;
-    border: 1px solid #4D3A1F;
-    border-left: 3px solid #E0A458;
+    background-color: @lsg_notice_bg;
+    border: 1px solid @lsg_warn_border;
+    border-left: 3px solid @lsg_warn;
     border-radius: 8px;
     padding: 9px 12px;
 }
 
 dropdown.lsg-dropdown button {
-    background-color: #12141A;
+    background-color: @lsg_surface;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 5px 10px;
     font-family: "JetBrainsMono Nerd Font", monospace;
@@ -573,14 +573,14 @@ dropdown.lsg-dropdown button {
 }
 
 dropdown.lsg-dropdown button:hover {
-    border-color: #5A1A26;
+    border-color: @lsg_accent_dim;
 }
 
 button.lsg-hist-row {
-    background-color: #12141A;
+    background-color: @lsg_surface;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 7px 10px;
     box-shadow: none;
@@ -588,21 +588,21 @@ button.lsg-hist-row {
 }
 
 button.lsg-hist-row:hover {
-    background-color: #181A23;
-    border-color: #5A1A26;
+    background-color: @lsg_raised;
+    border-color: @lsg_accent_dim;
 }
 
 button.lsg-hist-row.active {
-    background-color: #1E151B;
-    border-color: #8C2434;
-    border-left: 3px solid #8C2434;
+    background-color: @lsg_selection_bg;
+    border-color: @lsg_accent;
+    border-left: 3px solid @lsg_accent;
 }
 
 button.lsg-lineage-pill {
-    background-color: #161820;
+    background-color: @lsg_card;
     background-image: none;
-    color: #ECEEF2;
-    border: 1px solid #252834;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
     border-radius: 999px;
     padding: 3px 10px;
     font-family: "JetBrainsMono Nerd Font", monospace;
@@ -613,24 +613,24 @@ button.lsg-lineage-pill {
 }
 
 button.lsg-lineage-pill:hover {
-    background-color: #2A131A;
-    border-color: #8C2434;
+    background-color: @lsg_accent_bg;
+    border-color: @lsg_accent;
 }
 
 .lsg-exit-ok {
-    background-color: #13251E;
-    color: #6EC89B;
-    border-color: #244738;
+    background-color: @lsg_ok_bg;
+    color: @lsg_ok;
+    border-color: @lsg_ok_border;
 }
 
 .lsg-exit-warn {
-    background-color: #271E12;
-    color: #E0A458;
-    border-color: #4D3A1F;
+    background-color: @lsg_warn_bg;
+    color: @lsg_warn;
+    border-color: @lsg_warn_border;
 }
 
 .lsg-exit-crit {
-    background-color: #2A1419;
-    color: #E04F5F;
-    border-color: #57232C;
+    background-color: @lsg_crit_bg;
+    color: @lsg_crit;
+    border-color: @lsg_crit_border;
 }

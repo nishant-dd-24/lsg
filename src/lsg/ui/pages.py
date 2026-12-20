@@ -15,16 +15,12 @@ from lsg.common.config import ConfigError, load_config, save_user_config
 from lsg.common.paths import user_config_file, user_css_file
 from lsg.recovery.tracker import read_boot_id
 from lsg.ui.charts import (
-    RGB_CRIT,
-    RGB_CRIMSON,
-    RGB_OK,
-    RGB_STEEL,
-    RGB_WARN,
     ChartSeries,
     MultiSeriesChart,
     SparklineChart,
 )
 from lsg.ui.layouts import Columns, WrapRow
+from lsg.ui.palette import rgb
 from lsg.ui.widgets import (
     AnimatedNumberLabel,
     LegendItem,
@@ -119,10 +115,10 @@ class _CStateResidencyBar(Gtk.DrawingArea):
     """Lightweight static stacked Cairo bar showing aggregated C-state residency."""
 
     _SEGMENTS = (
-        ("C0 Active", RGB_CRIMSON),
-        ("C1", RGB_WARN),
-        ("C6", RGB_STEEL),
-        ("C8/C10", RGB_OK),
+        ("C0 Active", "accent"),
+        ("C1", "warn"),
+        ("C6", "secondary"),
+        ("C8/C10", "ok"),
     )
 
     def __init__(self) -> None:
@@ -140,7 +136,7 @@ class _CStateResidencyBar(Gtk.DrawingArea):
     def _on_draw(self, _area: Gtk.DrawingArea, cr: Any, width: int, height: int) -> None:
         if width <= 2 or height <= 2:
             return
-        cr.set_source_rgb(0x12 / 255.0, 0x14 / 255.0, 0x1A / 255.0)
+        cr.set_source_rgb(*rgb("surface"))
         cr.rectangle(0, 0, width, height)
         cr.fill()
         if not self._buckets:
@@ -151,14 +147,14 @@ class _CStateResidencyBar(Gtk.DrawingArea):
             return
 
         x = 0.0
-        for idx, (key, color) in enumerate(self._SEGMENTS):
+        for idx, (key, role) in enumerate(self._SEGMENTS):
             val = max(0.0, self._buckets.get(key, 0.0))
             if val <= 0:
                 continue
             seg_w = (width - x) if idx == len(self._SEGMENTS) - 1 else (val / total) * width
             if seg_w <= 0.5:
                 continue
-            cr.set_source_rgb(*color)
+            cr.set_source_rgb(*rgb(role))
             cr.rectangle(x, 0, seg_w, height)
             cr.fill()
             x += seg_w
@@ -433,10 +429,10 @@ class OverviewPage:
         self.leg_ram_u.set_value(mem_txt)
 
         self.history_chart.set_series_list([
-            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), RGB_CRIMSON, unit="°C", fill=True),
-            ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), RGB_WARN, unit="°C", fill=False),
-            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), RGB_OK, unit="%", fill=False),
-            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), RGB_STEEL, unit="%", fill=False),
+            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "accent", unit="°C", fill=True),
+            ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "warn", unit="°C", fill=False),
+            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "ok", unit="%", fill=False),
+            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "secondary", unit="%", fill=False),
         ])
 
 
@@ -647,8 +643,8 @@ class HardwarePage:
         self.leg_cpu_t.set_value(format_reading(readings, "cpu.temp_c")[0])
         self.leg_cpu_u.set_value(format_reading(readings, "cpu.util_pct")[0])
         self.chart_cpu.set_series_list([
-            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), RGB_CRIMSON, fill=True),
-            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), RGB_OK, fill=False),
+            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "accent", fill=True),
+            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "ok", fill=False),
         ])
 
         gpu_txt, gpu_st = format_reading(readings, "gpu.temp_c")
@@ -659,16 +655,16 @@ class HardwarePage:
             self.chart_gpu.set_series_list([], empty_text="dGPU Sleeping (D3cold) · Zero-Wake")
         else:
             self.chart_gpu.set_series_list([
-                ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), RGB_WARN, fill=True),
-                ChartSeries("VRAM %", _series_values(series, "gpu.vram_pct"), RGB_CRIMSON, fill=False),
-                ChartSeries("GPU Util", _series_values(series, "gpu.util_pct"), RGB_OK, fill=False),
+                ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "warn", fill=True),
+                ChartSeries("VRAM %", _series_values(series, "gpu.vram_pct"), "accent", fill=False),
+                ChartSeries("GPU Util", _series_values(series, "gpu.util_pct"), "ok", fill=False),
             ])
 
         self.leg_mem_u.set_value(format_reading(readings, "memory.used_pct")[0])
         self.leg_swap_u.set_value(format_reading(readings, "swap.used_pct")[0])
         self.chart_mem.set_series_list([
-            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), RGB_CRIMSON, fill=True),
-            ChartSeries("Swap Used", _series_values(series, "swap.used_pct"), RGB_WARN, fill=False),
+            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "accent", fill=True),
+            ChartSeries("Swap Used", _series_values(series, "swap.used_pct"), "warn", fill=False),
         ])
 
         self._update_silicon_matrix(deep, cfg)
