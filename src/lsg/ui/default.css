@@ -299,16 +299,6 @@ button.lsg-nav-btn.active {
     border-color: @lsg_crit_border;
 }
 
-.lsg-badge {
-    background-color: @lsg_raised;
-    color: @lsg_text_muted;
-    border: 1px solid @lsg_border;
-    border-radius: 6px;
-    padding: 2px 8px;
-    font-size: 0.85rem;
-    font-weight: 600;
-}
-
 .lsg-keycap {
     background-color: @lsg_surface;
     color: @lsg_text;

@@ -252,7 +252,7 @@ show({'signal': None, 'unload': None})
 assert not page.notice.get_visible()
 assert all(b.get_sensitive() for b in buttons().values())
 tag = next(w for w in walk(page.root) if isinstance(w, Gtk.Label) and w.get_text() == 'LLM')
-assert [c for c in tag.get_css_classes() if c.startswith('lsg-')] == ['lsg-badge']
+assert [c for c in tag.get_css_classes() if c.startswith('lsg-')] == ['lsg-muted']
 
 buttons()['Kill'].emit('clicked')
 assert asked[0][:2] == (4121, 'ollama') and sent == []
@@ -1868,5 +1868,155 @@ assert visible_pills(pr.root) == []
 pr.update({'daemon_up': True, 'audit': {'sysrq': {'value': None, 'error': 'denied'}}, 'readings': {'services.summary': {'status': 'ERROR', 'value': {}, 'reason': 'systemctl failed'}}})
 assert 'systemctl failed' in visible_texts(pr.svc_box)[0]
 assert pr.sr_pill.get_visible() and pr.sr_pill.has_css_class('lsg-pill-warn')
+""")
+
+
+def test_workloads_page_sections_rows_empty_and_protected():
+    css = resources.files("lsg.ui").joinpath("default.css").read_text()
+    assert ".lsg-badge" not in css
+
+    run_gtk("""
+from lsg.ui.pages import WorkloadsPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def visible_pills(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-pill') and w.get_visible()]
+
+def card_widgets(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated')]
+
+opened = []
+wk = WorkloadsPage(
+    lambda *_: None,
+    lambda *_: (True, ''),
+    lambda *_: (True, ''),
+    on_open_settings=lambda: opened.append(True),
+)
+
+# Empty / offline / unavailable state
+wk.update({
+    'daemon_up': False,
+    'readings': {},
+    'workloads': {'ollama_models': [], 'docker': {'available': False, 'reason': 'inactive'}, 'vms': {'available': False}},
+    'action_refusals': {'signal': 'Observe-Only Mode is on', 'unload': 'Observe-Only Mode is on'},
+}, lambda *_: {'tag': 'GPU', 'protected': False})
+
+assert card_widgets(wk.root) == [wk.notice]
+assert visible_pills(wk.root) == []
+texts = visible_texts(wk.root)
+for heading in ('Loaded AI models (Ollama)', 'Programs using the GPU', 'Containers', 'Virtual machines'):
+    assert heading in texts
+assert 'Containers & virtual machines' not in texts
+assert 'Open Settings' in [w.get_label() for w in walk(wk.notice) if isinstance(w, Gtk.Button)]
+assert 'No models are loaded' in texts
+assert 'No GPU process readings yet. The background service is not running.' in texts
+assert 'Docker is not running' in texts
+assert 'libvirt is not running' in texts
+assert not any('·' in t for t in texts)
+assert not any(c.get_visible() for c in (wk.ollama_count, wk.gpu_count, wk.docker_count, wk.vm_count))
+
+# Online with empty lists -> Nothing is using the GPU / No containers are running / No VMs
+wk.update({
+    'daemon_up': True,
+    'readings': {'gpu.processes': {'status': 'OK', 'value': []}},
+    'workloads': {'ollama_models': [], 'docker': {'available': True, 'containers': []}, 'vms': {'available': True, 'vms': []}},
+    'action_refusals': {'signal': None, 'unload': None},
+}, lambda *_: {'tag': 'GPU', 'protected': False})
+assert not wk.notice.get_visible()
+assert visible_texts(wk.gpu_box) == ['Nothing is using the GPU']
+assert visible_texts(wk.docker_box) == ['No containers are running']
+assert visible_texts(wk.vm_box) == ['No virtual machines are defined']
+
+# GPU asleep transitions cleanly even when processes stayed []
+wk.update({
+    'daemon_up': True,
+    'readings': {'gpu.temp_c': {'status': 'SUSPENDED', 'value': None}, 'gpu.processes': {'status': 'OK', 'value': []}},
+    'workloads': {'ollama_models': [], 'docker': {'available': True, 'containers': []}, 'vms': {'available': True, 'vms': []}},
+    'action_refusals': {'signal': None, 'unload': None},
+}, lambda *_: {'tag': 'GPU', 'protected': False})
+assert visible_texts(wk.gpu_box) == ['The GPU is asleep']
+assert not wk.gpu_count.get_visible()
+
+# Populated rows: Ollama, GPU programs (protected vs non-protected), Docker status, VMs
+long_name = '/opt/models/' + 'x' * 200 + '/run.py'
+wk.update({
+    'daemon_up': True,
+    'readings': {
+        'gpu.vram_total_mib': {'status': 'OK', 'value': 6144},
+        'gpu.processes': {'status': 'OK', 'value': [
+            {'pid': 4120, 'name': '/usr/lib/xorg/Xorg', 'type': 'G', 'mib': 220},
+            {'pid': 4121, 'name': long_name, 'type': 'C', 'mib': 3100},
+        ]},
+    },
+    'workloads': {
+        'ollama_models': [
+            {'name': 'qwen2.5-coder:7b', 'vram_mib': 3100},
+            {'name': 'nomic-embed-text:latest', 'vram_mib': 400},
+        ],
+        'docker': {'available': True, 'containers': [
+            {'id': '1', 'name': 'pg-dev', 'image': 'postgres:17-alpine', 'status': 'Up 3 hours (healthy)'},
+            {'id': '2', 'name': 'worker', 'image': 'app:latest', 'status': 'Up 2 minutes (unhealthy)'},
+            {'id': '3', 'name': 'cache', 'image': 'redis:7', 'status': 'Restarting (1) 3 seconds ago'},
+            {'id': '4', 'name': 'broken', 'image': 'job:1', 'status': 'Dead'},
+        ]},
+        'vms': {'available': True, 'vms': ['win11-dev', 'ubuntu-test']},
+    },
+    'action_refusals': {'signal': None, 'unload': None},
+}, lambda pid, name, ptype: {'tag': 'Graphics' if pid == 4120 else 'LLM', 'protected': pid == 4120})
+
+assert card_widgets(wk.root) == [wk.notice]
+assert visible_pills(wk.root) == []
+pop_texts = visible_texts(wk.root)
+assert not any('·' in t for t in pop_texts)
+assert wk.ollama_count.get_visible() and wk.ollama_count.get_text() == '2 models'
+assert wk.gpu_count.get_visible() and wk.gpu_count.get_text() == '2 programs'
+assert wk.docker_count.get_visible() and wk.docker_count.get_text() == '4 running'
+assert wk.vm_count.get_visible() and wk.vm_count.get_text() == '2 defined'
+
+# Row separators sit between rows, never after the last row
+for box in (wk.ollama_box, wk.gpu_box, wk.docker_box, wk.vm_box):
+    kids = []
+    ch = box.get_first_child()
+    while ch is not None:
+        kids.append(ch)
+        ch = ch.get_next_sibling()
+    assert len(kids) >= 2
+    assert all(k.has_css_class('lsg-row-sep') for k in kids[:-1])
+    assert not kids[-1].has_css_class('lsg-row-sep')
+
+# Protected row has plain muted Protected text with explanatory tooltip and no Stop/Kill buttons
+gpu_rows = [wk.gpu_box.get_first_child(), wk.gpu_box.get_first_child().get_next_sibling()]
+xorg_texts = visible_texts(gpu_rows[0])
+assert xorg_texts == ['/usr/lib/xorg/Xorg', 'PID 4120', '220 MiB', 'Graphics', 'Protected']
+assert not [w for w in walk(gpu_rows[0]) if isinstance(w, Gtk.Button)]
+prot_lbl = next(w for w in walk(gpu_rows[0]) if isinstance(w, Gtk.Label) and w.get_text() == 'Protected')
+assert prot_lbl.has_css_class('lsg-muted') and not prot_lbl.has_css_class('lsg-pill')
+assert 'session' in (prot_lbl.get_tooltip_text() or '').lower()
+
+# Non-protected GPU row keeps tooltip on full name, plain muted tag, and Stop/Kill buttons
+long_lbl = next(w for w in walk(gpu_rows[1]) if isinstance(w, Gtk.Label) and w.get_text() == long_name)
+assert long_lbl.get_tooltip_text() == long_name
+assert [w.get_label() for w in walk(gpu_rows[1]) if isinstance(w, Gtk.Button)] == ['Stop', 'Kill']
+llm_lbl = next(w for w in walk(gpu_rows[1]) if isinstance(w, Gtk.Label) and w.get_text() == 'LLM')
+assert llm_lbl.has_css_class('lsg-muted') and not llm_lbl.has_css_class('lsg-badge')
+
+# Container status colouring: plain for healthy, warn for unhealthy/restarting, crit for dead
+dk_labels = {w.get_text(): w for w in walk(wk.docker_box) if isinstance(w, Gtk.Label)}
+st_ok = dk_labels['Up 3 hours (healthy)']
+assert not any(st_ok.has_css_class(c) for c in ('lsg-status-ok', 'lsg-status-warn', 'lsg-status-crit', 'lsg-pill'))
+assert dk_labels['Up 2 minutes (unhealthy)'].has_css_class('lsg-status-warn')
+assert dk_labels['Restarting (1) 3 seconds ago'].has_css_class('lsg-status-warn')
+assert dk_labels['Dead'].has_css_class('lsg-status-crit')
+
+assert wk.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
 """)
 

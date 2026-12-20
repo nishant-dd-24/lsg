@@ -1595,17 +1595,49 @@ class ProtectionPage:
         self._update_services(readings, daemon_up=data.get("daemon_up") is not False)
 
 
-class WorkloadsPage:
-    """Ollama LLM models, GPU process table with VRAM bars, Docker containers, and VMs."""
+def _muted_note(text: str, tooltip: str | None = None) -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.add_css_class("lsg-muted")
+    lbl.set_xalign(0.0)
+    lbl.set_wrap(True)
+    lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if tooltip:
+        lbl.set_tooltip_text(tooltip)
+    return lbl
 
-    def __init__(self, run_action: Callable[[Callable[[], tuple[bool, str]], str], None], on_unload: Callable[[str], tuple[bool, str]], on_signal: Callable[[int, bool], tuple[bool, str]], on_open_settings: Callable[[], None] | None = None, confirm_kill: Callable[[int, str, Callable[[], None]], None] | None = None) -> None:
+
+def _set_section_count(label: Gtk.Label, text: str | None) -> None:
+    if text:
+        label.set_text(text)
+        label.set_visible(True)
+    else:
+        label.set_text("")
+        label.set_visible(False)
+
+
+class WorkloadsPage:
+    """Ollama LLM models, GPU programs, containers, and virtual machines."""
+
+    _PROTECTED_TOOLTIP = (
+        "Protected display server, desktop session, or system process — "
+        "cannot be stopped or killed from here."
+    )
+
+    def __init__(
+        self,
+        run_action: Callable[[Callable[[], tuple[bool, str]], str], None],
+        on_unload: Callable[[str], tuple[bool, str]],
+        on_signal: Callable[[int, bool], tuple[bool, str]],
+        on_open_settings: Callable[[], None] | None = None,
+        confirm_kill: Callable[[int, str, Callable[[], None]], None] | None = None,
+    ) -> None:
         self._run_action = run_action
         self._on_unload = on_unload
         self._on_signal = on_signal
         self._confirm_kill = confirm_kill or self._ask_before_kill
         self._proc_names: dict[int, str] = {}
 
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
         # Shown only while the config forbids some action on this page
         self.notice = make_card(elevated=True, spacing=6)
@@ -1619,6 +1651,7 @@ class WorkloadsPage:
         for lbl in (self.notice_title, self.notice_why):
             lbl.set_xalign(0.0)
             lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             lbl.set_max_width_chars(44)
             notice_txt.append(lbl)
         notice_row.append(notice_txt)
@@ -1632,20 +1665,39 @@ class WorkloadsPage:
         self.notice.set_visible(False)
         self.root.append(self.notice)
 
-        self.root.append(make_section_label("Loaded local LLM models (Ollama)"))
+        sec_ollama = make_section("Loaded AI models (Ollama)", count="", spacing=10)
+        assert sec_ollama.count is not None
+        self.ollama_count = sec_ollama.count
+        self.ollama_count.set_visible(False)
         self.ollama_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.root.append(self.ollama_box)
+        sec_ollama.box.append(self.ollama_box)
+        self.root.append(sec_ollama.box)
 
-        self.root.append(make_section_label("Active GPU processes (compute + graphics)"))
+        sec_gpu = make_section("Programs using the GPU", count="", spacing=10)
+        assert sec_gpu.count is not None
+        self.gpu_count = sec_gpu.count
+        self.gpu_count.set_visible(False)
         self.gpu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.root.append(self.gpu_box)
+        sec_gpu.box.append(self.gpu_box)
+        self.root.append(sec_gpu.box)
 
-        self.root.append(make_section_label("Containers & virtual machines"))
-        self.infra_grid = Columns((2, 1), 21)
-        self.docker_card = make_card(spacing=8)
-        self.vm_card = make_card(spacing=8)
-        self.infra_grid.append(self.docker_card)
-        self.infra_grid.append(self.vm_card)
+        self.infra_grid = Columns((2, 1), 21, spacing=20)
+        sec_docker = make_section("Containers", count="", spacing=10)
+        assert sec_docker.count is not None
+        self.docker_count = sec_docker.count
+        self.docker_count.set_visible(False)
+        self.docker_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sec_docker.box.append(self.docker_box)
+
+        sec_vm = make_section("Virtual machines", count="", spacing=10)
+        assert sec_vm.count is not None
+        self.vm_count = sec_vm.count
+        self.vm_count.set_visible(False)
+        self.vm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sec_vm.box.append(self.vm_box)
+
+        self.infra_grid.append(sec_docker.box)
+        self.infra_grid.append(sec_vm.box)
         self.root.append(self.infra_grid)
 
         self._last_sig: Any = None
@@ -1699,21 +1751,255 @@ class WorkloadsPage:
             button.set_opacity(0.5)
         button.set_tooltip_text(reason)
 
+    @staticmethod
+    def _gpu_is_asleep(readings: dict[str, Any]) -> bool:
+        return any(
+            (readings.get(k) or {}).get("status") == "SUSPENDED"
+            for k in ("gpu.processes", "gpu.temp_c", "gpu.util_pct", "gpu.vram_used_mib")
+        )
+
+    def _render_ollama(
+        self,
+        models: list[dict[str, Any]],
+        total_vram: float,
+        refusals: dict[str, str | None],
+    ) -> None:
+        clear_box(self.ollama_box)
+        if not models:
+            _set_section_count(self.ollama_count, None)
+            self.ollama_box.append(_muted_note("No models are loaded"))
+            return
+
+        _set_section_count(self.ollama_count, "1 model" if len(models) == 1 else f"{len(models)} models")
+        for idx, item in enumerate(models):
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            if idx < len(models) - 1:
+                row.add_css_class("lsg-row-sep")
+            top = WrapRow(10)
+            mname = str(item["name"])
+            name_lbl = Gtk.Label(label=mname)
+            name_lbl.add_css_class("lsg-card-title")
+            name_lbl.set_tooltip_text(mname)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            name_lbl.set_max_width_chars(32)
+            name_lbl.set_xalign(0.0)
+            name_lbl.set_valign(Gtk.Align.CENTER)
+            name_lbl.set_hexpand(True)
+
+            vram_mib = float(item.get("vram_mib", 0) or 0)
+            vram_lbl = Gtk.Label(label=f"{int(vram_mib)} MiB VRAM")
+            vram_lbl.add_css_class("lsg-num")
+            vram_lbl.set_valign(Gtk.Align.CENTER)
+
+            btn = Gtk.Button(label="Unload")
+            btn.add_css_class("lsg-btn-danger")
+            btn.connect("clicked", lambda _, mn=mname: self._run_action(lambda: self._on_unload(mn), f"Unloading {mn}..."))
+            self._apply_refusal(btn, refusals.get("unload"))
+
+            top.append(name_lbl)
+            top.append(vram_lbl)
+            top.append(btn)
+
+            bar = make_progress_bar("OK")
+            update_progress_bar(bar, vram_mib / max(1.0, total_vram), "OK")
+            row.append(top)
+            row.append(bar)
+            self.ollama_box.append(row)
+
+    def _render_gpu_procs(
+        self,
+        procs: list[dict[str, Any]],
+        readings: dict[str, Any],
+        total_vram: float,
+        refusals: dict[str, str | None],
+        classify_fn: Callable[[int, str, str], dict[str, Any]],
+        daemon_up: bool,
+    ) -> None:
+        clear_box(self.gpu_box)
+        if not procs:
+            _set_section_count(self.gpu_count, None)
+            gpu_proc_r = readings.get("gpu.processes")
+            if self._gpu_is_asleep(readings):
+                self.gpu_box.append(_muted_note("The GPU is asleep"))
+            elif isinstance(gpu_proc_r, dict) and gpu_proc_r.get("status") == "ERROR":
+                reason = str(gpu_proc_r.get("reason") or "").strip()
+                msg = f"Could not read GPU processes ({reason})" if reason else "Could not read GPU processes"
+                self.gpu_box.append(_muted_note(msg, tooltip=reason or None))
+            elif not daemon_up and gpu_proc_r is None:
+                self.gpu_box.append(_muted_note("No GPU process readings yet. The background service is not running."))
+            else:
+                self.gpu_box.append(_muted_note("Nothing is using the GPU"))
+            return
+
+        _set_section_count(self.gpu_count, "1 program" if len(procs) == 1 else f"{len(procs)} programs")
+        for idx, p in enumerate(procs):
+            meta = classify_fn(p["pid"], p["name"], p.get("type", "?"))
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            if idx < len(procs) - 1:
+                row.add_css_class("lsg-row-sep")
+            top = WrapRow(10)
+
+            pname = str(p["name"])
+            pid = int(p["pid"])
+            name_lbl = Gtk.Label(label=pname)
+            name_lbl.add_css_class("lsg-mono")
+            name_lbl.set_tooltip_text(pname)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            name_lbl.set_max_width_chars(32)
+            name_lbl.set_xalign(0.0)
+            name_lbl.set_valign(Gtk.Align.CENTER)
+            name_lbl.set_hexpand(True)
+
+            pid_lbl = Gtk.Label(label=f"PID {pid}")
+            pid_lbl.add_css_class("lsg-num")
+            pid_lbl.add_css_class("lsg-muted")
+            pid_lbl.set_valign(Gtk.Align.CENTER)
+
+            mib = float(p.get("mib", 0) or 0)
+            mem_lbl = Gtk.Label(label=f"{int(mib)} MiB")
+            mem_lbl.add_css_class("lsg-num")
+            mem_lbl.set_valign(Gtk.Align.CENTER)
+
+            tag_lbl = Gtk.Label(label=str(meta["tag"]))
+            tag_lbl.add_css_class("lsg-muted")
+            tag_lbl.set_valign(Gtk.Align.CENTER)
+
+            top.append(name_lbl)
+            top.append(pid_lbl)
+            top.append(mem_lbl)
+            top.append(tag_lbl)
+
+            if meta["protected"]:
+                prot = Gtk.Label(label="Protected")
+                prot.add_css_class("lsg-muted")
+                prot.set_valign(Gtk.Align.CENTER)
+                prot.set_tooltip_text(self._PROTECTED_TOOLTIP)
+                top.append(prot)
+            else:
+                b_stop = Gtk.Button(label="Stop")
+                b_stop.add_css_class("lsg-btn")
+                b_stop.connect("clicked", lambda _, pid=pid: self._run_action(lambda: self._on_signal(pid, False), f"Stopping PID {pid}..."))
+                b_kill = Gtk.Button(label="Kill")
+                b_kill.add_css_class("lsg-btn-danger")
+                b_kill.connect("clicked", lambda _, pid=pid, name=pname: self._kill(pid, name))
+                for btn in (b_stop, b_kill):
+                    self._apply_refusal(btn, refusals.get("signal"))
+                # One group, so a narrow row never splits Kill from Stop
+                actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                actions.append(b_stop)
+                actions.append(b_kill)
+                top.append(actions)
+
+            bar = make_progress_bar("OK")
+            update_progress_bar(bar, mib / max(1.0, total_vram), "OK")
+            row.append(top)
+            row.append(bar)
+            self.gpu_box.append(row)
+
+    def _render_containers(self, dk: dict[str, Any]) -> None:
+        clear_box(self.docker_box)
+        if not dk.get("available"):
+            _set_section_count(self.docker_count, None)
+            reason = str(dk.get("reason") or "").strip()
+            self.docker_box.append(_muted_note("Docker is not running", tooltip=reason or None))
+            return
+
+        containers = dk.get("containers", [])
+        if not containers:
+            _set_section_count(self.docker_count, None)
+            self.docker_box.append(_muted_note("No containers are running"))
+            return
+
+        _set_section_count(self.docker_count, f"{len(containers)} running")
+        for idx, c in enumerate(containers):
+            row = WrapRow(8)
+            if idx < len(containers) - 1:
+                row.add_css_class("lsg-row-sep")
+            cname = str(c.get("name") or "")
+            cimg = str(c.get("image") or "").strip()
+            name_lbl = Gtk.Label(label=cname)
+            name_lbl.set_xalign(0.0)
+            name_lbl.set_valign(Gtk.Align.CENTER)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            name_lbl.set_max_width_chars(28)
+            name_lbl.set_tooltip_text(f"{cname} ({cimg})" if cimg else cname)
+            if not cimg:
+                name_lbl.set_hexpand(True)
+            row.append(name_lbl)
+
+            if cimg:
+                img_lbl = Gtk.Label(label=cimg)
+                img_lbl.add_css_class("lsg-muted")
+                img_lbl.set_xalign(0.0)
+                img_lbl.set_valign(Gtk.Align.CENTER)
+                img_lbl.set_hexpand(True)
+                img_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                img_lbl.set_max_width_chars(28)
+                img_lbl.set_tooltip_text(cimg)
+                row.append(img_lbl)
+
+            c_st_text = str(c.get("status") or "—")
+            c_low = c_st_text.lower()
+            c_st = "CRIT" if "dead" in c_low else ("WARN" if ("unhealthy" in c_low or "restarting" in c_low) else "OK")
+            c_st_lbl = Gtk.Label()
+            c_st_lbl.set_valign(Gtk.Align.CENTER)
+            c_st_lbl.set_xalign(0.0)
+            c_st_lbl.set_wrap(True)
+            c_st_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            set_reading(c_st_lbl, c_st_text, c_st)
+            row.append(c_st_lbl)
+            self.docker_box.append(row)
+
+    def _render_vms(self, vms: dict[str, Any]) -> None:
+        clear_box(self.vm_box)
+        if not vms.get("available"):
+            _set_section_count(self.vm_count, None)
+            self.vm_box.append(_muted_note("libvirt is not running"))
+            return
+
+        vm_list = vms.get("vms", [])
+        if not vm_list:
+            _set_section_count(self.vm_count, None)
+            self.vm_box.append(_muted_note("No virtual machines are defined"))
+            return
+
+        _set_section_count(self.vm_count, f"{len(vm_list)} defined")
+        for idx, vm in enumerate(vm_list):
+            vl = Gtk.Label(label=str(vm))
+            if idx < len(vm_list) - 1:
+                vl.add_css_class("lsg-row-sep")
+            vl.set_xalign(0.0)
+            vl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            vl.set_tooltip_text(str(vm))
+            self.vm_box.append(vl)
+
     def update(self, data: dict[str, Any], classify_fn: Callable[[int, str, str], dict[str, Any]]) -> None:
         workloads = data["workloads"]
         readings = data["readings"]
+        daemon_up = data.get("daemon_up") is not False
         models = workloads.get("ollama_models", [])
-        procs = (readings.get("gpu.processes") or {}).get("value") or []
+        gpu_proc_r = readings.get("gpu.processes")
+        procs = (gpu_proc_r or {}).get("value") or []
         dk = workloads.get("docker", {})
         vms = workloads.get("vms", {})
         total_vram = reading_num(readings, "gpu.vram_total_mib") or 6144.0
         refusals = data.get("action_refusals") or {}
         self._proc_names = {int(p["pid"]): str(p["name"]) for p in procs}
 
+        gpu_asleep = not procs and self._gpu_is_asleep(readings)
+        gpu_proc_meta = (
+            (gpu_proc_r.get("status"), gpu_proc_r.get("reason"))
+            if isinstance(gpu_proc_r, dict)
+            else None
+        )
         sig = (
             tuple((m.get("name"), m.get("vram_mib")) for m in models),
             tuple((p.get("pid"), p.get("name"), p.get("type"), p.get("mib")) for p in procs),
+            daemon_up,
+            gpu_asleep,
+            gpu_proc_meta,
             bool(dk.get("available")),
+            dk.get("reason"),
             tuple((c.get("id"), c.get("name"), c.get("status"), c.get("image")) for c in dk.get("containers", [])),
             bool(vms.get("available")),
             tuple(vms.get("vms", [])),
@@ -1725,192 +2011,10 @@ class WorkloadsPage:
             return
         self._last_sig = sig
         self._show_refusals(refusals)
-
-        # Ollama models
-        clear_box(self.ollama_box)
-        if not models:
-            c = make_card()
-            lbl = Gtk.Label(label="No Ollama models currently loaded in VRAM.")
-            lbl.add_css_class("lsg-muted")
-            lbl.set_xalign(0.0)
-            lbl.set_wrap(True)
-            c.append(lbl)
-            self.ollama_box.append(c)
-        else:
-            for item in models:
-                card = make_card(spacing=8)
-                top = WrapRow(10)
-                name_lbl = Gtk.Label(label=item["name"])
-                name_lbl.add_css_class("lsg-card-title")
-                name_lbl.set_tooltip_text(item["name"])
-                name_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-                name_lbl.set_max_width_chars(32)
-                name_lbl.set_xalign(0.0)
-                name_lbl.set_hexpand(True)
-
-                vram_mib = float(item.get("vram_mib", 0) or 0)
-                vram_lbl = Gtk.Label(label=f"{int(vram_mib)} MiB VRAM")
-                vram_lbl.add_css_class("lsg-num")
-
-                btn = Gtk.Button(label="Unload")
-                btn.add_css_class("lsg-btn-danger")
-                mname = str(item["name"])
-                btn.connect("clicked", lambda _, mn=mname: self._run_action(lambda: self._on_unload(mn), f"Unloading {mn}..."))
-                self._apply_refusal(btn, refusals.get("unload"))
-
-                top.append(name_lbl)
-                top.append(vram_lbl)
-                top.append(btn)
-
-                bar = make_progress_bar("OK")
-                update_progress_bar(bar, vram_mib / max(1.0, total_vram), "OK")
-                card.append(top)
-                card.append(bar)
-                self.ollama_box.append(card)
-
-        # GPU Processes
-        clear_box(self.gpu_box)
-        if not procs:
-            c = make_card()
-            lbl = Gtk.Label(label="No active GPU processes (or dGPU is sleeping).")
-            lbl.add_css_class("lsg-muted")
-            lbl.set_xalign(0.0)
-            lbl.set_wrap(True)
-            c.append(lbl)
-            self.gpu_box.append(c)
-        else:
-            for p in procs:
-                meta = classify_fn(p["pid"], p["name"], p.get("type", "?"))
-                card = make_card(spacing=8)
-                top = WrapRow(10)
-
-                title_lbl = Gtk.Label(label=f"{p['name']}  ·  PID {p['pid']}")
-                title_lbl.add_css_class("lsg-mono")
-                title_lbl.set_tooltip_text(title_lbl.get_text())
-                title_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-                title_lbl.set_max_width_chars(32)
-                title_lbl.set_xalign(0.0)
-                title_lbl.set_hexpand(True)
-
-                mib = float(p.get("mib", 0) or 0)
-                mem_lbl = Gtk.Label(label=f"{int(mib)} MiB")
-                mem_lbl.add_css_class("lsg-num")
-                mem_lbl.add_css_class("lsg-muted")
-
-                badge = Gtk.Label(label=meta["tag"])
-                badge.add_css_class("lsg-badge")
-                badge.set_valign(Gtk.Align.CENTER)
-
-                top.append(title_lbl)
-                top.append(mem_lbl)
-                top.append(badge)
-
-                if meta["protected"]:
-                    prot = make_status_pill("Protected", "OK")
-                    top.append(prot)
-                else:
-                    pid = int(p["pid"])
-                    b_stop = Gtk.Button(label="Stop")
-                    b_stop.add_css_class("lsg-btn")
-                    b_stop.connect("clicked", lambda _, pid=pid: self._run_action(lambda: self._on_signal(pid, False), f"Stopping PID {pid}..."))
-                    b_kill = Gtk.Button(label="Kill")
-                    b_kill.add_css_class("lsg-btn-danger")
-                    b_kill.connect("clicked", lambda _, pid=pid, name=str(p["name"]): self._kill(pid, name))
-                    for btn in (b_stop, b_kill):
-                        self._apply_refusal(btn, refusals.get("signal"))
-                    # One group, so a narrow row never splits Kill from Stop
-                    actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                    actions.append(b_stop)
-                    actions.append(b_kill)
-                    top.append(actions)
-
-                bar = make_progress_bar("OK")
-                update_progress_bar(bar, mib / max(1.0, total_vram), "OK")
-                card.append(top)
-                card.append(bar)
-                self.gpu_box.append(card)
-
-        # Docker Card
-        clear_box(self.docker_card)
-        d_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        d_title = Gtk.Label(label="Docker containers")
-        d_title.add_css_class("lsg-card-title")
-        d_title.set_xalign(0.0)
-        d_title.set_wrap(True)
-        d_title.set_hexpand(True)
-        d_hdr.append(d_title)
-        if not dk.get("available"):
-            d_hdr.append(make_status_pill("Inactive", "UNAVAILABLE"))
-            self.docker_card.append(d_hdr)
-            dl = Gtk.Label(label="Docker daemon inactive or unavailable.")
-            dl.add_css_class("lsg-muted")
-            dl.set_xalign(0.0)
-            dl.set_wrap(True)
-            self.docker_card.append(dl)
-        else:
-            containers = dk.get("containers", [])
-            d_hdr.append(make_count_label(f"{len(containers)} running"))
-            self.docker_card.append(d_hdr)
-            if not containers:
-                dl = Gtk.Label(label="Docker active · 0 running containers.")
-                dl.add_css_class("lsg-muted")
-                dl.set_xalign(0.0)
-                dl.set_wrap(True)
-                self.docker_card.append(dl)
-            else:
-                for c in containers:
-                    row = WrapRow(8)
-                    nl = Gtk.Label(label=f"{c['name']}  ({c['image']})")
-                    nl.add_css_class("lsg-mono")
-                    nl.set_xalign(0.0)
-                    nl.set_hexpand(True)
-                    nl.set_ellipsize(Pango.EllipsizeMode.END)
-                    nl.set_tooltip_text(nl.get_text())
-                    row.append(nl)
-                    c_st_text = str(c.get("status") or "—")
-                    c_low = c_st_text.lower()
-                    c_st = "CRIT" if "dead" in c_low else ("WARN" if ("unhealthy" in c_low or "restarting" in c_low) else "OK")
-                    c_st_lbl = Gtk.Label()
-                    c_st_lbl.set_valign(Gtk.Align.CENTER)
-                    set_reading(c_st_lbl, c_st_text, c_st)
-                    row.append(c_st_lbl)
-                    self.docker_card.append(row)
-
-        # Libvirt VMs Card
-        clear_box(self.vm_card)
-        v_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        v_title = Gtk.Label(label="Libvirt VMs")
-        v_title.add_css_class("lsg-card-title")
-        v_title.set_xalign(0.0)
-        v_title.set_wrap(True)
-        v_title.set_hexpand(True)
-        v_hdr.append(v_title)
-        if not vms.get("available"):
-            v_hdr.append(make_status_pill("Unavailable", "UNAVAILABLE"))
-            self.vm_card.append(v_hdr)
-            vl = Gtk.Label(label="libvirt / virsh not active on this host.")
-            vl.add_css_class("lsg-muted")
-            vl.set_xalign(0.0)
-            vl.set_wrap(True)
-            self.vm_card.append(vl)
-        else:
-            vm_list = vms.get("vms", [])
-            v_hdr.append(make_count_label(f"{len(vm_list)} defined"))
-            self.vm_card.append(v_hdr)
-            if not vm_list:
-                vl = Gtk.Label(label="No virtual machines defined.")
-                vl.add_css_class("lsg-muted")
-                vl.set_xalign(0.0)
-                vl.set_wrap(True)
-                self.vm_card.append(vl)
-            else:
-                for vm in vm_list:
-                    vl = Gtk.Label(label=vm)
-                    vl.add_css_class("lsg-mono")
-                    vl.set_xalign(0.0)
-                    vl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-                    vl.set_tooltip_text(str(vm))
-                    self.vm_card.append(vl)
+        self._render_ollama(models, total_vram, refusals)
+        self._render_gpu_procs(procs, readings, total_vram, refusals, classify_fn, daemon_up)
+        self._render_containers(dk)
+        self._render_vms(vms)
 
 
 class RecoveryPage:
