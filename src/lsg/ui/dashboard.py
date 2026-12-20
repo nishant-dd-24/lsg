@@ -6,7 +6,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import gi
 
@@ -24,7 +24,7 @@ from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
 from lsg.ui.inspector import InspectorPage
-from lsg.ui.layouts import SidebarShell, sync_stack_motion
+from lsg.ui.layouts import SidebarShell, WrapRow, sync_stack_motion
 from lsg.ui.palette import active as active_palette
 from lsg.ui.palette import css as palette_css
 from lsg.ui.pages import (
@@ -57,14 +57,122 @@ CHART_METRICS = [
 
 NAV_ITEMS = [
     ("overview", "Overview", "computer-symbolic"),
-    ("hardware", "Hardware", "video-display-symbolic"),
-    ("inspector", "Inspector", "utilities-system-monitor-symbolic"),
+    ("hardware", "Hardware", "application-x-firmware-symbolic"),
+    ("inspector", "Inspector", "system-search-symbolic"),
     ("protection", "Protection", "security-high-symbolic"),
     ("workloads", "Workloads", "system-run-symbolic"),
     ("recovery", "Recovery", "document-open-recent-symbolic"),
     ("events", "Event History", "view-list-symbolic"),
     ("settings", "Settings", "preferences-system-symbolic"),
 ]
+
+_START_SERVICE_CMD = "systemctl --user start lsg.service"
+
+
+def _announce_notice(widget: Gtk.Widget | None, message: str, *, high: bool = False) -> None:
+    if widget is None or not message:
+        return
+    if not hasattr(Gtk.Accessible, "announce") or not hasattr(Gtk, "AccessibleAnnouncementPriority"):
+        return
+    priority = (
+        Gtk.AccessibleAnnouncementPriority.HIGH
+        if high
+        else Gtk.AccessibleAnnouncementPriority.MEDIUM
+    )
+    Gtk.Accessible.announce(widget, message, priority)
+
+
+def _clean_reason(raw: str) -> str:
+    text = str(raw or "").strip()
+    for prefix in ("Action error:", "Refused:", "Export failed:"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    return text
+
+
+def format_action_error(label: str, raw_msg: str) -> tuple[str, str]:
+    """Turn an action label and raw error string into plain-word (title, body) notice text."""
+    low_lbl = label.lower()
+    if low_lbl.startswith("pausing"):
+        title = "Could not pause monitoring"
+    elif low_lbl.startswith("resuming"):
+        title = "Could not resume monitoring"
+    elif "monitoring state" in low_lbl:
+        title = "Could not update monitoring state"
+    elif low_lbl.startswith("exporting"):
+        title = "Could not export diagnostic report"
+    elif low_lbl.startswith("unloading "):
+        target = label[len("Unloading "):].rstrip(".").strip()
+        title = f"Could not unload {target}" if target else "Could not unload AI model"
+    elif low_lbl.startswith("stopping "):
+        target = label[len("Stopping "):].rstrip(".").strip()
+        title = f"Could not stop {target}" if target else "Could not stop process"
+    elif low_lbl.startswith("killing "):
+        target = label[len("Killing "):].rstrip(".").strip()
+        title = f"Could not kill {target}" if target else "Could not kill process"
+    elif "already ended" in raw_msg.lower():
+        target = label[len("Checking "):].rstrip(".").strip() if low_lbl.startswith("checking ") else ""
+        title = f"Did not kill {target}" if target else "Process already ended"
+    else:
+        title = "Action failed"
+
+    cleaned = _clean_reason(raw_msg)
+    low = cleaned.lower()
+    if "observe-only" in low or "observe_only" in low:
+        body = "Actions are blocked by observe-only mode. Turn off Observe-only mode in Settings to allow this action."
+    elif "ollama unload is not allowed" in low:
+        body = 'Unloading AI models is turned off in Settings. Enable "Let Workloads unload AI models" in Settings and save.'
+    elif "cannot verify permissions" in low or "config error" in low:
+        body = "Your settings file could not be read, so actions are blocked. Fix the settings file or save again in Settings."
+    elif "protected" in low:
+        body = "This is a protected desktop or system process, so it cannot be stopped or killed from here."
+    elif "unable to verify process identity" in low:
+        body = "The process ended or could not be verified before elevating permissions. Refresh and check if it is still running."
+    elif "denied/cancelled" in low:
+        body = "Administrator permission was cancelled or denied. Try again and confirm the prompt to continue."
+    elif "already ended" in low:
+        body = "That process already ended or its PID was reused before confirmation, so nothing was sent."
+    elif "background service is not running" in low or "daemon offline" in low:
+        body = f"The background service is not running. Start it with: {_START_SERVICE_CMD}"
+    elif low_lbl.startswith("unloading") or "failed to unload" in low:
+        detail = cleaned.split(":", 1)[1].strip() if cleaned.lower().startswith("failed to unload") and ":" in cleaned else cleaned
+        if "connection refused" in low or "errno 111" in low:
+            body = "Could not connect to Ollama on this machine. Make sure Ollama is running and try again."
+        elif "timed out" in low or "timeout" in low:
+            body = "Ollama did not answer in time. Try again in a moment."
+        else:
+            body = f"{detail}. Make sure Ollama is running and try again." if detail else "Make sure Ollama is running and try again."
+    elif low_lbl.startswith("exporting"):
+        if "timed out" in low or "timeout" in low:
+            body = "Exporting the report took too long to finish. Try again in a moment."
+        elif "permission denied" in low:
+            body = "Permission was denied writing to ~/lsg-diagnostic-report.json. Check permissions on your home folder."
+        else:
+            body = f"{cleaned}. Check that your home folder is writable and try again." if cleaned else "Check that your home folder is writable and try again."
+    elif cleaned:
+        body = cleaned if cleaned.endswith((".", "!", "?")) else f"{cleaned}."
+    else:
+        body = "An unexpected problem occurred. Try again."
+
+    return title, body
+
+
+def format_refresh_error(raw_msg: str) -> tuple[str, str]:
+    """Turn a refresh exception message into plain-word (title, body) notice text."""
+    cleaned = str(raw_msg or "").strip()
+    low = cleaned.lower()
+    if "permission" in low or "denied" in low:
+        body = f"Permission was denied while reading system data ({cleaned}). Check permissions on your settings or data files and click Refresh."
+    elif "database" in low or "sqlite" in low or "locked" in low or "disk i/o" in low:
+        body = f"Could not read the saved readings database ({cleaned}). Click Refresh to try again."
+    elif "config" in low or "toml" in low:
+        body = f"Could not read your settings file ({cleaned}). Fix the settings file or save new settings in Settings."
+    elif cleaned:
+        sent = cleaned if cleaned.endswith((".", "!", "?")) else f"{cleaned}."
+        body = f"Could not load the latest readings ({sent}) Click Refresh to try again."
+    else:
+        body = "Could not load the latest readings. Click Refresh to try again."
+    return "Could not refresh readings", body
 
 
 def subscription_for_page(page_key: str | None, inspector_mode: str = "live") -> tuple[int, list[str]]:
@@ -92,7 +200,25 @@ class LsgDashboardApp(Gtk.Application):
         self.status_dot: Gtk.Box | None = None
         self.status_bar: Gtk.Label | None = None
         self.btn_pause: Gtk.Button | None = None
+        self.notices_box: Gtk.Box | None = None
+        self.offline_notice: Gtk.Box | None = None
+        self.offline_title: Gtk.Label | None = None
+        self.offline_body: Gtk.Label | None = None
+        self.offline_cmd: Gtk.Label | None = None
+        self.btn_copy_start_cmd: Gtk.Button | None = None
+        self.error_notice: Gtk.Box | None = None
+        self.error_title: Gtk.Label | None = None
+        self.error_body: Gtk.Label | None = None
+        self.btn_dismiss_error: Gtk.Button | None = None
         self._busy = False
+        self._daemon_up = False
+        self._paused = False
+        self._has_rendered = False
+        self._pause_busy = False
+        self._export_busy = False
+        self._error_kind: str | None = None
+        self._error_raw: str | None = None
+        self._dismissed_refresh_err: str | None = None
         self._timer_id: int | None = None
         self._timer_interval_ms: int | None = None
         self._heartbeat_id: int | None = None
@@ -256,7 +382,7 @@ class LsgDashboardApp(Gtk.Application):
         bt = Gtk.Label(label="System Guard")
         bt.add_css_class("lsg-brand-title")
         bt.set_xalign(0.0)
-        bs = Gtk.Label(label=f"v{__version__} · NOCTURNE")
+        bs = Gtk.Label(label=f"v{__version__}")
         bs.add_css_class("lsg-brand-sub")
         bs.set_xalign(0.0)
         brand_txt.append(bt)
@@ -291,8 +417,10 @@ class LsgDashboardApp(Gtk.Application):
         hint = Gtk.Label()
         self.guard_hint = hint
         self._show_guard_mode(bool(self.cfg["protection"]["observe_only"]))
-        hint.add_css_class("lsg-mono-muted")
+        hint.add_css_class("lsg-muted")
         hint.set_xalign(0.0)
+        hint.set_wrap(True)
+        hint.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         hint.set_margin_start(6)
         hint.set_margin_bottom(4)
         sidebar.append(hint)
@@ -300,7 +428,7 @@ class LsgDashboardApp(Gtk.Application):
 
     def _show_guard_mode(self, refused: bool) -> None:
         if self.guard_hint:
-            self.guard_hint.set_text("Observe-only guard" if refused else "Actions allowed")
+            self.guard_hint.set_text("Actions blocked (observe-only)" if refused else "Actions allowed")
 
     def _build_rail(self) -> Gtk.Box:
         """Icon-only navigation that replaces the sidebar in a narrow window."""
@@ -337,6 +465,134 @@ class LsgDashboardApp(Gtk.Application):
             self._ensure_timer()
             self._send_subscribe_async(tier, scopes, refresh_after=True)
 
+    def _build_notices(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(14)
+        box.set_margin_start(22)
+        box.set_margin_end(22)
+        box.set_visible(False)
+
+        self.offline_notice = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.offline_notice.add_css_class("lsg-banner-info")
+        off_dot = make_dot("WARN")
+        off_dot.set_valign(Gtk.Align.START)
+        off_dot.set_margin_top(5)
+        self.offline_notice.append(off_dot)
+
+        off_row = WrapRow(10)
+        off_row.set_hexpand(True)
+        off_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        off_txt.set_hexpand(True)
+
+        self.offline_title = Gtk.Label(label="The background service is not running")
+        self.offline_title.add_css_class("lsg-card-title")
+        self.offline_body = Gtk.Label(label="You are seeing the last saved readings.")
+        self.offline_body.add_css_class("lsg-muted")
+        self.offline_cmd = Gtk.Label(label=_START_SERVICE_CMD)
+        self.offline_cmd.add_css_class("lsg-mono")
+        self.offline_cmd.set_selectable(True)
+
+        for lbl in (self.offline_title, self.offline_body, self.offline_cmd):
+            lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl.set_max_width_chars(42)
+            off_txt.append(lbl)
+
+        self.btn_copy_start_cmd = Gtk.Button(label="Copy command")
+        self.btn_copy_start_cmd.add_css_class("lsg-btn")
+        self.btn_copy_start_cmd.set_valign(Gtk.Align.CENTER)
+        self.btn_copy_start_cmd.set_tooltip_text(f"Copy {_START_SERVICE_CMD} to the clipboard")
+        self.btn_copy_start_cmd.connect("clicked", self._copy_start_command)
+
+        off_row.append(off_txt)
+        off_row.append(self.btn_copy_start_cmd)
+        self.offline_notice.append(off_row)
+        self.offline_notice.set_visible(False)
+        box.append(self.offline_notice)
+
+        self.error_notice = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.error_notice.add_css_class("lsg-banner-crit")
+        err_dot = make_dot("CRIT")
+        err_dot.set_valign(Gtk.Align.START)
+        err_dot.set_margin_top(5)
+        self.error_notice.append(err_dot)
+
+        err_row = WrapRow(10)
+        err_row.set_hexpand(True)
+        err_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        err_txt.set_hexpand(True)
+
+        self.error_title = Gtk.Label(label="")
+        self.error_title.add_css_class("lsg-card-title")
+        self.error_body = Gtk.Label(label="")
+        self.error_body.add_css_class("lsg-muted")
+
+        for lbl in (self.error_title, self.error_body):
+            lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl.set_max_width_chars(44)
+            err_txt.append(lbl)
+
+        self.btn_dismiss_error = Gtk.Button(label="Dismiss")
+        self.btn_dismiss_error.add_css_class("lsg-btn")
+        self.btn_dismiss_error.set_valign(Gtk.Align.CENTER)
+        self.btn_dismiss_error.set_tooltip_text("Dismiss this notice")
+        self.btn_dismiss_error.connect("clicked", lambda *_: self._dismiss_error_notice())
+
+        err_row.append(err_txt)
+        err_row.append(self.btn_dismiss_error)
+        self.error_notice.append(err_row)
+        self.error_notice.set_visible(False)
+        box.append(self.error_notice)
+        return box
+
+    def _sync_notices_visibility(self) -> None:
+        if self.notices_box is None:
+            return
+        show = bool(
+            (self.offline_notice is not None and self.offline_notice.get_visible())
+            or (self.error_notice is not None and self.error_notice.get_visible())
+        )
+        self.notices_box.set_visible(show)
+
+    def _copy_start_command(self, *_args: Any) -> None:
+        clipboard: Gdk.Clipboard | None = None
+        if self.btn_copy_start_cmd is not None:
+            clipboard = self.btn_copy_start_cmd.get_clipboard()
+        if clipboard is None:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                clipboard = display.get_clipboard()
+        if clipboard is not None:
+            clipboard.set(_START_SERVICE_CMD)
+            self._set_toast("Copied command to clipboard", duration_sec=3.0)
+
+    def _show_error_notice(self, kind: str, title: str, body: str, *, raw: str = "") -> None:
+        self._error_kind = kind
+        self._error_raw = raw
+        if self.error_title is not None:
+            self.error_title.set_text(title)
+        if self.error_body is not None:
+            self.error_body.set_text(body)
+        if self.error_notice is not None:
+            self.error_notice.set_visible(True)
+        self._sync_notices_visibility()
+        _announce_notice(self.error_notice, f"{title}. {body}", high=True)
+
+    def _clear_error_notice(self) -> None:
+        self._error_kind = None
+        self._error_raw = None
+        if self.error_notice is not None:
+            self.error_notice.set_visible(False)
+        self._sync_notices_visibility()
+
+    def _dismiss_error_notice(self) -> None:
+        if self._error_kind == "refresh" and self._error_raw is not None:
+            self._dismissed_refresh_err = self._error_raw
+        self._clear_error_notice()
+
     def do_activate(self) -> None:
         if self.win:
             self.win.present()
@@ -348,7 +604,7 @@ class LsgDashboardApp(Gtk.Application):
 
         self._load_css()
 
-        self.win = Gtk.ApplicationWindow(application=self, title=f"Linux System Guard · v{__version__}")
+        self.win = Gtk.ApplicationWindow(application=self, title="Linux System Guard")
         self.win.set_icon_name("lsg")
         self.win.add_css_class("lsg-window")
         self.win.set_default_size(1100, 720)
@@ -362,11 +618,13 @@ class LsgDashboardApp(Gtk.Application):
         ref_box.append(Gtk.Image.new_from_icon_name("view-refresh-symbolic"))
         ref_box.append(Gtk.Label(label="Refresh"))
         btn_ref.set_child(ref_box)
+        btn_ref.set_tooltip_text("Refresh readings now")
         btn_ref.connect("clicked", lambda *_: self.trigger_refresh())
         header.pack_start(btn_ref)
 
         self.btn_pause = Gtk.Button(label="Pause")
         self.btn_pause.add_css_class("lsg-btn")
+        self.btn_pause.set_tooltip_text("Pause collecting readings and alerts")
         self.btn_pause.connect("clicked", self.on_toggle_pause)
         header.pack_end(self.btn_pause)
         self.win.set_titlebar(header)
@@ -419,13 +677,16 @@ class LsgDashboardApp(Gtk.Application):
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         right.set_hexpand(True)
         right.set_vexpand(True)
+        self.notices_box = self._build_notices()
+        right.append(self.notices_box)
         right.append(self.stack)
 
         sb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         sb_box.add_css_class("lsg-statusbar")
         self.status_dot = make_dot("UNAVAILABLE")
-        self.status_bar = Gtk.Label(label="Connecting to LSG daemon...")
-        self.status_bar.add_css_class("lsg-mono-muted")
+        self.status_bar = Gtk.Label(label="Checking background service...")
+        self.status_bar.add_css_class("lsg-num")
+        self.status_bar.add_css_class("lsg-muted")
         self.status_bar.set_xalign(0.0)
         self.status_bar.set_hexpand(True)
         self.status_bar.set_ellipsize(Pango.EllipsizeMode.END)
@@ -505,46 +766,103 @@ class LsgDashboardApp(Gtk.Application):
             self.status_bar.set_text(msg)
             self.status_bar.set_tooltip_text(msg)
 
+    def _default_status_text(self) -> str:
+        if not self._has_rendered:
+            return "Checking background service..."
+        if not self._daemon_up:
+            return "Background service not running, showing saved readings"
+        if self._paused:
+            return "Paused"
+        return f"Live, updated {datetime.now().strftime('%H:%M:%S')}"
+
     def on_toggle_pause(self, *_: Any) -> None:
+        if self._pause_busy:
+            return
+        resuming = self.btn_pause is not None and self.btn_pause.get_label() == "Resume"
+        self._pause_busy = True
+        if self.btn_pause is not None:
+            self.btn_pause.set_sensitive(False)
+
         def toggle() -> tuple[bool, str]:
             live = query_daemon("status")
             if not live:
-                return False, "Daemon offline"
+                return False, "The background service is not running"
             cmd = "resume" if live.get("paused") else "pause"
             resp = query_daemon(cmd)
             if not resp or not resp.get("ok"):
-                return False, f"Failed to {cmd} monitoring"
+                err = str(resp.get("error") or "").strip() if isinstance(resp, dict) else ""
+                return False, err or f"The background service did not accept the {cmd} request"
             return True, "Monitoring paused" if cmd == "pause" else "Monitoring resumed"
 
-        self._run_action(toggle, "Updating daemon state...")
+        def done() -> None:
+            self._pause_busy = False
+            if self.btn_pause is not None:
+                self.btn_pause.set_sensitive(self._daemon_up)
 
-    def _run_action(self, fn, label: str) -> None:
+        label = "Resuming monitoring..." if resuming else "Pausing monitoring..."
+        self._run_action(toggle, label, on_done=done)
+
+    def _run_action(
+        self,
+        fn: Callable[[], tuple[bool, str]],
+        label: str,
+        on_done: Callable[[], None] | None = None,
+    ) -> None:
         self._set_toast(label, duration_sec=6.0)
 
         def worker() -> None:
             try:
-                _, msg = fn()
+                ok, msg = fn()
+                ok = bool(ok)
+                msg = str(msg or "")
             except Exception as exc:
-                msg = f"Action error: {exc}"
-            GLib.idle_add(self._after_action, msg)
+                ok, msg = False, str(exc)
+            GLib.idle_add(self._after_action, ok, msg, label, on_done)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _after_action(self, msg: str) -> bool:
-        self._set_toast(msg, duration_sec=4.5)
+    def _after_action(
+        self,
+        ok: bool,
+        msg: str,
+        label: str = "",
+        on_done: Callable[[], None] | None = None,
+    ) -> bool:
+        if on_done is not None:
+            on_done()
+        if ok:
+            self._clear_error_notice()
+            self._set_toast(msg or "Done", duration_sec=4.5)
+        else:
+            self._toast_until = 0.0
+            if self.status_bar is not None:
+                self.status_bar.set_text(self._default_status_text())
+                self.status_bar.set_tooltip_text(None)
+            title, body = format_action_error(label, msg)
+            self._show_error_notice("action", title, body, raw=msg)
         self.trigger_refresh()
         return False
 
     def _export_report(self, *_: Any) -> None:
+        if self._export_busy:
+            return
+        self._export_busy = True
+        if self.page_events is not None and hasattr(self.page_events, "btn_export"):
+            self.page_events.btn_export.set_sensitive(False)
         out = Path.home() / "lsg-diagnostic-report.json"
 
         def do_export() -> tuple[bool, str]:
             res = run_command([sys.executable, "-m", "lsg.cli", "export", "--out", str(out)], timeout=10.0)
             if res.ok:
                 return True, f"Exported diagnostic report to {out}"
-            return False, f"Export failed: {res.error or res.stderr.strip() or f'exit={res.returncode}'}"
+            return False, res.error or res.stderr.strip() or f"exit code {res.returncode}"
 
-        self._run_action(do_export, "Exporting diagnostic report...")
+        def done() -> None:
+            self._export_busy = False
+            if self.page_events is not None and hasattr(self.page_events, "btn_export"):
+                self.page_events.btn_export.set_sensitive(True)
+
+        self._run_action(do_export, "Exporting diagnostic report...", on_done=done)
 
     def trigger_refresh(self) -> None:
         if self._busy:
@@ -611,26 +929,60 @@ class LsgDashboardApp(Gtk.Application):
         self._busy = False
         if self.status_dot:
             update_dot(self.status_dot, "CRIT")
-        if self.status_bar:
-            self.status_bar.set_text(f"Refresh error: {msg}")
+        now_mono = GLib.get_monotonic_time() / 1_000_000.0
+        if self.status_bar and now_mono >= self._toast_until:
+            self.status_bar.set_text("Could not refresh readings")
+            self.status_bar.set_tooltip_text(None)
+        if self._error_kind != "action" and self._dismissed_refresh_err != msg:
+            already_shown = (
+                self._error_kind == "refresh"
+                and self._error_raw == msg
+                and self.error_notice is not None
+                and self.error_notice.get_visible()
+            )
+            if not already_shown:
+                title, body = format_refresh_error(msg)
+                self._show_error_notice("refresh", title, body, raw=msg)
         return False
 
     def _render_all(self, data: dict[str, Any]) -> bool:
         self._busy = False
-        daemon_up = data["daemon_up"]
-        paused = data["paused"]
+        daemon_up = bool(data["daemon_up"])
+        paused = bool(data["paused"])
+        self._daemon_up = daemon_up
+        self._paused = paused
+        self._has_rendered = True
+        self._dismissed_refresh_err = None
+
+        if self._error_kind == "refresh":
+            self._clear_error_notice()
+
+        if self.offline_notice is not None:
+            was_visible = self.offline_notice.get_visible()
+            self.offline_notice.set_visible(not daemon_up)
+            self._sync_notices_visibility()
+            if not daemon_up and not was_visible:
+                _announce_notice(
+                    self.offline_notice,
+                    "The background service is not running. You are seeing the last saved readings.",
+                )
 
         if self.btn_pause:
             self.btn_pause.set_label("Resume" if paused else "Pause")
-            self.btn_pause.set_sensitive(daemon_up)
+            if not daemon_up:
+                self.btn_pause.set_tooltip_text("Pause monitoring (background service is not running)")
+            elif paused:
+                self.btn_pause.set_tooltip_text("Resume collecting readings and alerts")
+            else:
+                self.btn_pause.set_tooltip_text("Pause collecting readings and alerts")
+            self.btn_pause.set_sensitive(daemon_up and not self._pause_busy)
 
         if self.status_dot:
             update_dot(self.status_dot, "WARN" if (paused or not daemon_up) else "OK")
 
         now_mono = GLib.get_monotonic_time() / 1_000_000.0
         if self.status_bar and now_mono >= self._toast_until:
-            mode = "PAUSED" if paused else ("LIVE" if daemon_up else "DAEMON OFFLINE (cached)")
-            self.status_bar.set_text(f"LSG v{__version__} · {mode} · Updated {datetime.now().strftime('%H:%M:%S')}")
+            self.status_bar.set_text(self._default_status_text())
             self.status_bar.set_tooltip_text(None)
 
         if self.page_overview:

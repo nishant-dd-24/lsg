@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import re
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -265,13 +266,6 @@ class OverviewPage:
         hero_status.append(self.hero_dot)
         hero_status.append(self.hero_title)
 
-        self.hero_offline_sub = Gtk.Label(label="Showing the last saved readings.")
-        self.hero_offline_sub.add_css_class("lsg-muted")
-        self.hero_offline_sub.set_xalign(0.0)
-        self.hero_offline_sub.set_wrap(True)
-        self.hero_offline_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.hero_offline_sub.set_visible(False)
-
         self.hero_sub = Gtk.Label(label="")
         self.hero_sub.add_css_class("lsg-muted")
         self.hero_sub.set_xalign(0.0)
@@ -291,7 +285,6 @@ class OverviewPage:
         self.hero_disk_warn.set_visible(False)
 
         hero.append(hero_status)
-        hero.append(self.hero_offline_sub)
         hero.append(self.hero_sub)
         hero.append(self.hero_sysrq_warn)
         hero.append(self.hero_disk_warn)
@@ -397,18 +390,17 @@ class OverviewPage:
         daemon_up = data["daemon_up"]
         paused = data["paused"]
 
-        if paused:
+        if not daemon_up:
+            update_dot(self.hero_dot, "WARN")
+            self.hero_title.set_text("Monitoring is offline")
+        elif paused:
             update_dot(self.hero_dot, "WARN")
             self.hero_title.set_text("Monitoring is paused")
-        elif daemon_up:
+        else:
             title, status = overview_alert(readings, cfg) or ("Everything is within limits", "OK")
             update_dot(self.hero_dot, status)
             self.hero_title.set_text(title)
-        else:
-            update_dot(self.hero_dot, "WARN")
-            self.hero_title.set_text("The background service is not running")
 
-        self.hero_offline_sub.set_visible(not daemon_up)
         self.hero_sub.set_text(
             "Actions are blocked by observe-only mode"
             if cfg["protection"]["observe_only"]
@@ -837,16 +829,11 @@ class HardwarePage:
         # In-place / diffed filesystem rows
         fs_keys = sorted(k for k, r in readings.items() if k.startswith("fs.") and isinstance(r.get("value"), dict))
         if not fs_keys:
-            empty_sig = ("empty", daemon_up)
+            empty_sig = ("empty",)
             if self._fs_sig != empty_sig:
                 clear_box(self.fs_box)
                 self._fs_widgets.clear()
-                msg = (
-                    "No disks reported yet"
-                    if daemon_up
-                    else "No disks reported yet. The background service is not running."
-                )
-                lbl = Gtk.Label(label=msg)
+                lbl = Gtk.Label(label="No disks reported yet")
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
                 lbl.set_wrap(True)
@@ -992,7 +979,7 @@ class HardwarePage:
                 self._core_widgets.clear()
                 self._core_group_boxes.clear()
                 if not daemon_up:
-                    msg = "No core temperatures yet. The background service is not running."
+                    msg = "No core temperatures yet"
                 elif deep_missing:
                     msg = "Waiting for the first detailed readings"
                 else:
@@ -1095,7 +1082,7 @@ class HardwarePage:
                 clear_box(self.cpus_box)
                 self._cpu_widgets.clear()
                 if not daemon_up:
-                    msg = "No CPU readings yet. The background service is not running."
+                    msg = "No CPU readings yet"
                 elif deep_missing:
                     msg = "Waiting for the first detailed readings"
                 else:
@@ -1200,7 +1187,7 @@ class HardwarePage:
             for leg in (self.leg_c0, self.leg_c1, self.leg_c6, self.leg_c8):
                 leg.set_value("—")
             if not daemon_up:
-                self.cstate_empty_lbl.set_text("No idle-state readings yet. The background service is not running.")
+                self.cstate_empty_lbl.set_text("No idle-state readings yet")
             elif deep_missing or cpus:
                 self.cstate_empty_lbl.set_text("Waiting for the first detailed readings")
             else:
@@ -1517,7 +1504,7 @@ class ProtectionPage:
                 reason = str(svc_reading.get("reason") or "").strip()
                 msg = f"No services reported yet ({reason})." if reason else "No services reported yet. Could not query systemd."
             elif not daemon_up:
-                msg = "No services reported yet. The background service is not running."
+                msg = "No services reported yet"
             else:
                 msg = "No services reported yet"
             empty_sig = ("empty", msg)
@@ -1638,6 +1625,9 @@ class WorkloadsPage:
         self._on_signal = on_signal
         self._confirm_kill = confirm_kill or self._ask_before_kill
         self._proc_names: dict[int, str] = {}
+        self._active_actions: set[tuple[str, Any]] = set()
+        self._action_buttons: dict[tuple[str, Any], list[tuple[Gtk.Button, str]]] = {}
+        self._refusals: dict[str, str | None] = {}
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
@@ -1723,13 +1713,57 @@ class WorkloadsPage:
         parent = self.root.get_root()
         dialog.choose(parent if isinstance(parent, Gtk.Window) else None, None, answered)
 
+    def _run_guarded_action(
+        self,
+        key: tuple[str, Any],
+        action_fn: Callable[[], tuple[bool, str]],
+        label: str,
+    ) -> None:
+        if key in self._active_actions:
+            return
+        self._active_actions.add(key)
+        for btn, _ in self._action_buttons.get(key, ()):
+            btn.set_sensitive(False)
+
+        caller_tid = threading.get_ident()
+        done_sync = False
+
+        def wrapped() -> tuple[bool, str]:
+            nonlocal done_sync
+            try:
+                return action_fn()
+            finally:
+                if threading.get_ident() == caller_tid:
+                    done_sync = True
+                else:
+                    GLib.idle_add(self._finish_action, key)
+
+        self._run_action(wrapped, label)
+        if done_sync:
+            self._finish_action(key)
+
+    def _finish_action(self, key: tuple[str, Any]) -> bool:
+        self._active_actions.discard(key)
+        for btn, refusal_key in self._action_buttons.get(key, ()):
+            if not self._refusals.get(refusal_key):
+                btn.set_sensitive(True)
+        return False
+
     def _kill(self, pid: int, name: str) -> None:
         def proceed() -> None:
             # The list keeps refreshing behind the dialog and the kernel can reuse a PID
             if self._proc_names.get(pid) != name:
-                self._run_action(lambda: (False, f"PID {pid} already ended; nothing was killed"), f"Checking PID {pid}...")
+                self._run_guarded_action(
+                    ("signal", pid),
+                    lambda: (False, f"PID {pid} already ended; nothing was killed"),
+                    f"Checking PID {pid}...",
+                )
                 return
-            self._run_action(lambda: self._on_signal(pid, True), f"Killing PID {pid}...")
+            self._run_guarded_action(
+                ("signal", pid),
+                lambda: self._on_signal(pid, True),
+                f"Killing PID {pid}...",
+            )
 
         self._confirm_kill(pid, name, proceed)
 
@@ -1743,9 +1777,9 @@ class WorkloadsPage:
         self.notice.set_visible(bool(signal_why or unload_why))
 
     @staticmethod
-    def _apply_refusal(button: Gtk.Button, reason: str | None) -> None:
+    def _apply_refusal(button: Gtk.Button, reason: str | None, *, busy: bool = False) -> None:
         button.set_valign(Gtk.Align.CENTER)
-        button.set_sensitive(not reason)
+        button.set_sensitive((not reason) and (not busy))
         if reason:
             # Set here, not only in CSS, because a user's lsg.css replaces the bundled theme
             button.remove_css_class("lsg-btn-danger")
@@ -1766,6 +1800,8 @@ class WorkloadsPage:
         total_vram: float,
         refusals: dict[str, str | None],
     ) -> None:
+        for key in [k for k in self._action_buttons if k[0] == "unload"]:
+            del self._action_buttons[key]
         clear_box(self.ollama_box)
         if not models:
             _set_section_count(self.ollama_count, None)
@@ -1793,10 +1829,15 @@ class WorkloadsPage:
             vram_lbl.add_css_class("lsg-num")
             vram_lbl.set_valign(Gtk.Align.CENTER)
 
+            key = ("unload", mname)
             btn = Gtk.Button(label="Unload")
             btn.add_css_class("lsg-btn-danger")
-            btn.connect("clicked", lambda _, mn=mname: self._run_action(lambda: self._on_unload(mn), f"Unloading {mn}..."))
-            self._apply_refusal(btn, refusals.get("unload"))
+            btn.connect(
+                "clicked",
+                lambda _, mn=mname, k=key: self._run_guarded_action(k, lambda: self._on_unload(mn), f"Unloading {mn}..."),
+            )
+            self._action_buttons.setdefault(key, []).append((btn, "unload"))
+            self._apply_refusal(btn, refusals.get("unload"), busy=(key in self._active_actions))
 
             top.append(name_lbl)
             top.append(vram_lbl)
@@ -1817,6 +1858,8 @@ class WorkloadsPage:
         classify_fn: Callable[[int, str, str], dict[str, Any]],
         daemon_up: bool,
     ) -> None:
+        for key in [k for k in self._action_buttons if k[0] == "signal"]:
+            del self._action_buttons[key]
         clear_box(self.gpu_box)
         if not procs:
             _set_section_count(self.gpu_count, None)
@@ -1828,7 +1871,7 @@ class WorkloadsPage:
                 msg = f"Could not read GPU processes ({reason})" if reason else "Could not read GPU processes"
                 self.gpu_box.append(_muted_note(msg, tooltip=reason or None))
             elif not daemon_up and gpu_proc_r is None:
-                self.gpu_box.append(_muted_note("No GPU process readings yet. The background service is not running."))
+                self.gpu_box.append(_muted_note("No GPU process readings yet"))
             else:
                 self.gpu_box.append(_muted_note("Nothing is using the GPU"))
             return
@@ -1878,14 +1921,22 @@ class WorkloadsPage:
                 prot.set_tooltip_text(self._PROTECTED_TOOLTIP)
                 top.append(prot)
             else:
+                sig_key = ("signal", pid)
                 b_stop = Gtk.Button(label="Stop")
                 b_stop.add_css_class("lsg-btn")
-                b_stop.connect("clicked", lambda _, pid=pid: self._run_action(lambda: self._on_signal(pid, False), f"Stopping PID {pid}..."))
+                b_stop.connect(
+                    "clicked",
+                    lambda _, pid=pid, k=sig_key: self._run_guarded_action(
+                        k, lambda: self._on_signal(pid, False), f"Stopping PID {pid}..."
+                    ),
+                )
                 b_kill = Gtk.Button(label="Kill")
                 b_kill.add_css_class("lsg-btn-danger")
                 b_kill.connect("clicked", lambda _, pid=pid, name=pname: self._kill(pid, name))
+                busy = sig_key in self._active_actions
                 for btn in (b_stop, b_kill):
-                    self._apply_refusal(btn, refusals.get("signal"))
+                    self._action_buttons.setdefault(sig_key, []).append((btn, "signal"))
+                    self._apply_refusal(btn, refusals.get("signal"), busy=busy)
                 # One group, so a narrow row never splits Kill from Stop
                 actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
                 actions.append(b_stop)
@@ -1986,6 +2037,7 @@ class WorkloadsPage:
         vms = workloads.get("vms", {})
         total_vram = reading_num(readings, "gpu.vram_total_mib") or 6144.0
         refusals = data.get("action_refusals") or {}
+        self._refusals = dict(refusals)
         self._proc_names = {int(p["pid"]): str(p["name"]) for p in procs}
 
         gpu_asleep = not procs and self._gpu_is_asleep(readings)
@@ -2272,6 +2324,7 @@ class EventsPage:
         btn_exp.set_valign(Gtk.Align.CENTER)
         btn_exp.set_tooltip_text("Save a diagnostic report to ~/lsg-diagnostic-report.json")
         btn_exp.connect("clicked", lambda *_: on_export())
+        self.btn_export = btn_exp
         sec.header.append(btn_exp)
 
         self.col_hdr = EventRow(spacing=12, row_spacing=4)

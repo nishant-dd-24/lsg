@@ -1246,7 +1246,6 @@ ov.update(healthy_data, cfg)
 assert visible_pills(ov.root) == []
 assert ov.hero_title.get_text() == 'Everything is within limits'
 assert ov.hero_dot.has_css_class('lsg-dot-ok')
-assert not ov.hero_offline_sub.get_visible()
 assert ov.hero_sub.get_text() == 'Actions are blocked by observe-only mode'
 assert not ov.hero_sysrq_warn.get_visible()
 assert not ov.hero_disk_warn.get_visible()
@@ -1286,7 +1285,6 @@ paused_data['paused'] = True
 ov.update(paused_data, cfg)
 assert ov.hero_title.get_text() == 'Monitoring is paused'
 assert ov.hero_dot.has_css_class('lsg-dot-warn')
-assert not ov.hero_offline_sub.get_visible()
 
 # Service not running & empty readings
 empty_data = {
@@ -1295,8 +1293,8 @@ empty_data = {
 }
 ov.update(empty_data, cfg)
 assert visible_pills(ov.root) == []
-assert ov.hero_title.get_text() == 'The background service is not running'
-assert ov.hero_offline_sub.get_visible() and 'last saved' in ov.hero_offline_sub.get_text()
+assert ov.hero_title.get_text() == 'Monitoring is offline'
+assert not any('not running' in t or 'last saved' in t for t in visible_texts(ov.root))
 assert not ov.hero_sysrq_warn.get_visible()
 assert not ov.hero_disk_warn.get_visible()
 assert ov.cpu_val.get_text() == '—' and ov.cpu_val.has_css_class('lsg-status-unavailable')
@@ -1521,8 +1519,7 @@ assert hw.chart_mem._empty_text == 'No readings yet'
 
 hw.update({'daemon_up': False, 'readings': {}, 'deep': None, 'series': {}}, cfg)
 empty_fs_text = visible_texts(hw.fs_box)[0]
-assert 'No disks reported yet' in empty_fs_text
-assert 'not running' in empty_fs_text
+assert empty_fs_text == 'No disks reported yet'
 """)
 
 
@@ -1573,9 +1570,9 @@ assert not hw.cstate_bar.get_visible()
 hw.update({'daemon_up': False, 'readings': {}, 'deep': None, 'series': {}}, cfg)
 offline_texts = visible_texts(hw.root)
 assert not any('tier' in t.lower() for t in offline_texts)
-assert any('not running' in t for t in visible_texts(hw.cores_box))
-assert any('not running' in t for t in visible_texts(hw.cpus_box))
-assert 'not running' in hw.cstate_empty_lbl.get_text()
+assert visible_texts(hw.cores_box) == ['No core temperatures yet']
+assert visible_texts(hw.cpus_box) == ['No CPU readings yet']
+assert hw.cstate_empty_lbl.get_text() == 'No idle-state readings yet'
 
 # No per-core sensors reported while service is running
 hw.update({'daemon_up': True, 'readings': {}, 'deep': {'cores': [], 'cpus': []}, 'series': {}}, cfg)
@@ -1861,8 +1858,7 @@ assert visible_pills(pr.root) == []
 
 pr.update({'daemon_up': False, 'audit': {}, 'readings': {}})
 assert not pr.svc_count.get_visible()
-offline_svc = visible_texts(pr.svc_box)[0]
-assert 'No services reported yet' in offline_svc and 'not running' in offline_svc
+assert visible_texts(pr.svc_box) == ['No services reported yet']
 assert visible_pills(pr.root) == []
 
 pr.update({'daemon_up': True, 'audit': {'sysrq': {'value': None, 'error': 'denied'}}, 'readings': {'services.summary': {'status': 'ERROR', 'value': {}, 'reason': 'systemctl failed'}}})
@@ -1918,7 +1914,8 @@ for heading in ('Loaded AI models (Ollama)', 'Programs using the GPU', 'Containe
 assert 'Containers & virtual machines' not in texts
 assert 'Open Settings' in [w.get_label() for w in walk(wk.notice) if isinstance(w, Gtk.Button)]
 assert 'No models are loaded' in texts
-assert 'No GPU process readings yet. The background service is not running.' in texts
+assert 'No GPU process readings yet' in texts
+assert not any('background service is not running' in t.lower() for t in texts)
 assert 'Docker is not running' in texts
 assert 'libvirt is not running' in texts
 assert not any('·' in t for t in texts)
@@ -2908,5 +2905,303 @@ assert ptxt.startswith('Settings file: ') and ', Custom theme: ' in ptxt and ' �
 
 win.set_child(None)
 win.destroy()
+""")
+
+
+def test_navigation_icons_distinct_and_in_adwaita_symbolic():
+    from pathlib import Path
+    from lsg.ui.dashboard import NAV_ITEMS
+
+    assert len(NAV_ITEMS) == 8
+    icons = [icon for _, _, icon in NAV_ITEMS]
+    assert len(set(icons)) == 8, icons
+
+    by_key = {key: icon for key, _, icon in NAV_ITEMS}
+    assert by_key["overview"] != by_key["hardware"]
+
+    adwaita_dir = Path("/usr/share/icons/Adwaita/symbolic")
+    if adwaita_dir.is_dir():
+        svgs = {}
+        for key, _title, icon in NAV_ITEMS:
+            matches = list(adwaita_dir.rglob(f"{icon}.svg"))
+            assert matches, f"Missing Adwaita symbolic icon for {key}: {icon}"
+            svgs[key] = matches[0].read_bytes()
+        assert svgs["overview"] != svgs["hardware"], "Overview and Hardware icons must not look the same"
+        assert len(set(svgs.values())) == 8
+
+
+def test_dashboard_brand_status_offline_notices_and_action_errors():
+    run_gtk("""
+import re
+import threading
+import time
+from unittest.mock import patch
+gi.require_version('GLib', '2.0')
+from gi.repository import Gio, GLib
+from lsg import __version__
+from lsg.common.runner import CommandResult
+from lsg.ui.dashboard import NAV_ITEMS, LsgDashboardApp
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def pump(rounds=10):
+    ctx = GLib.MainContext.default()
+    for _ in range(rounds):
+        while ctx.pending():
+            ctx.iteration(False)
+
+with (
+    patch('lsg.ui.dashboard.query_daemon', return_value=None),
+    patch('lsg.ui.inspector.query_daemon', return_value=None),
+    patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+):
+    app = LsgDashboardApp()
+    app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    results = {}
+
+    def _run():
+        assert app.win.get_title() == 'Linux System Guard'
+
+        # Brand subtitle is version only; sidebar hint follows observe-only state without monospace
+        brand = next(w for w in walk(app.win) if w.has_css_class('lsg-brand'))
+        brand_sub = next(w for w in walk(brand) if isinstance(w, Gtk.Label) and w.has_css_class('lsg-brand-sub'))
+        assert brand_sub.get_text() == f'v{__version__}'
+        assert 'NOCTURNE' not in brand_sub.get_text()
+        assert app.guard_hint.get_text() == 'Actions blocked (observe-only)'
+        assert not app.guard_hint.has_css_class('lsg-mono-muted')
+
+        # Rail buttons have tooltips and accessible names
+        assert set(app._rail_buttons) == {k for k, _, _ in NAV_ITEMS}
+        for key, title, _ in NAV_ITEMS:
+            rb = app._rail_buttons[key]
+            assert rb.get_tooltip_text() == title
+            assert Gtk.test_accessible_has_property(rb, Gtk.AccessibleProperty.LABEL)
+
+        # Notices container sits directly above the stack in the main column
+        right = app.stack.get_parent()
+        assert app.notices_box.get_parent() is right
+        assert app.notices_box.get_next_sibling() is app.stack
+        assert not app.notices_box.get_visible()
+        assert 'daemon' not in app.status_bar.get_text().lower()
+        assert '·' not in app.status_bar.get_text()
+
+        base_data = {
+            'daemon_up': True, 'paused': False, 'tier': 1, 'scopes': [],
+            'boot_id': 'b1', 'procmon_connected': True,
+            'readings': {}, 'deep': None, 'series': {}, 'events': [],
+            'gpu_wake_events': [], 'recovery': None, 'audit': {},
+            'workloads': {'ollama_models': [], 'docker': {'available': False}, 'vms': {'available': False}},
+            'action_refusals': {'signal': None, 'unload': None},
+        }
+
+        # Live status bar + Pause tooltip
+        app._render_all(base_data)
+        assert re.fullmatch(r'Live, updated \\d{2}:\\d{2}:\\d{2}', app.status_bar.get_text()), app.status_bar.get_text()
+        assert '·' not in app.status_bar.get_text() and __version__ not in app.status_bar.get_text()
+        assert app.guard_hint.get_text() == 'Actions allowed'
+        assert app.btn_pause.get_label() == 'Pause' and app.btn_pause.get_sensitive()
+        assert 'pause' in (app.btn_pause.get_tooltip_text() or '').lower()
+        assert not app.offline_notice.get_visible() and not app.notices_box.get_visible()
+
+        # Paused status bar + Resume tooltip
+        app._render_all({**base_data, 'paused': True})
+        assert app.status_bar.get_text() == 'Paused'
+        assert app.btn_pause.get_label() == 'Resume' and app.btn_pause.get_sensitive()
+        assert 'resume' in (app.btn_pause.get_tooltip_text() or '').lower()
+        assert not app.offline_notice.get_visible()
+
+        # Offline notice appears, announces once, has selectable command + Copy command, and disappears online
+        announcements = []
+        with patch.object(Gtk.Accessible, 'announce', side_effect=lambda w, m, p: announcements.append((w, m, p))):
+            app._render_all({**base_data, 'daemon_up': False, 'action_refusals': {'signal': 'Observe-Only', 'unload': 'Observe-Only'}})
+        assert app.status_bar.get_text() == 'Background service not running, showing saved readings'
+        assert app.guard_hint.get_text() == 'Actions blocked (observe-only)'
+        assert app.notices_box.get_visible() and app.offline_notice.get_visible()
+        assert len(announcements) == 1 and announcements[0][0] is app.offline_notice
+        off_texts = visible_texts(app.offline_notice)
+        assert 'The background service is not running' in off_texts
+        assert 'You are seeing the last saved readings.' in off_texts
+        assert 'systemctl --user start lsg.service' in off_texts
+        assert app.offline_cmd.get_selectable() is True
+        assert app.btn_copy_start_cmd.get_label() == 'Copy command'
+        assert app.win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+
+        # Offline Inspector history does not double the offline banner
+        app.page_inspector.set_mode('history', notify=False, load_history=False)
+        app.page_inspector.update({'daemon_up': False, 'procmon_connected': False, 'boot_id': 'b1', 'deep': None, 'events': []})
+        assert not app.page_inspector.procmon_banner.get_visible()
+
+        # Copy command writes to clipboard without starting the service
+        copied = []
+        cb = app.btn_copy_start_cmd.get_clipboard()
+        with patch.object(cb, 'set', side_effect=lambda val: copied.append(val)):
+            app.btn_copy_start_cmd.emit('clicked')
+        assert copied == ['systemctl --user start lsg.service']
+        assert 'Copied' in app.status_bar.get_text()
+
+        # Re-rendering offline does not repeat screen reader announcement
+        with patch.object(Gtk.Accessible, 'announce', side_effect=lambda w, m, p: announcements.append((w, m, p))):
+            app._render_all({**base_data, 'daemon_up': False})
+        assert len(announcements) == 1
+
+        # Coming back online hides offline notice
+        app._toast_until = 0.0
+        app._render_all(base_data)
+        assert not app.offline_notice.get_visible() and not app.notices_box.get_visible()
+        assert app.status_bar.get_text().startswith('Live, updated ')
+
+        # Failed action notice stays across refreshes, announces, and is dismissed or cleared by success
+        with patch.object(Gtk.Accessible, 'announce', side_effect=lambda w, m, p: announcements.append((w, m, p))):
+            app._after_action(False, 'Observe-Only Mode is on (turn it off in Settings to allow actions)', 'Stopping PID 4242...')
+        assert app.error_notice.get_visible() and app.notices_box.get_visible()
+        assert app.error_title.get_text() == 'Could not stop PID 4242'
+        assert 'Settings' in app.error_body.get_text()
+        assert app.btn_dismiss_error.get_label() == 'Dismiss'
+        assert len(announcements) == 2 and announcements[1][0] is app.error_notice
+        assert app.win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+
+        # Refresh does NOT clear a failed action notice
+        app._render_all(base_data)
+        assert app.error_notice.get_visible() and app.notices_box.get_visible()
+
+        # Clicking Dismiss hides the notice
+        app.btn_dismiss_error.emit('clicked')
+        assert not app.error_notice.get_visible() and not app.notices_box.get_visible()
+
+        # Another action failure is cleared by a subsequent successful action
+        app._after_action(False, 'Export failed: permission denied', 'Exporting diagnostic report...')
+        assert app.error_notice.get_visible()
+        app._after_action(True, 'Monitoring paused', 'Pausing monitoring...')
+        assert not app.error_notice.get_visible() and not app.notices_box.get_visible()
+        assert app.status_bar.get_text() == 'Monitoring paused'
+
+        # Refresh failure shows once in plain words, stays dismissed for same failure, clears on success
+        app._toast_until = 0.0
+        with patch.object(Gtk.Accessible, 'announce', side_effect=lambda w, m, p: announcements.append((w, m, p))):
+            app._render_error('database is locked')
+            app._render_error('database is locked')
+        assert app.error_notice.get_visible()
+        assert app.error_title.get_text() == 'Could not refresh readings'
+        assert 'database' in app.error_body.get_text().lower() and 'Refresh' in app.error_body.get_text()
+        assert app.status_bar.get_text() == 'Could not refresh readings'
+        assert len(announcements) == 3
+
+        app.btn_dismiss_error.emit('clicked')
+        assert not app.error_notice.get_visible()
+        app._render_error('database is locked')
+        assert not app.error_notice.get_visible()
+
+        app._render_all(base_data)
+        app._render_error('database is locked')
+        assert app.error_notice.get_visible()
+        app._render_all(base_data)
+        assert not app.error_notice.get_visible()
+
+        # Guard for GTK 4.10 without Gtk.Accessible.announce
+        with patch.object(Gtk.Accessible, 'announce', None):
+            delattr(Gtk.Accessible, 'announce')
+            try:
+                app._render_all({**base_data, 'daemon_up': False})
+                app._after_action(False, 'boom', 'Exporting diagnostic report...')
+            finally:
+                pass
+        assert app.offline_notice.get_visible() and app.error_notice.get_visible()
+        app.btn_dismiss_error.emit('clicked')
+        app._render_all(base_data)
+
+        # Action button cannot be clicked twice while its action thread is running
+        gate = threading.Event()
+        entered = threading.Event()
+        pause_calls = []
+        def slow_query(cmd, extra=None, timeout=2.0):
+            pause_calls.append(cmd)
+            if cmd == 'status':
+                return {'ok': True, 'paused': False}
+            entered.set()
+            gate.wait(timeout=2.0)
+            return {'ok': True}
+
+        with patch('lsg.ui.dashboard.query_daemon', side_effect=slow_query):
+            app.on_toggle_pause()
+            assert entered.wait(timeout=2.0)
+            assert not app.btn_pause.get_sensitive()
+            app.on_toggle_pause()  # second click while busy is ignored
+            gate.set()
+            deadline = time.monotonic() + 2.0
+            while app._pause_busy and time.monotonic() < deadline:
+                pump(4)
+                time.sleep(0.01)
+        assert pause_calls == ['status', 'pause']
+        assert app.btn_pause.get_sensitive()
+        assert app.status_bar.get_text() == 'Monitoring paused'
+
+        # Export button cannot be clicked twice while exporting
+        ex_gate = threading.Event()
+        ex_entered = threading.Event()
+        ex_calls = []
+        def slow_export(cmd, timeout=10.0):
+            ex_calls.append(cmd)
+            ex_entered.set()
+            ex_gate.wait(timeout=2.0)
+            return CommandResult(tuple(cmd), 0, '', '', False, 10)
+
+        with patch('lsg.ui.dashboard.run_command', side_effect=slow_export):
+            app.page_events.btn_export.emit('clicked')
+            assert ex_entered.wait(timeout=2.0)
+            assert not app.page_events.btn_export.get_sensitive()
+            app.page_events.btn_export.emit('clicked')
+            ex_gate.set()
+            deadline = time.monotonic() + 2.0
+            while app._export_busy and time.monotonic() < deadline:
+                pump(4)
+                time.sleep(0.01)
+        assert len(ex_calls) == 1
+        assert app.page_events.btn_export.get_sensitive()
+
+        # Workloads Stop/Unload buttons cannot be clicked twice while their action thread runs
+        wk_gate = threading.Event()
+        wk_entered = threading.Event()
+        wk_calls = []
+        app.page_workloads._on_signal = lambda pid, force: (
+            wk_calls.append(('signal', pid, force)),
+            wk_entered.set(),
+            wk_gate.wait(timeout=2.0),
+            (True, f'Sent SIGTERM to PID {pid}'),
+        )[-1]
+        app.page_workloads.update({
+            **base_data,
+            'readings': {'gpu.processes': {'status': 'OK', 'value': [{'pid': 4121, 'name': 'ollama', 'type': 'C', 'mib': 1024}]}},
+            'workloads': {'ollama_models': [], 'docker': {'available': False}, 'vms': {'available': False}},
+        }, lambda *_: {'tag': 'LLM', 'protected': False})
+        stop_btn = next(w for w in walk(app.page_workloads.gpu_box) if isinstance(w, Gtk.Button) and w.get_label() == 'Stop')
+        kill_btn = next(w for w in walk(app.page_workloads.gpu_box) if isinstance(w, Gtk.Button) and w.get_label() == 'Kill')
+        stop_btn.emit('clicked')
+        assert wk_entered.wait(timeout=2.0)
+        assert not stop_btn.get_sensitive() and not kill_btn.get_sensitive()
+        stop_btn.emit('clicked')
+        wk_gate.set()
+        deadline = time.monotonic() + 2.0
+        while app.page_workloads._active_actions and time.monotonic() < deadline:
+            pump(4)
+            time.sleep(0.01)
+        assert wk_calls == [('signal', 4121, False)]
+        assert stop_btn.get_sensitive() and kill_btn.get_sensitive()
+
+        results['ok'] = True
+        app.win.close()
+        app.quit()
+        return False
+
+    GLib.timeout_add(40, _run)
+    assert app.run([]) == 0
+    assert results.get('ok') is True
 """)
 

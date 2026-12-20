@@ -143,9 +143,9 @@ headerbar.lsg-header {
 
 .lsg-brand-sub {
     color: @lsg_text_muted;
-    font-size: 0.77rem;
+    font-size: 0.85rem;
     font-weight: 600;
-    letter-spacing: 0.8px;
+    font-variant-numeric: tabular-nums;
 }
 
 button.lsg-nav-btn {
@@ -575,10 +575,17 @@ button.lsg-proc-row.active {
     font-weight: 600;
 }
 
-/* Inspector History Notices & Rows */
+/* Notices & Rows */
 .lsg-banner-info {
     background-color: @lsg_notice_bg;
     border: 1px solid @lsg_warn_border;
+    border-radius: 10px;
+    padding: 9px 12px;
+}
+
+.lsg-banner-crit {
+    background-color: @lsg_crit_bg;
+    border: 1px solid @lsg_crit_border;
     border-radius: 10px;
     padding: 9px 12px;
 }

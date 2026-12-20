@@ -1125,23 +1125,16 @@ class InspectorPage:
         self._render_process_table()
 
     def _update_procmon_banner(self, daemon_up: bool) -> None:
-        if self._procmon_connected:
+        if self._procmon_connected or not daemon_up:
             self.procmon_banner.set_visible(False)
             return
         self.procmon_banner.set_visible(True)
-        if daemon_up:
-            self.procmon_banner_title.set_text("Process recorder is not running")
-            self.procmon_banner_lbl.set_text(
-                "New processes are not being recorded, though saved history is still available. "
-                "In the project directory, install and start the recorder service:"
-            )
-            self.procmon_banner_cmd.set_visible(True)
-        else:
-            self.procmon_banner_title.set_text("Background service is not running")
-            self.procmon_banner_lbl.set_text(
-                "New processes are not being recorded and saved history cannot be queried while the background service is stopped."
-            )
-            self.procmon_banner_cmd.set_visible(False)
+        self.procmon_banner_title.set_text("Process recorder is not running")
+        self.procmon_banner_lbl.set_text(
+            "New processes are not being recorded, though saved history is still available. "
+            "In the project directory, install and start the recorder service:"
+        )
+        self.procmon_banner_cmd.set_visible(True)
 
     # ------------------------------------------------------------------
     # History (90d) On-Demand Queries & Rendering
@@ -1827,7 +1820,7 @@ class InspectorPage:
         elif isinstance(deep, dict) and "runnable_top" in deep:
             self.lbl_runnable_top.set_text("No user threads waiting for a CPU in this sample")
         elif not daemon_up:
-            self.lbl_runnable_top.set_text("No queue readings yet. The background service is not running.")
+            self.lbl_runnable_top.set_text("No queue readings yet")
         else:
             self.lbl_runnable_top.set_text("Waiting for the first detailed readings")
 
@@ -1873,7 +1866,7 @@ class InspectorPage:
             msg = (
                 "The GPU has stayed asleep"
                 if daemon_up
-                else "No GPU wake-ups recorded yet. The background service is not running."
+                else "No GPU wake-ups recorded yet"
             )
             lbl = Gtk.Label(label=msg)
             lbl.add_css_class("lsg-muted")
@@ -2000,7 +1993,7 @@ class InspectorPage:
             if self._processes:
                 empty_msg = "No processes match your search"
             elif not self._daemon_up:
-                empty_msg = "No process list yet. The background service is not running."
+                empty_msg = "No process list yet"
             elif not self._has_deep:
                 empty_msg = "Waiting for the first detailed readings"
             else:
