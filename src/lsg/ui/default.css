@@ -20,7 +20,7 @@ button.lsg-hist-row:focus-visible {
 }
 
 dropdown popover listview > row:focus-visible {
-    outline-offset: 1px;
+    outline-offset: -2px;
 }
 
 entry > text:focus-visible,
@@ -566,14 +566,7 @@ button.lsg-proc-row.active {
     font-weight: 600;
 }
 
-.lsg-drawer-section {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 8px;
-    padding: 9px 11px;
-}
-
-/* Inspector History (90d) Notices & Lifecycle Drawer */
+/* Inspector History Notices & Rows */
 .lsg-banner-info {
     background-color: @lsg_notice_bg;
     border: 1px solid @lsg_warn_border;
@@ -593,8 +586,8 @@ dropdown.lsg-dropdown > button {
 }
 
 dropdown.lsg-dropdown > button {
-    font-family: monospace;
-    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.92rem;
 }
 
 dropdown > button:hover,
@@ -609,19 +602,40 @@ dropdown.lsg-dropdown > button:checked {
     background-color: @lsg_raised;
 }
 
+dropdown popover,
+dropdown popover > arrow,
 dropdown popover > contents,
+dropdown popover scrolledwindow,
+dropdown popover listview,
+popover.menu > arrow,
 popover.menu > contents {
     background-color: @lsg_surface;
+    background-image: none;
     color: @lsg_text;
-    border: 1px solid @lsg_border;
-    border-radius: 10px;
 }
 
+dropdown popover > contents,
+popover.menu > contents {
+    border: 1px solid @lsg_border;
+    border-radius: 10px;
+    padding: 4px;
+}
+
+dropdown popover listview > row {
+    background-color: transparent;
+    background-image: none;
+    color: @lsg_text;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+
+dropdown popover listview > row:hover,
 dropdown popover listview > row.activatable:hover,
 listview > row.activatable:hover,
 modelbutton.flat:hover,
 modelbutton:hover {
     background-color: @lsg_raised_hover;
+    background-image: none;
     color: @lsg_text;
 }
 
@@ -636,23 +650,24 @@ flowbox > flowboxchild:selected,
 modelbutton.flat:selected,
 modelbutton:selected {
     background-color: @lsg_accent;
+    background-image: none;
     color: @lsg_text;
 }
 
 button.lsg-hist-row {
-    background-color: @lsg_surface;
+    background-color: transparent;
     background-image: none;
     color: @lsg_text;
-    border: 1px solid @lsg_border;
+    border: 1px solid transparent;
     border-radius: 8px;
-    padding: 7px 10px;
+    padding: 6px 8px;
     box-shadow: none;
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
 }
 
 button.lsg-hist-row:hover {
-    background-color: @lsg_raised;
-    border-color: @lsg_accent_dim;
+    background-color: @lsg_card;
+    border-color: @lsg_border;
 }
 
 button.lsg-hist-row.active {
@@ -660,23 +675,4 @@ button.lsg-hist-row.active {
     border-color: @lsg_accent_line;
     color: @lsg_text;
     font-weight: 600;
-}
-
-button.lsg-lineage-pill {
-    background-color: @lsg_card;
-    background-image: none;
-    color: @lsg_text;
-    border: 1px solid @lsg_border;
-    border-radius: 6px;
-    padding: 3px 10px;
-    font-family: monospace;
-    font-size: 0.85rem;
-    font-weight: 600;
-    box-shadow: none;
-    transition: background-color 120ms ease-out, border-color 120ms ease-out;
-}
-
-button.lsg-lineage-pill:hover {
-    background-color: @lsg_accent_bg;
-    border-color: @lsg_accent;
 }

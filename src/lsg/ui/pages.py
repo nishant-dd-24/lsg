@@ -28,6 +28,7 @@ from lsg.ui.widgets import (
     SegmentedControl,
     TelemetryRow,
     clear_box,
+    format_event_category,
     format_local_time,
     format_reading,
     format_uptime,
@@ -2017,26 +2018,6 @@ class WorkloadsPage:
         self._render_vms(vms)
 
 
-_EVENT_CATEGORIES = {
-    "gpu_wake": "GPU wake",
-    "gpu_sleep": "GPU sleep",
-    "daemon": "Service",
-    "threshold": "Limit",
-    "recovery": "Recovery",
-}
-
-
-def _format_event_category(raw: Any) -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return "—"
-    mapped = _EVENT_CATEGORIES.get(text.lower())
-    if mapped:
-        return mapped
-    words = " ".join(text.replace("_", " ").replace("-", " ").split())
-    return f"{words[0].upper()}{words[1:]}" if words else "—"
-
-
 def _format_previous_services(svcs: dict[str, Any]) -> str:
     def _rank(item: tuple[str, Any]) -> tuple[int, str, str]:
         name, raw = item
@@ -2377,7 +2358,7 @@ class EventsPage:
             sev_box.set_valign(Gtk.Align.CENTER)
             sev_box.append(make_severity_tag(sev))
 
-            cat_text = _format_event_category(ev.get("category"))
+            cat_text = format_event_category(ev.get("category"))
             cat_lbl = Gtk.Label(label=cat_text)
             cat_lbl.set_xalign(0.0)
             cat_lbl.set_valign(Gtk.Align.CENTER)

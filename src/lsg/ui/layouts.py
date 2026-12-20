@@ -431,6 +431,117 @@ class ProcessRow(Gtk.Box):
         self.set_layout_manager(_ProcessRowLayout(spacing, row_spacing, min_name_rem))
 
 
+class _HistoryRowLayout(Gtk.LayoutManager):
+    """Keep history header and rows on one line when wide, or stack in two or three lines."""
+
+    def __init__(self, spacing: int, row_spacing: int, min_name_rem: float) -> None:
+        super().__init__()
+        self._spacing = spacing
+        self._row_spacing = row_spacing
+        self._min_name_rem = min_name_rem
+
+    def _lines(
+        self,
+        widget: Gtk.Widget,
+        kids: list[Gtk.Widget],
+        available: int,
+    ) -> list[list[tuple[Gtk.Widget, int]]]:
+        sizes = [kid.measure(_H, -1) for kid in kids]
+        widths = [s[1] for s in sizes]
+        name_low = sizes[1][0]
+        fixed = widths[0] + widths[2] + widths[3] + widths[4] + widths[5] + 5 * self._spacing
+        min_name = max(name_low, round(self._min_name_rem * text_px(widget)))
+        if fixed + min_name <= available:
+            name_w = max(name_low, available - fixed)
+            return [[
+                (kids[0], widths[0]),
+                (kids[1], name_w),
+                (kids[2], widths[2]),
+                (kids[3], widths[3]),
+                (kids[4], widths[4]),
+                (kids[5], widths[5]),
+            ]]
+
+        name_w = max(name_low, available - widths[0] - self._spacing)
+        line1 = [(kids[0], widths[0]), (kids[1], name_w)]
+        line2_w = widths[2] + widths[3] + widths[4] + widths[5] + 3 * self._spacing
+        if line2_w <= available:
+            return [
+                line1,
+                [
+                    (kids[2], widths[2]),
+                    (kids[3], widths[3]),
+                    (kids[4], widths[4]),
+                    (kids[5], widths[5]),
+                ],
+            ]
+
+        return [
+            line1,
+            [
+                (kids[2], min(widths[2], available)),
+                (kids[3], min(widths[3], available)),
+                (kids[5], min(widths[5], available)),
+            ],
+            [(kids[4], min(widths[4], available))],
+        ]
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if len(kids) != 6:
+            return 0, 0, -1, -1
+        sizes = [k.measure(_H, -1) for k in kids]
+        nat_w = sum(s[1] for s in sizes) + self._spacing * 5
+        if orientation == _H:
+            line1_min = sizes[0][1] + sizes[1][0] + self._spacing
+            line2_min = sizes[2][1] + sizes[3][1] + sizes[5][1] + self._spacing * 2
+            line3_min = sizes[4][0]
+            return max(line1_min, line2_min, line3_min), nat_w, -1, -1
+
+        avail = for_size if for_size >= 0 else nat_w
+        lines = self._lines(widget, kids, avail)
+        gaps = self._row_spacing * (len(lines) - 1)
+        low = sum(max(k.measure(_V, w)[0] for k, w in line) for line in lines) + gaps
+        nat = sum(max(k.measure(_V, w)[1] for k, w in line) for line in lines) + gaps
+        return low, nat, -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        kids = _children(widget)
+        if len(kids) != 6:
+            return
+        lines = self._lines(widget, kids, width)
+        heights = [max(k.measure(_V, w)[1] for k, w in line) for line in lines]
+        y = 0
+        for idx, line in enumerate(lines):
+            row_h = max(heights[idx], height - y) if idx == len(lines) - 1 and len(lines) == 1 else heights[idx]
+            x = 0
+            if idx > 0:
+                indent = kids[0].measure(_H, -1)[1] + self._spacing
+                line_w = sum(w for _, w in line) + self._spacing * (len(line) - 1)
+                if indent + line_w <= width:
+                    x = indent
+            for kid, col_w in line:
+                _place(widget, kid, x, y, col_w, row_h)
+                x += col_w + self._spacing
+            y += row_h + self._row_spacing
+
+
+class HistoryRow(Gtk.Box):
+    """Six-column history row (PID, name, started, duration, result, peak memory) that wraps cleanly."""
+
+    def __init__(self, spacing: int = 10, row_spacing: int = 4, min_name_rem: float = 8.0) -> None:
+        super().__init__()
+        self.set_layout_manager(_HistoryRowLayout(spacing, row_spacing, min_name_rem))
+
+
+def apply_wrap_layout(widget: Gtk.Widget, spacing: int = 2) -> None:
+    """Attach a wrapping flow layout manager to a container widget."""
+    widget.set_layout_manager(_FlowLayout(spacing))
+
+
 class SidebarShell(Gtk.Box):
     """Window body that swaps the full sidebar for icons when the window is narrow."""
 

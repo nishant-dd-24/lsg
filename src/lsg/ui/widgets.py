@@ -12,7 +12,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
 from lsg.ui.charts import ease_out_cubic, stroke_series_style
-from lsg.ui.layouts import WrapRow, motion_allowed
+from lsg.ui.layouts import WrapRow, apply_wrap_layout, motion_allowed
 from lsg.ui.palette import rgb
 
 
@@ -86,12 +86,16 @@ class SegmentedControl(Gtk.Box):
         on_change: Callable[[str], None],
         *,
         accessible_name: str | None = None,
+        wrap: bool = False,
+        tooltips: dict[str, str] | None = None,
     ) -> None:
         super().__init__(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=2,
             accessible_role=Gtk.AccessibleRole.GROUP,
         )
+        if wrap:
+            apply_wrap_layout(self, 2)
         self.add_css_class("lsg-segmented")
         if accessible_name:
             self.update_property([Gtk.AccessibleProperty.LABEL], [accessible_name])
@@ -103,6 +107,8 @@ class SegmentedControl(Gtk.Box):
         for key, label in options:
             btn = Gtk.ToggleButton(label=label)
             btn.add_css_class("lsg-segment")
+            if tooltips and key in tooltips:
+                btn.set_tooltip_text(tooltips[key])
             if first is None:
                 first = btn
             else:
@@ -492,3 +498,24 @@ def format_uptime(sec: Any) -> str:
     if hours > 0:
         return f"{hours}h {mins}m"
     return f"{mins}m"
+
+
+_EVENT_CATEGORIES = {
+    "gpu_wake": "GPU wake",
+    "gpu_sleep": "GPU sleep",
+    "daemon": "Service",
+    "threshold": "Limit",
+    "recovery": "Recovery",
+}
+
+
+def format_event_category(raw: Any) -> str:
+    """Turn an internal event category slug into plain words."""
+    text = str(raw or "").strip()
+    if not text:
+        return "—"
+    mapped = _EVENT_CATEGORIES.get(text.lower())
+    if mapped:
+        return mapped
+    words = " ".join(text.replace("_", " ").replace("-", " ").split())
+    return f"{words[0].upper()}{words[1:]}" if words else "—"

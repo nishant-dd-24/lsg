@@ -13,12 +13,13 @@ from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
 from lsg.ui.charts import ChartSeries, MultiSeriesChart
-from lsg.ui.layouts import Columns, EventRow, ProcessRow, WrapRow, sync_stack_motion
+from lsg.ui.layouts import Columns, EventRow, HistoryRow, ProcessRow, WrapRow, sync_stack_motion
 from lsg.ui.widgets import (
     LegendItem,
     SegmentedControl,
     TelemetryRow,
     clear_box,
+    format_event_category,
     format_local_time,
     make_card,
     make_col_head,
@@ -29,7 +30,6 @@ from lsg.ui.widgets import (
     make_severity_tag,
     make_status_pill,
     set_reading,
-    update_status_pill,
 )
 
 SORT_OPTIONS = (
@@ -52,6 +52,24 @@ _PROC_STATES = {
 }
 
 TIME_FILTERS = ("1h", "24h", "7d", "30d", "90d")
+
+_TIME_FILTER_OPTIONS = (
+    ("1h", "Last hour"),
+    ("24h", "Last 24 hours"),
+    ("7d", "Last 7 days"),
+    ("30d", "Last 30 days"),
+    ("90d", "Last 90 days"),
+)
+
+_TIME_FILTER_TOOLTIPS = {
+    "1h": "Show processes active in the last hour",
+    "24h": "Show processes active in the last 24 hours",
+    "7d": "Show processes active in the last 7 days",
+    "30d": "Show processes active in the last 30 days",
+    "90d": "Show processes active in the last 90 days",
+}
+
+_CRASH_SIGNALS = frozenset({3, 4, 5, 6, 7, 8, 11, 31})
 
 
 def filter_and_sort_processes(
@@ -163,18 +181,24 @@ def format_proc_duration(started_at: str | None, ended_at: str | None) -> str:
 
 
 def exit_status_badge(exit_code: Any, ended_at: Any) -> tuple[str, str]:
-    """Return (text, semantic_status) for a process exit code."""
+    """Return (text, semantic_status) for a process exit code or running state."""
     if exit_code is None:
-        return ("RUN", "OK") if not ended_at else ("—", "UNAVAILABLE")
+        return ("Still running", "OK") if not ended_at else ("—", "UNAVAILABLE")
+    if isinstance(exit_code, bool):
+        return ("—", "UNAVAILABLE")
     try:
         code = int(exit_code)
     except (TypeError, ValueError):
         return ("—", "UNAVAILABLE")
+    if code < 0:
+        return ("—", "UNAVAILABLE")
     if code == 0:
-        return ("0", "OK")
-    if code >= 128:
-        return (str(code), "CRIT")
-    return (str(code), "WARN")
+        return ("Finished", "OK")
+    if code > 128:
+        sig = code - 128
+        verb = "Crashed" if sig in _CRASH_SIGNALS else "Killed"
+        return (f"{verb} (signal {sig})", "CRIT")
+    return (f"Failed (exit {code})", "WARN")
 
 
 def _fmt_kib(val: Any) -> str:
@@ -231,9 +255,9 @@ def _fmt_cpu_ms(user_ms: Any, sys_ms: Any) -> str:
     if user_ms is None and sys_ms is None:
         return "—"
     total_ms = int(user_ms or 0) + int(sys_ms or 0)
-    if total_ms < 100:
-        return f"{total_ms}ms"
-    return f"{total_ms / 1000.0:.2f}s"
+    if total_ms < 1000:
+        return f"{total_ms} ms"
+    return f"{total_ms / 1000.0:.1f} s"
 
 
 def _fmt_val(val: Any) -> str:
@@ -244,15 +268,50 @@ def _fmt_val(val: Any) -> str:
 
 def _format_boot_label(boot: dict[str, Any], current_boot_id: str | None) -> str:
     bid = str(boot.get("boot_id") or "")
-    tag = "[Current] " if current_boot_id and bid == current_boot_id else ""
+    is_current = bool(current_boot_id and bid == current_boot_id)
     short_id = bid[:12] if bid else "unknown"
     start_txt = format_local_time(str(boot.get("started_at") or ""))
     dur_txt = format_proc_duration(boot.get("started_at"), boot.get("ended_at"))
     clean = bool(boot.get("clean_shutdown", False))
-    state_txt = "Clean" if clean else ("Active" if not boot.get("ended_at") else "Unclean")
-    kernel = str(boot.get("kernel") or "?")
     pcount = int(boot.get("process_count") or 0)
-    return f"{tag}{short_id} · {start_txt} ({dur_txt}) · {state_txt} · {kernel} · {pcount} procs"
+    p_txt = "1 process" if pcount == 1 else f"{pcount} processes"
+
+    if not boot.get("ended_at"):
+        session_txt = f"{start_txt} (current, still running)" if is_current else f"{start_txt} (still running)"
+        state_txt = None
+    else:
+        session_txt = f"{start_txt} (current, {dur_txt})" if is_current else f"{start_txt} ({dur_txt})"
+        state_txt = "ended normally" if clean else "unclean shutdown"
+
+    parts = [session_txt]
+    if state_txt:
+        parts.append(state_txt)
+    parts.append(p_txt)
+    kernel = str(boot.get("kernel") or "").strip()
+    if kernel and kernel != "?":
+        parts.append(kernel)
+    parts.append(short_id)
+    return ", ".join(parts)
+
+
+def _format_history_error(resp: dict[str, Any] | None, subject: str) -> str:
+    if not resp:
+        return f"Could not load {subject} because the background service is not running or did not answer."
+    raw_err = str(resp.get("error") or "").strip()
+    if not raw_err:
+        return f"Could not load {subject}."
+    return f"Could not load {subject}: {raw_err}."
+
+
+def _lifetime_seconds(started_at: Any, ended_at: Any) -> float | None:
+    if not started_at or not ended_at:
+        return None
+    try:
+        dt_s = datetime.fromisoformat(str(started_at))
+        dt_e = datetime.fromisoformat(str(ended_at))
+    except ValueError:
+        return None
+    return max(0.0, (dt_e - dt_s).total_seconds())
 
 
 class InspectorPage:
@@ -305,11 +364,15 @@ class InspectorPage:
         self._hist_search: str = ""
         self._hist_search_debounce_id: int | None = None
         self._boot_choices: list[str | None] = [None]
+        self._boot_labels: list[str] = ["All boots (90 days)"]
+        self._boot_list_checks: dict[Any, tuple[Any, Gtk.Image]] = {}
+        self._boot_sessions_error: str | None = None
         self._updating_boots_ui: bool = False
         self._boots_seq: int = 0
         self._hist_seq: int = 0
         self._tl_seq: int = 0
         self._selected_hist_key: tuple[str, int, int] | None = None
+        self._last_hist_target: tuple[str, int, int | None] | None = None
         self._hist_row_buttons: dict[tuple[str, int, int], Gtk.Button] = {}
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -619,7 +682,7 @@ class InspectorPage:
         return box
 
     @staticmethod
-    def _make_live_detail_group(title: str, tooltip: str) -> Gtk.Box:
+    def _make_detail_group(title: str, tooltip: str) -> Gtk.Box:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_tooltip_text(tooltip)
         tl = Gtk.Label(label=title)
@@ -630,219 +693,418 @@ class InspectorPage:
         box.append(tl)
         return box
 
-    def _build_history_view(self) -> Gtk.Box:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    _make_live_detail_group = _make_detail_group
 
-        # 1. procmon Status Banner
+    def _setup_boot_dropdown_factories(self) -> None:
+        btn_factory = Gtk.SignalListItemFactory()
+
+        def _btn_setup(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+            lbl = Gtk.Label(xalign=0.0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(36)
+            list_item.set_child(lbl)
+
+        def _btn_bind(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+            lbl = list_item.get_child()
+            obj = list_item.get_item()
+            if isinstance(lbl, Gtk.Label):
+                lbl.set_text(obj.get_string() if obj is not None else "")
+
+        btn_factory.connect("setup", _btn_setup)
+        btn_factory.connect("bind", _btn_bind)
+        self.boot_dropdown.set_factory(btn_factory)
+
+        list_factory = Gtk.SignalListItemFactory()
+
+        def _list_setup(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(xalign=0.0)
+            lbl.set_hexpand(True)
+            lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl.set_max_width_chars(64)
+            chk = Gtk.Image.new_from_icon_name("object-select-symbolic")
+            chk.set_valign(Gtk.Align.CENTER)
+            row.append(lbl)
+            row.append(chk)
+            list_item.set_child(row)
+
+        def _list_bind(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+            row = list_item.get_child()
+            obj = list_item.get_item()
+            if not isinstance(row, Gtk.Box):
+                return
+            lbl = row.get_first_child()
+            chk = lbl.get_next_sibling() if lbl is not None else None
+            if isinstance(lbl, Gtk.Label):
+                lbl.set_text(obj.get_string() if obj is not None else "")
+            if isinstance(chk, Gtk.Image):
+                chk.set_opacity(1.0 if self.boot_dropdown.get_selected_item() is obj else 0.0)
+                self._boot_list_checks[list_item] = (obj, chk)
+
+        def _list_unbind(_f: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
+            self._boot_list_checks.pop(list_item, None)
+
+        list_factory.connect("setup", _list_setup)
+        list_factory.connect("bind", _list_bind)
+        list_factory.connect("unbind", _list_unbind)
+        self.boot_dropdown.set_list_factory(list_factory)
+        self.boot_dropdown.connect("notify::selected-item", lambda *_: self._sync_boot_dropdown_checks())
+
+    def _sync_boot_dropdown_checks(self) -> None:
+        selected = self.boot_dropdown.get_selected_item()
+        for obj, chk in list(self._boot_list_checks.values()):
+            chk.set_opacity(1.0 if obj is selected else 0.0)
+        idx = int(self.boot_dropdown.get_selected())
+        if 0 <= idx < len(self._boot_labels):
+            self.boot_dropdown.set_tooltip_text(self._boot_labels[idx])
+
+    def _build_history_view(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+
+        # 1. Process recorder notice
         self.procmon_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.procmon_banner.add_css_class("lsg-banner-info")
-        self.procmon_banner.append(make_dot("WARN"))
+        banner_dot = make_dot("WARN")
+        banner_dot.set_valign(Gtk.Align.START)
+        banner_dot.set_margin_top(4)
+        self.procmon_banner.append(banner_dot)
+
+        banner_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        banner_txt.set_hexpand(True)
+        self.procmon_banner_title = Gtk.Label(label="Process recorder is not running")
+        self.procmon_banner_title.add_css_class("lsg-card-title")
+        self.procmon_banner_title.set_xalign(0.0)
+        self.procmon_banner_title.set_wrap(True)
+        self.procmon_banner_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+
         self.procmon_banner_lbl = Gtk.Label(
-            label=(
-                "Real-time boot-to-shutdown capture requires lsg-procmon.service "
-                "(sudo make install-procmon). Previously recorded history remains browsable."
-            )
+            label="New processes are not being recorded, though saved history is still available. To install and start it:"
         )
         self.procmon_banner_lbl.add_css_class("lsg-muted")
         self.procmon_banner_lbl.set_xalign(0.0)
-        self.procmon_banner_lbl.set_hexpand(True)
         self.procmon_banner_lbl.set_wrap(True)
-        self.procmon_banner_pill = make_status_pill("procmon offline", "WARN")
-        self.procmon_banner.append(self.procmon_banner_lbl)
-        self.procmon_banner.append(self.procmon_banner_pill)
+        self.procmon_banner_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+
+        self.procmon_banner_cmd = Gtk.Label(
+            label="make install-procmon\nsudo systemctl enable --now lsg-procmon.service"
+        )
+        self.procmon_banner_cmd.add_css_class("lsg-mono-muted")
+        self.procmon_banner_cmd.set_xalign(0.0)
+        self.procmon_banner_cmd.set_wrap(True)
+        self.procmon_banner_cmd.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.procmon_banner_cmd.set_selectable(True)
+
+        banner_txt.append(self.procmon_banner_title)
+        banner_txt.append(self.procmon_banner_lbl)
+        banner_txt.append(self.procmon_banner_cmd)
+        self.procmon_banner.append(banner_txt)
         box.append(self.procmon_banner)
 
-        # 2. Boot Session Selector & Filter Bar
-        flt_card = make_card(elevated=True, spacing=8)
+        # 2. Boot Session Selector & Filter Bar (no card)
+        flt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         boot_row = WrapRow(10)
         boot_lbl = make_section_label("Boot session")
         boot_lbl.set_wrap(False)
         boot_lbl.set_valign(Gtk.Align.CENTER)
-        self.boot_strings = Gtk.StringList.new(["All Boots (90d)"])
+        self.boot_strings = Gtk.StringList.new(["All boots (90 days)"])
         self.boot_dropdown = Gtk.DropDown.new(self.boot_strings, None)
         self.boot_dropdown.add_css_class("lsg-dropdown")
         self.boot_dropdown.set_hexpand(True)
+        self.boot_dropdown.update_property([Gtk.AccessibleProperty.LABEL], ["Boot session"])
+        self._setup_boot_dropdown_factories()
         self.boot_dropdown.connect("notify::selected", lambda *_: self._on_boot_selected())
 
         self.btn_hist_refresh = Gtk.Button(label="Refresh")
         self.btn_hist_refresh.add_css_class("lsg-btn")
+        self.btn_hist_refresh.set_tooltip_text("Reload boot sessions and process history")
+        self.btn_hist_refresh.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh process history"])
         self.btn_hist_refresh.connect("clicked", lambda *_: self.refresh_history(reload_boots=True))
         boot_row.append(boot_lbl)
         boot_row.append(self.boot_dropdown)
         boot_row.append(self.btn_hist_refresh)
 
-        flt_row = WrapRow(8)
+        flt_row = WrapRow(10)
         self.hist_search_entry = Gtk.SearchEntry()
         self.hist_search_entry.add_css_class("lsg-search")
         self.hist_search_entry.set_hexpand(True)
-        self.hist_search_entry.set_placeholder_text("Filter by comm, cmdline, pid, or cgroup...")
+        self.hist_search_entry.set_placeholder_text("Search by name, PID, command or cgroup")
+        self.hist_search_entry.update_property([Gtk.AccessibleProperty.LABEL], ["Search past processes"])
         self.hist_search_entry.connect("search-changed", lambda *_: self._on_hist_search_changed())
         self.hist_search_entry.connect("activate", lambda *_: self.load_process_history())
         flt_row.append(self.hist_search_entry)
 
         self._time_seg = SegmentedControl(
-            [(tkey, tkey) for tkey in TIME_FILTERS],
+            _TIME_FILTER_OPTIONS,
             active_key=self._hist_since,
             on_change=self._set_time_filter,
-            accessible_name="History time range",
+            accessible_name="Filter by time range",
+            wrap=True,
+            tooltips=_TIME_FILTER_TOOLTIPS,
         )
         self._time_seg.set_valign(Gtk.Align.CENTER)
         self.time_buttons: dict[str, Gtk.ToggleButton] = self._time_seg.buttons
         flt_row.append(self._time_seg)
 
-        hist_src = Gtk.Label(
-            label="SQLite 90-day ledger: boot_sessions · process_instances · process_samples (on-demand)"
-        )
-        hist_src.add_css_class("lsg-mono-muted")
-        hist_src.set_xalign(0.0)
-        hist_src.set_ellipsize(Pango.EllipsizeMode.END)
+        self._boot_err_row = WrapRow(8)
+        self._boot_err_lbl = Gtk.Label(label="")
+        self._boot_err_lbl.add_css_class("lsg-muted")
+        self._boot_err_lbl.set_xalign(0.0)
+        self._boot_err_lbl.set_hexpand(True)
+        self._boot_err_lbl.set_wrap(True)
+        self._boot_err_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        btn_boot_retry = Gtk.Button(label="Retry")
+        btn_boot_retry.add_css_class("lsg-btn")
+        btn_boot_retry.set_valign(Gtk.Align.CENTER)
+        btn_boot_retry.connect("clicked", lambda *_: self.refresh_history(reload_boots=True))
+        self._boot_err_row.append(self._boot_err_lbl)
+        self._boot_err_row.append(btn_boot_retry)
+        self._boot_err_row.set_visible(False)
 
-        flt_card.append(boot_row)
-        flt_card.append(flt_row)
-        flt_card.append(hist_src)
-        box.append(flt_card)
+        flt_box.append(boot_row)
+        flt_box.append(flt_row)
+        flt_box.append(self._boot_err_row)
+        box.append(flt_box)
 
-        # 3 & 4. Split Grid: History Table | Start-to-End Lifecycle Drawer
-        h_split = Columns((2, 1), 25)
+        # 3 & 4. Split Grid: Past processes | Process details (the only box)
+        h_split = Columns((2, 1), 25, spacing=20)
         h_split.set_vexpand(True)
 
-        # 3. Process History Table Card
-        htable_card = make_card(spacing=8)
-        htable_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        htable_title = make_section_label("Process history ledger")
-        htable_title.set_hexpand(True)
-        htable_title.set_valign(Gtk.Align.CENTER)
-        self.hist_count_pill = make_count_label("0 procs")
-        htable_hdr.append(htable_title)
-        htable_hdr.append(self.hist_count_pill)
+        # 3. Past processes section (no outer card)
+        sec_hist = make_section("Past processes", count="0 processes", spacing=10)
+        assert sec_hist.count is not None
+        self.hist_count_pill = sec_hist.count
+        sec_hist.box.set_tooltip_text("Recorded process history across boot sessions")
 
-        col_hdr = make_col_head(
-            "PID   Process · Started · Duration · Exit · Peak RSS · CPU · I/O (R/W)"
-        )
-        col_hdr.set_ellipsize(Pango.EllipsizeMode.END)
+        self.hist_col_hdr = HistoryRow(spacing=10, row_spacing=4)
+        self.hist_col_hdr.set_margin_start(9)
+        self.hist_col_hdr.set_margin_end(9)
+        self.hist_col_hdr.add_css_class("lsg-row-sep")
+        self._hist_col_heads: list[tuple[Gtk.SizeGroup, Gtk.Widget] | None] = []
+        for title, right_align, is_name in (
+            ("PID", False, False),
+            ("Name", False, True),
+            ("Started", False, False),
+            ("Duration", False, False),
+            ("Result", False, False),
+            ("Peak memory", True, False),
+        ):
+            lbl = make_col_head(title)
+            if right_align:
+                lbl.set_xalign(1.0)
+            if is_name:
+                lbl.set_hexpand(True)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                self._hist_col_heads.append(None)
+            else:
+                grp = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+                grp.add_widget(lbl)
+                self._hist_col_heads.append((grp, lbl))
+            self.hist_col_hdr.append(lbl)
+        self.hist_col_hdr.set_visible(False)
 
         hist_scroll = Gtk.ScrolledWindow()
         hist_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        hist_scroll.set_min_content_height(380)
+        hist_scroll.set_min_content_height(360)
         hist_scroll.set_vexpand(True)
-        self.hist_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.hist_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         hist_scroll.set_child(self.hist_list_box)
 
-        htable_card.append(htable_hdr)
-        htable_card.append(col_hdr)
-        htable_card.append(hist_scroll)
-        h_split.append(htable_card)
+        sec_hist.box.append(self.hist_col_hdr)
+        sec_hist.box.append(hist_scroll)
+        h_split.append(sec_hist.box)
 
-        # 4. Start-to-End Lifecycle Drawer Card
-        tl_card = make_card(spacing=8)
-        tl_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.tl_title = make_section_label("Start-to-end lifecycle drawer")
+        # 4. Detail pane (the only box)
+        self.tl_card = make_card(spacing=10)
+        tl_hdr = WrapRow(8)
+        self.tl_title = make_section_label("Process details")
         self.tl_title.set_hexpand(True)
         self.tl_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.tl_title.set_valign(Gtk.Align.CENTER)
         self.tl_exit_pill = Gtk.Label()
         self.tl_exit_pill.add_css_class("lsg-num")
         self.tl_exit_pill.set_valign(Gtk.Align.CENTER)
-        set_reading(self.tl_exit_pill, "—", "UNAVAILABLE")
+        self._set_tl_exit_badge("—", "UNAVAILABLE")
         tl_hdr.append(self.tl_title)
         tl_hdr.append(self.tl_exit_pill)
 
-        self.tl_provenance = Gtk.Label(label="Netlink PROC_EVENT + /proc/<pid>/*")
-        self.tl_provenance.add_css_class("lsg-mono-muted")
-        self.tl_provenance.set_xalign(0.0)
-        self.tl_provenance.set_ellipsize(Pango.EllipsizeMode.END)
-
-        self.tl_status = Gtk.Label(label="Select a process row to trace its start-to-end lifecycle.")
-        self.tl_status.add_css_class("lsg-mono-muted")
+        status_row = WrapRow(8)
+        self.tl_status = Gtk.Label(label="Select a process to see its details")
+        self.tl_status.add_css_class("lsg-muted")
         self.tl_status.set_xalign(0.0)
+        self.tl_status.set_hexpand(True)
         self.tl_status.set_wrap(True)
+        self.tl_status.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.tl_status.set_valign(Gtk.Align.CENTER)
+
+        self.tl_retry_btn = Gtk.Button(label="Retry")
+        self.tl_retry_btn.add_css_class("lsg-btn")
+        self.tl_retry_btn.set_valign(Gtk.Align.CENTER)
+        self.tl_retry_btn.set_tooltip_text("Reload details for this process")
+        self.tl_retry_btn.set_visible(False)
+        self.tl_retry_btn.connect("clicked", lambda *_: self._retry_history_timeline())
+        status_row.append(self.tl_status)
+        status_row.append(self.tl_retry_btn)
 
         tl_scroll = Gtk.ScrolledWindow()
         tl_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        tl_scroll.set_min_content_height(380)
+        tl_scroll.set_min_content_height(390)
         tl_scroll.set_vexpand(True)
-        tl_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        tl_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
 
-        # Identity & Counters
-        sec_tl_id, _ = self._make_drawer_section("Lifecycle identity & totals", "boot_id · pid · start_ticks")
+        # Identity & usage (no inner box)
+        sec_tl_id = self._make_detail_group(
+            "Identity and usage",
+            "Recorded process metadata and lifetime resource totals",
+        )
         self.tl_rows = {
-            "id_boot": TelemetryRow("PID / Ticks / Boot", mono=True),
-            "exe": TelemetryRow("Executable", long=True),
-            "cmdline": TelemetryRow("Cmdline", long=True),
-            "cgroup": TelemetryRow("CGroup Unit", long=True),
-            "window": TelemetryRow("Start → End", long=True),
-            "resources": TelemetryRow("Peak RSS / Threads"),
-            "usage": TelemetryRow("CPU Time / I/O (R/W)"),
+            "pid": TelemetryRow("PID, parent, user"),
+            "comm": TelemetryRow("Name", mono=False),
+            "exe": TelemetryRow("Program file", long=True),
+            "cmdline": TelemetryRow("Command line", long=True),
+            "cgroup": TelemetryRow("Control group", long=True),
+            "boot_id": TelemetryRow("Boot ID", long=True),
+            "window": TelemetryRow("Started, ended", long=True, mono=False),
+            "resources": TelemetryRow("Peak memory (RSS), threads", mono=False),
+            "cpu": TelemetryRow("CPU time", mono=False),
+            "io": TelemetryRow("Data read, written (disk)", mono=False),
         }
+        self.tl_rows["pid"].set_tooltip_text("Process ID, parent process ID, and owning user ID")
+        self.tl_rows["exe"].set_tooltip_text("Path to the program file on disk")
+        self.tl_rows["cmdline"].set_tooltip_text("Full command and arguments used to start the process")
+        self.tl_rows["cgroup"].set_tooltip_text("Linux control group (slice and service unit) owning this process")
+        self.tl_rows["boot_id"].set_tooltip_text("Full kernel boot ID where this process ran")
+        self.tl_rows["boot_id"].val_lbl.set_selectable(True)
+        self.tl_rows["resources"].set_tooltip_text(
+            "Peak physical RAM held (RSS) and peak thread count during this run"
+        )
+        self.tl_rows["cpu"].set_tooltip_text("Total CPU time spent in user space and kernel space")
+        self.tl_rows["io"].set_tooltip_text("Bytes read from or written directly to storage devices")
         for r in self.tl_rows.values():
             sec_tl_id.append(r)
 
-        # Lineage (Parent & Children)
-        sec_lin, _ = self._make_drawer_section("Lineage (parent & children)", "click pill to jump")
+        # Related processes (no inner box, ordinary buttons without arrows or pills)
+        sec_lin = self._make_detail_group(
+            "Related processes",
+            "Parent process and child processes started during this run",
+        )
+        lbl_parent = Gtk.Label(label="Parent")
+        lbl_parent.add_css_class("lsg-muted")
+        lbl_parent.set_xalign(0.0)
         self.tl_parent_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        lbl_children = Gtk.Label(label="Started by it")
+        lbl_children.add_css_class("lsg-muted")
+        lbl_children.set_xalign(0.0)
         self.tl_children_flow = Gtk.FlowBox()
         self.tl_children_flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self.tl_children_flow.set_column_spacing(6)
         self.tl_children_flow.set_row_spacing(6)
         self.tl_children_flow.set_min_children_per_line(1)
         self.tl_children_flow.set_max_children_per_line(6)
+
+        sec_lin.append(lbl_parent)
         sec_lin.append(self.tl_parent_box)
+        sec_lin.append(lbl_children)
         sec_lin.append(self.tl_children_flow)
 
-        # Resource Curve
-        sec_curve, _ = self._make_drawer_section("Resource curve (60s checkpoints)", "process_samples")
-        curve_leg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        self.tl_leg_cpu = LegendItem("CPU%", "series_cpu")
-        self.tl_leg_rss = LegendItem("RSS", "series_memory")
+        # Resource chart
+        sec_curve = self._make_detail_group(
+            "CPU and memory over time",
+            "Checkpoints recorded every 60 seconds when memory changes by 8 MiB or CPU reaches 2%",
+        )
+        curve_leg = WrapRow(12)
+        self.tl_leg_cpu = LegendItem("CPU (%)", "series_cpu")
+        self.tl_leg_rss = LegendItem("Memory (MiB)", "series_memory")
         curve_leg.append(self.tl_leg_cpu)
         curve_leg.append(self.tl_leg_rss)
         self.tl_chart = MultiSeriesChart(height=150, unit="")
-        self.tl_chart_note = Gtk.Label(label="Select a process to view CPU/RSS timeline.")
-        self.tl_chart_note.add_css_class("lsg-mono-muted")
+        self.tl_chart.set_series_list([], empty_text="Select a process to see its usage over time")
+        self.tl_chart_note = Gtk.Label(label="")
+        self.tl_chart_note.add_css_class("lsg-muted")
         self.tl_chart_note.set_xalign(0.0)
         self.tl_chart_note.set_wrap(True)
+        self.tl_chart_note.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.tl_chart_note.set_visible(False)
         sec_curve.append(curve_leg)
         sec_curve.append(self.tl_chart)
         sec_curve.append(self.tl_chart_note)
 
-        # Overlapping Events
-        sec_ev, _ = self._make_drawer_section("Overlapping system events", "events during lifetime")
-        self.tl_events_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        # Events during its life
+        sec_ev = self._make_detail_group(
+            "Events during its life",
+            "System events recorded while this process was running",
+        )
+        self.tl_events_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         sec_ev.append(self.tl_events_box)
 
         for sec in (sec_tl_id, sec_lin, sec_curve, sec_ev):
             tl_body.append(sec)
         tl_scroll.set_child(tl_body)
 
-        tl_card.append(tl_hdr)
-        tl_card.append(self.tl_provenance)
-        tl_card.append(self.tl_status)
-        tl_card.append(tl_scroll)
-        h_split.append(tl_card)
+        self.tl_card.append(tl_hdr)
+        self.tl_card.append(status_row)
+        self.tl_card.append(tl_scroll)
+        h_split.append(self.tl_card)
 
         box.append(h_split)
+        self._reset_history_detail_pane(
+            status_msg="Select a process to see its details",
+            empty_chart_text="Select a process to see its usage over time",
+        )
         return box
 
-    @staticmethod
-    def _make_drawer_section(title: str, source_path: str) -> tuple[Gtk.Box, Gtk.Label]:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        box.add_css_class("lsg-drawer-section")
-        hdr = WrapRow(8)
-        tl = Gtk.Label(label=title)
-        tl.add_css_class("lsg-card-title")
-        tl.set_xalign(0.0)
-        tl.set_wrap(True)
-        tl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        tl.set_valign(Gtk.Align.CENTER)
-        src = Gtk.Label(label=source_path)
-        src.add_css_class("lsg-mono-muted")
-        src.set_xalign(1.0)
-        src.set_hexpand(True)
-        src.set_ellipsize(Pango.EllipsizeMode.START)
-        hdr.append(tl)
-        hdr.append(src)
-        box.append(hdr)
-        return box, src
+    def _set_tl_exit_badge(self, text: str, status: str, *, visible: bool = True) -> None:
+        self.tl_exit_pill.set_visible(visible)
+        for cls in ("lsg-pill", "lsg-pill-warn", "lsg-pill-crit", "lsg-muted"):
+            self.tl_exit_pill.remove_css_class(cls)
+        if status in ("WARN", "CRIT"):
+            set_reading(self.tl_exit_pill, text, "OK")
+            self.tl_exit_pill.add_css_class("lsg-pill")
+            self.tl_exit_pill.add_css_class(f"lsg-pill-{status.lower()}")
+            return
+        set_reading(self.tl_exit_pill, text, status)
+        if text == "Finished":
+            self.tl_exit_pill.add_css_class("lsg-muted")
+
+    def _reset_history_detail_pane(
+        self,
+        *,
+        status_msg: str,
+        empty_chart_text: str = "Select a process to see its usage over time",
+        retryable: bool = False,
+    ) -> None:
+        self.tl_title.set_text("Process details")
+        self._set_tl_exit_badge("—", "UNAVAILABLE", visible=False)
+        self.tl_status.set_text(status_msg)
+        self.tl_retry_btn.set_visible(retryable and self._last_hist_target is not None)
+        for row in self.tl_rows.values():
+            row.update("—", "UNAVAILABLE")
+        self.tl_rows["cpu"].set_tooltip_text("Total CPU time spent in user space and kernel space")
+
+        clear_box(self.tl_parent_box)
+        plbl = Gtk.Label(label="—")
+        plbl.add_css_class("lsg-muted")
+        plbl.set_xalign(0.0)
+        self.tl_parent_box.append(plbl)
+
+        while (child := self.tl_children_flow.get_first_child()) is not None:
+            self.tl_children_flow.remove(child)
+        clbl = Gtk.Label(label="—")
+        clbl.add_css_class("lsg-muted")
+        clbl.set_xalign(0.0)
+        self.tl_children_flow.append(clbl)
+
+        self.tl_chart.set_series_list([], empty_text=empty_chart_text)
+        self.tl_leg_cpu.set_value("—")
+        self.tl_leg_rss.set_value("—")
+        self.tl_chart_note.set_text("")
+        self.tl_chart_note.set_visible(False)
+        clear_box(self.tl_events_box)
+
+    def _retry_history_timeline(self) -> None:
+        if self._last_hist_target is not None:
+            self.select_history_process(*self._last_hist_target)
 
     def update(self, data: dict[str, Any]) -> None:
         self._procmon_connected = bool(data.get("procmon_connected", False))
@@ -865,10 +1127,21 @@ class InspectorPage:
     def _update_procmon_banner(self, daemon_up: bool) -> None:
         if self._procmon_connected:
             self.procmon_banner.set_visible(False)
+            return
+        self.procmon_banner.set_visible(True)
+        if daemon_up:
+            self.procmon_banner_title.set_text("Process recorder is not running")
+            self.procmon_banner_lbl.set_text(
+                "New processes are not being recorded, though saved history is still available. "
+                "In the project directory, install and start the recorder service:"
+            )
+            self.procmon_banner_cmd.set_visible(True)
         else:
-            self.procmon_banner.set_visible(True)
-            pill_txt = "procmon offline" if daemon_up else "daemon offline"
-            update_status_pill(self.procmon_banner_pill, pill_txt, "WARN")
+            self.procmon_banner_title.set_text("Background service is not running")
+            self.procmon_banner_lbl.set_text(
+                "New processes are not being recorded and saved history cannot be queried while the background service is stopped."
+            )
+            self.procmon_banner_cmd.set_visible(False)
 
     # ------------------------------------------------------------------
     # History (90d) On-Demand Queries & Rendering
@@ -905,7 +1178,12 @@ class InspectorPage:
     ) -> bool:
         if seq != self._boots_seq:
             return False
-        sessions = (resp.get("boot_sessions") or []) if (resp and resp.get("ok")) else []
+        if resp and resp.get("ok"):
+            self._boot_sessions_error = None
+            sessions = resp.get("boot_sessions") or []
+        else:
+            self._boot_sessions_error = _format_history_error(resp, "boot sessions")
+            sessions = []
         self.render_boot_sessions(sessions, preferred_boot_id=preferred_boot_id)
         self.load_process_history()
         return False
@@ -917,7 +1195,7 @@ class InspectorPage:
     ) -> None:
         self._updating_boots_ui = True
         try:
-            labels = ["All Boots (90d)"]
+            labels = ["All boots (90 days)"]
             choices: list[str | None] = [None]
             for b in sessions:
                 bid = str(b.get("boot_id") or "")
@@ -928,9 +1206,10 @@ class InspectorPage:
 
             if preferred_boot_id and preferred_boot_id not in choices:
                 choices.append(preferred_boot_id)
-                labels.append(f"{preferred_boot_id[:12]} · selected boot")
+                labels.append(f"{preferred_boot_id[:12]}, selected boot")
 
             self._boot_choices = choices
+            self._boot_labels = labels
             self.boot_strings.splice(0, self.boot_strings.get_n_items(), labels)
 
             target_idx = 0
@@ -940,6 +1219,7 @@ class InspectorPage:
                 target_idx = choices.index(self._hist_boot_id)
             self._hist_boot_id = choices[target_idx]
             self.boot_dropdown.set_selected(target_idx)
+            self._sync_boot_dropdown_checks()
         finally:
             self._updating_boots_ui = False
 
@@ -948,6 +1228,7 @@ class InspectorPage:
             return
         idx = int(self.boot_dropdown.get_selected())
         self._hist_boot_id = self._boot_choices[idx] if 0 <= idx < len(self._boot_choices) else None
+        self._sync_boot_dropdown_checks()
         self.load_process_history()
 
     def _on_hist_search_changed(self) -> None:
@@ -987,38 +1268,76 @@ class InspectorPage:
         if seq != self._hist_seq:
             return False
         if not resp or not resp.get("ok"):
-            self.render_history_rows([], error_msg="Daemon offline or history unavailable.")
+            self.render_history_rows([], error_msg=_format_history_error(resp, "process history"))
             return False
         self.render_history_rows(resp.get("processes") or [])
         return False
 
+    def _clear_hist_col_groups(self) -> None:
+        for entry in self._hist_col_heads:
+            if entry is None:
+                continue
+            group, head = entry
+            for widget in group.get_widgets():
+                if widget is not head:
+                    group.remove_widget(widget)
+
     def render_history_rows(self, rows: list[dict[str, Any]], error_msg: str | None = None) -> None:
-        self.hist_count_pill.set_text(f"{len(rows)} procs")
+        self._clear_hist_col_groups()
         clear_box(self.hist_list_box)
         self._hist_row_buttons.clear()
 
         if error_msg:
+            self._boot_err_row.set_visible(False)
+            self.hist_count_pill.set_text("")
+            self.hist_count_pill.set_visible(False)
+            self.hist_col_hdr.set_visible(False)
+
+            err_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             lbl = Gtk.Label(label=error_msg)
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
             lbl.set_wrap(True)
-            self.hist_list_box.append(lbl)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            retry_btn = Gtk.Button(label="Retry")
+            retry_btn.add_css_class("lsg-btn")
+            retry_btn.set_halign(Gtk.Align.START)
+            retry_btn.set_tooltip_text("Retry loading boot sessions and process history")
+            retry_btn.connect("clicked", lambda *_: self.refresh_history(reload_boots=True))
+            err_box.append(lbl)
+            err_box.append(retry_btn)
+            self.hist_list_box.append(err_box)
             return
 
+        if self._boot_sessions_error:
+            self._boot_err_lbl.set_text(self._boot_sessions_error)
+            self._boot_err_row.set_visible(True)
+        else:
+            self._boot_err_row.set_visible(False)
+
+        n = len(rows)
+        self.hist_count_pill.set_text("1 process" if n == 1 else f"{n} processes")
+        self.hist_count_pill.set_visible(True)
+
         if not rows:
-            msg = (
-                "No process lifetimes match the active boot/time/search filters."
-                if self._procmon_connected
-                else "No recorded process history found for these filters."
-            )
+            self.hist_col_hdr.set_visible(False)
+            has_filters = bool(self._hist_search.strip()) or self._hist_boot_id is not None or self._hist_since != "90d"
+            if has_filters:
+                msg = "No past processes match your search or filters."
+            elif not self._procmon_connected:
+                msg = "No past processes have been recorded yet. Start the process recorder to capture future processes."
+            else:
+                msg = "No past processes have been recorded yet."
             lbl = Gtk.Label(label=msg)
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
             lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.hist_list_box.append(lbl)
             return
 
-        for proc in rows:
+        self.hist_col_hdr.set_visible(True)
+        for idx, proc in enumerate(rows):
             b_id = str(proc.get("boot_id") or "")
             pid = int(proc["pid"])
             s_ticks = int(proc["start_ticks"])
@@ -1030,66 +1349,105 @@ class InspectorPage:
                 btn.add_css_class("active")
 
             outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            top = HistoryRow(spacing=10, row_spacing=4)
 
             pid_lbl = Gtk.Label(label=str(pid))
             pid_lbl.add_css_class("lsg-num")
             pid_lbl.add_css_class("lsg-muted")
-            pid_lbl.set_width_chars(6)
             pid_lbl.set_xalign(0.0)
+            pid_lbl.set_valign(Gtk.Align.CENTER)
 
-            comm_lbl = Gtk.Label(label=str(proc.get("comm") or "?"))
-            comm_lbl.add_css_class("lsg-mono")
+            comm = str(proc.get("comm") or "?")
+            comm_lbl = Gtk.Label(label=comm)
             comm_lbl.set_xalign(0.0)
+            comm_lbl.set_valign(Gtk.Align.CENTER)
             comm_lbl.set_hexpand(True)
             comm_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            comm_lbl.set_tooltip_text(comm)
 
-            started_lbl = Gtk.Label(label=format_local_time(str(proc.get("started_at") or ""))[-8:])
+            started_full = format_local_time(str(proc.get("started_at") or ""))
+            started_short = started_full[-8:] if len(started_full) >= 8 and started_full != "—" else started_full
+            started_lbl = Gtk.Label(label=started_short)
             started_lbl.add_css_class("lsg-num")
             started_lbl.add_css_class("lsg-muted")
+            started_lbl.set_xalign(0.0)
+            started_lbl.set_valign(Gtk.Align.CENTER)
+            if started_full != "—":
+                started_lbl.set_tooltip_text(started_full)
 
-            dur_lbl = Gtk.Label(label=format_proc_duration(proc.get("started_at"), proc.get("ended_at")))
+            dur_txt = format_proc_duration(proc.get("started_at"), proc.get("ended_at"))
+            dur_lbl = Gtk.Label(label=dur_txt)
             dur_lbl.add_css_class("lsg-num")
             dur_lbl.add_css_class("lsg-muted")
+            dur_lbl.set_xalign(0.0)
+            dur_lbl.set_valign(Gtk.Align.CENTER)
 
             ex_txt, ex_st = exit_status_badge(proc.get("exit_code"), proc.get("ended_at"))
-            ex_label_txt = f"exit {ex_txt}" if ex_txt != "RUN" else "RUN"
+            res_box = Gtk.Box()
+            res_box.set_halign(Gtk.Align.START)
+            res_box.set_valign(Gtk.Align.CENTER)
             if ex_st in ("WARN", "CRIT"):
-                ex_widget: Gtk.Widget = make_status_pill(ex_label_txt, ex_st)
+                ex_widget: Gtk.Widget = make_status_pill(ex_txt, ex_st)
             else:
                 ex_lbl = Gtk.Label()
-                ex_lbl.add_css_class("lsg-num")
+                ex_lbl.set_xalign(0.0)
                 ex_lbl.set_valign(Gtk.Align.CENTER)
-                set_reading(ex_lbl, ex_label_txt, ex_st)
+                set_reading(ex_lbl, ex_txt, ex_st)
+                if ex_txt == "Finished":
+                    ex_lbl.add_css_class("lsg-muted")
                 ex_widget = ex_lbl
+            res_box.append(ex_widget)
 
-            rss_lbl = Gtk.Label(label=_fmt_kib(proc.get("peak_rss_kib")))
+            rss_txt = _fmt_kib(proc.get("peak_rss_kib"))
+            rss_lbl = Gtk.Label(label=rss_txt)
             rss_lbl.add_css_class("lsg-num")
+            rss_lbl.set_xalign(1.0)
+            rss_lbl.set_valign(Gtk.Align.CENTER)
 
-            top.append(pid_lbl)
-            top.append(comm_lbl)
-            top.append(started_lbl)
-            top.append(dur_lbl)
-            top.append(ex_widget)
-            top.append(rss_lbl)
+            cols = (pid_lbl, comm_lbl, started_lbl, dur_lbl, res_box, rss_lbl)
+            for col_entry, widget in zip(self._hist_col_heads, cols):
+                if col_entry is not None:
+                    col_entry[0].add_widget(widget)
+                top.append(widget)
             outer.append(top)
 
             cpu_txt = _fmt_cpu_ms(proc.get("cpu_user_ms"), proc.get("cpu_sys_ms"))
-            io_txt = f"{_fmt_bytes(proc.get('io_read_bytes'))}/{_fmt_bytes(proc.get('io_write_bytes'))}"
-            cg_txt = str(proc.get("cgroup_unit") or "—")
-            cmd_txt = str(proc.get("cmdline") or "")
-            sub = Gtk.Label(label=f"CPU {cpu_txt} · I/O {io_txt} · {cg_txt}" + (f" · {cmd_txt}" if cmd_txt else ""))
-            sub.add_css_class("lsg-mono-muted")
+            read_txt = _fmt_bytes(proc.get("io_read_bytes"))
+            write_txt = _fmt_bytes(proc.get("io_write_bytes"))
+            sub_parts = [f"CPU {cpu_txt}", f"read {read_txt}", f"wrote {write_txt}"]
+            cg_txt = str(proc.get("cgroup_unit") or "").strip()
+            if cg_txt:
+                sub_parts.append(cg_txt)
+            sub_txt = ", ".join(sub_parts)
+            sub = Gtk.Label(label=sub_txt)
+            sub.add_css_class("lsg-num")
+            sub.add_css_class("lsg-muted")
             sub.set_xalign(0.0)
             sub.set_ellipsize(Pango.EllipsizeMode.END)
+            sub.set_max_width_chars(44)
+            sub.set_tooltip_text(sub_txt)
             outer.append(sub)
 
+            cmd_txt = str(proc.get("cmdline") or "").strip()
+            if cmd_txt:
+                cmd_lbl = Gtk.Label(label=cmd_txt)
+                cmd_lbl.add_css_class("lsg-mono-muted")
+                cmd_lbl.set_xalign(0.0)
+                cmd_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                cmd_lbl.set_max_width_chars(44)
+                cmd_lbl.set_tooltip_text(cmd_txt)
+                outer.append(cmd_lbl)
+
             btn.set_child(outer)
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [f"PID {pid}, {comm}, {ex_txt}, {rss_txt}"])
             btn.connect("clicked", lambda _, k=key: self.select_history_process(*k))
             self._hist_row_buttons[key] = btn
             self.hist_list_box.append(btn)
+            if idx < n - 1:
+                self.hist_list_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
     def select_history_process(self, boot_id: str, pid: int, start_ticks: int | None = None) -> None:
+        self._last_hist_target = (str(boot_id), int(pid), start_ticks)
         if start_ticks is not None:
             self._selected_hist_key = (str(boot_id), int(pid), int(start_ticks))
         for k, btn in self._hist_row_buttons.items():
@@ -1100,8 +1458,10 @@ class InspectorPage:
 
         self._tl_seq += 1
         seq = self._tl_seq
-        self.tl_title.set_text(f"Lifecycle · PID {pid}")
-        self.tl_status.set_text(f"Loading process_timeline for PID {pid}...")
+        self.tl_title.set_text("Process details")
+        self._set_tl_exit_badge("—", "UNAVAILABLE", visible=False)
+        self.tl_status.set_text(f"Loading details for PID {pid}...")
+        self.tl_retry_btn.set_visible(False)
 
         payload: dict[str, Any] = {"boot_id": str(boot_id), "pid": int(pid)}
         if start_ticks is not None:
@@ -1117,29 +1477,38 @@ class InspectorPage:
         if seq != self._tl_seq:
             return False
         if not resp:
-            self.render_process_timeline({"ok": False, "pid": pid, "error": "Daemon offline or unreachable"})
+            self.render_process_timeline(
+                {
+                    "ok": False,
+                    "pid": pid,
+                    "retryable": True,
+                    "error": "The background service is not running or did not answer.",
+                }
+            )
         else:
             self.render_process_timeline(resp)
         return False
 
     def render_process_timeline(self, resp: dict[str, Any]) -> None:
-        """Render a process_timeline RPC payload into the Start-to-End Lifecycle Drawer."""
+        """Render a process_timeline RPC payload into the Process details pane."""
         if not resp.get("ok") or not isinstance(resp.get("instance"), dict):
-            err = str(resp.get("error") or "Timeline unavailable")
+            raw_err = str(resp.get("error") or "").strip()
             pid = resp.get("pid", "?")
-            self.tl_title.set_text(f"Lifecycle · PID {pid}")
-            set_reading(self.tl_exit_pill, "N/A", "UNAVAILABLE")
-            self.tl_status.set_text(f"PID {pid}: {err}")
-            for row in self.tl_rows.values():
-                row.update("—", "UNAVAILABLE")
-            clear_box(self.tl_parent_box)
-            while (child := self.tl_children_flow.get_first_child()) is not None:
-                self.tl_children_flow.remove(child)
-            self.tl_chart.set_series_list([], empty_text="No timeline selected")
-            self.tl_leg_cpu.set_value("—")
-            self.tl_leg_rss.set_value("—")
-            self.tl_chart_note.set_text("—")
-            clear_box(self.tl_events_box)
+            not_found = "not found" in raw_err.lower()
+            if not_found:
+                msg = f"No saved details were found for PID {pid}."
+                retryable = False
+            elif raw_err:
+                msg = f"Could not load details for PID {pid}: {raw_err.rstrip('.')}."
+                retryable = bool(resp.get("retryable", True))
+            else:
+                msg = f"Could not load details for PID {pid}."
+                retryable = bool(resp.get("retryable", True))
+            self._reset_history_detail_pane(
+                status_msg=msg,
+                empty_chart_text="No process selected",
+                retryable=retryable,
+            )
             return
 
         inst = resp["instance"]
@@ -1148,42 +1517,85 @@ class InspectorPage:
         s_ticks = int(inst["start_ticks"])
         comm = str(inst.get("comm") or "?")
         self._selected_hist_key = (b_id, pid, s_ticks)
+        self._last_hist_target = (b_id, pid, s_ticks)
+        self.tl_retry_btn.set_visible(False)
 
         ex_txt, ex_st = exit_status_badge(inst.get("exit_code"), inst.get("ended_at"))
-        self.tl_title.set_text(f"{comm} · PID {pid} (ticks {s_ticks})")
-        set_reading(
-            self.tl_exit_pill,
-            "Running" if ex_txt == "RUN" else f"Exit {ex_txt}",
-            ex_st,
-        )
-        dur = format_proc_duration(inst.get("started_at"), inst.get("ended_at"))
-        self.tl_status.set_text(f"Boot {b_id[:12]} · Duration {dur}")
+        self.tl_title.set_text(f"{comm}, PID {pid}")
+        self._set_tl_exit_badge(ex_txt, ex_st)
 
-        self.tl_rows["id_boot"].update(f"{pid} / ticks {s_ticks} / {b_id[:12]}", "OK")
+        start_s = format_local_time(str(inst.get("started_at") or ""))
+        end_s = format_local_time(str(inst["ended_at"])) if inst.get("ended_at") else None
+        dur = format_proc_duration(inst.get("started_at"), inst.get("ended_at"))
+        if end_s and start_s != "—" and dur != "—":
+            self.tl_status.set_text(f"Started {start_s} and ran for {dur}.")
+        elif not inst.get("ended_at") and start_s != "—":
+            self.tl_status.set_text(f"Started {start_s} and still running.")
+        elif dur not in ("—", "Running"):
+            self.tl_status.set_text(f"Ran for {dur}.")
+        else:
+            self.tl_status.set_text("Start and end times are not available.")
+
+        self.tl_rows["pid"].update(
+            f"{_fmt_val(pid)}, {_fmt_val(inst.get('ppid'))}, {_fmt_val(inst.get('uid'))}",
+            "OK",
+        )
+        self.tl_rows["comm"].update(comm, "OK")
         self.tl_rows["exe"].update(_fmt_val(inst.get("exe")), "OK" if inst.get("exe") else "UNAVAILABLE")
         self.tl_rows["cmdline"].update(_fmt_val(inst.get("cmdline")), "OK" if inst.get("cmdline") else "UNAVAILABLE")
         self.tl_rows["cgroup"].update(_fmt_val(inst.get("cgroup_unit")), "OK" if inst.get("cgroup_unit") else "UNAVAILABLE")
-        end_lbl = format_local_time(str(inst["ended_at"])) if inst.get("ended_at") else "Running"
-        self.tl_rows["window"].update(
-            f"{format_local_time(str(inst.get('started_at') or ''))} → {end_lbl}",
-            "OK",
-        )
-        self.tl_rows["resources"].update(
-            f"{_fmt_kib(inst.get('peak_rss_kib'))} / {_fmt_val(inst.get('thread_peak'))} threads",
-            "OK" if inst.get("peak_rss_kib") is not None else "UNAVAILABLE",
-        )
-        self.tl_rows["usage"].update(
-            f"{_fmt_cpu_ms(inst.get('cpu_user_ms'), inst.get('cpu_sys_ms'))} · "
-            f"{_fmt_bytes(inst.get('io_read_bytes'))} / {_fmt_bytes(inst.get('io_write_bytes'))}",
-            "OK",
-        )
+        self.tl_rows["boot_id"].update(_fmt_val(b_id), "OK" if b_id else "UNAVAILABLE")
 
-        # Lineage: Parent pill + Children pills
+        if start_s != "—" or end_s:
+            self.tl_rows["window"].update(
+                f"{start_s}, {end_s if end_s else 'Still running'}",
+                "OK",
+            )
+        else:
+            self.tl_rows["window"].update("—", "UNAVAILABLE")
+
+        peak_rss = inst.get("peak_rss_kib")
+        thread_peak = inst.get("thread_peak")
+        if peak_rss is not None or thread_peak is not None:
+            self.tl_rows["resources"].update(
+                f"{_fmt_kib(peak_rss)}, {_fmt_val(thread_peak)} threads",
+                "OK",
+            )
+        else:
+            self.tl_rows["resources"].update("—", "UNAVAILABLE")
+
+        cpu_u = inst.get("cpu_user_ms")
+        cpu_s = inst.get("cpu_sys_ms")
+        cpu_total = _fmt_cpu_ms(cpu_u, cpu_s)
+        self.tl_rows["cpu"].update(cpu_total, "OK" if cpu_total != "—" else "UNAVAILABLE")
+        if cpu_u is not None or cpu_s is not None:
+            self.tl_rows["cpu"].set_tooltip_text(
+                f"User {_fmt_cpu_ms(cpu_u, 0)}, kernel {_fmt_cpu_ms(0, cpu_s)}"
+            )
+        else:
+            self.tl_rows["cpu"].set_tooltip_text("Total CPU time spent in user space and kernel space")
+
+        io_r = inst.get("io_read_bytes")
+        io_w = inst.get("io_write_bytes")
+        if io_r is not None or io_w is not None:
+            self.tl_rows["io"].update(f"{_fmt_bytes(io_r)}, {_fmt_bytes(io_w)}", "OK")
+        else:
+            self.tl_rows["io"].update("—", "UNAVAILABLE")
+
+        # Parent and children (ordinary buttons without arrows or pills)
         clear_box(self.tl_parent_box)
         parent = resp.get("parent")
         if isinstance(parent, dict):
-            p_btn = Gtk.Button(label=f"↑ Parent: {parent.get('comm', '?')} (PID {parent.get('pid', '?')})")
-            p_btn.add_css_class("lsg-lineage-pill")
+            p_comm = str(parent.get("comm") or "?")
+            p_pid = parent.get("pid", "?")
+            p_txt = f"{p_comm}, PID {p_pid}"
+            p_btn = Gtk.Button(label=p_txt)
+            p_btn.add_css_class("lsg-btn")
+            p_child = p_btn.get_child()
+            if isinstance(p_child, Gtk.Label):
+                p_child.set_ellipsize(Pango.EllipsizeMode.END)
+            p_btn.set_tooltip_text(f"Show details for {p_txt}")
+            p_btn.update_property([Gtk.AccessibleProperty.LABEL], [f"Parent process {p_txt}"])
             p_btn.connect(
                 "clicked",
                 lambda _, pb=str(parent.get("boot_id") or b_id), pp=int(parent["pid"]), pt=int(parent["start_ticks"]):
@@ -1192,25 +1604,37 @@ class InspectorPage:
             self.tl_parent_box.append(p_btn)
         else:
             ppid = inst.get("ppid")
-            plbl = Gtk.Label(label=f"Parent: PID {ppid} (not in ledger)" if ppid else "Parent: —")
-            plbl.add_css_class("lsg-mono-muted")
+            plbl = Gtk.Label(label=f"PID {ppid} (not in recorded history)" if ppid else "None recorded")
+            plbl.add_css_class("lsg-muted")
             plbl.set_xalign(0.0)
+            plbl.set_wrap(True)
+            plbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.tl_parent_box.append(plbl)
 
         while (child := self.tl_children_flow.get_first_child()) is not None:
             self.tl_children_flow.remove(child)
         children = resp.get("children") or []
         if not children:
-            clbl = Gtk.Label(label="No child processes spawned during this lifetime.")
+            clbl = Gtk.Label(label="No child processes were started while this ran.")
             clbl.add_css_class("lsg-muted")
             clbl.set_xalign(0.0)
             clbl.set_wrap(True)
+            clbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.tl_children_flow.append(clbl)
         else:
             for ch in children:
                 cex, _ = exit_status_badge(ch.get("exit_code"), ch.get("ended_at"))
-                c_btn = Gtk.Button(label=f"↓ {ch.get('comm', '?')} (PID {ch.get('pid', '?')} · {cex})")
-                c_btn.add_css_class("lsg-lineage-pill")
+                c_comm = str(ch.get("comm") or "?")
+                c_pid = ch.get("pid", "?")
+                c_txt = f"{c_comm}, PID {c_pid} — {cex}" if cex != "—" else f"{c_comm}, PID {c_pid}"
+                c_btn = Gtk.Button(label=c_txt)
+                c_btn.add_css_class("lsg-btn")
+                c_btn.set_halign(Gtk.Align.START)
+                c_child = c_btn.get_child()
+                if isinstance(c_child, Gtk.Label):
+                    c_child.set_ellipsize(Pango.EllipsizeMode.END)
+                c_btn.set_tooltip_text(f"Show details for {c_txt}")
+                c_btn.update_property([Gtk.AccessibleProperty.LABEL], [f"Child process {c_txt}"])
                 c_btn.connect(
                     "clicked",
                     lambda _, cb=str(ch.get("boot_id") or b_id), cp=int(ch["pid"]), ct=int(ch["start_ticks"]):
@@ -1218,13 +1642,14 @@ class InspectorPage:
                 )
                 self.tl_children_flow.append(c_btn)
 
-        # Resource Curve (MultiSeriesChart)
+        # Resource chart
         samples = resp.get("samples") or []
         cpu_vals = [float(s["cpu_pct"]) for s in samples if isinstance(s.get("cpu_pct"), (int, float))]
         rss_vals = [float(s["rss_kib"]) / 1024.0 for s in samples if isinstance(s.get("rss_kib"), (int, float))]
         self.tl_leg_cpu.set_value(f"{cpu_vals[-1]:.1f}%" if cpu_vals else "—")
         self.tl_leg_rss.set_value(f"{rss_vals[-1]:.1f} MiB" if rss_vals else "—")
 
+        self.tl_chart_note.set_visible(True)
         if len(samples) >= 2 and (len(cpu_vals) >= 2 or len(rss_vals) >= 2):
             series_list: list[ChartSeries] = []
             if len(cpu_vals) >= 2:
@@ -1237,52 +1662,93 @@ class InspectorPage:
                 )
             self.tl_chart.set_series_list(series_list)
             self.tl_chart_note.set_text(
-                f"{len(samples)} sparse checkpoint sample(s) plotted across lifetime."
+                f"{len(samples)} checkpoints recorded (every 60 s when memory changed by 8 MiB or CPU reached 2%)."
             )
         else:
-            self.tl_chart.set_series_list(
-                [],
-                empty_text="Short-lived or steady process (< 2 sparse 60s checkpoints)",
-            )
+            lifetime_sec = _lifetime_seconds(inst.get("started_at"), inst.get("ended_at"))
+            ended_quickly = bool(inst.get("ended_at")) and lifetime_sec is not None and lifetime_sec < 120.0
             if len(samples) == 1:
                 s0 = samples[0]
+                empty_msg = (
+                    "It ended after one 60-second reading"
+                    if ended_quickly
+                    else "Only one 60-second reading recorded so far"
+                )
+                self.tl_chart.set_series_list([], empty_text=empty_msg)
                 self.tl_chart_note.set_text(
-                    f"1 checkpoint recorded at {format_local_time(str(s0.get('ts') or ''))}: "
-                    f"CPU {s0.get('cpu_pct', '—')}% · RSS {_fmt_kib(s0.get('rss_kib'))}."
+                    f"One reading recorded at {format_local_time(str(s0.get('ts') or ''))}: "
+                    f"CPU {s0.get('cpu_pct', '—')}%, memory {_fmt_kib(s0.get('rss_kib'))}."
+                )
+            elif ended_quickly:
+                self.tl_chart.set_series_list([], empty_text="No readings recorded")
+                self.tl_chart_note.set_text(
+                    "It ended before its use could be recorded (usage is sampled every 60 seconds)."
+                )
+            elif not inst.get("ended_at"):
+                self.tl_chart.set_series_list([], empty_text="No 60-second readings recorded yet")
+                self.tl_chart_note.set_text(
+                    "Readings are recorded every 60 seconds when memory changes by 8 MiB or CPU reaches 2%."
                 )
             else:
+                self.tl_chart.set_series_list([], empty_text="Usage stayed steady while running")
                 self.tl_chart_note.set_text(
-                    "No 60s checkpoint samples recorded (exited before checkpoint or stayed below 8 MiB / 2% CPU delta)."
+                    "Memory changed by less than 8 MiB and CPU stayed under 2% at every 60-second check."
                 )
 
-        # Overlapping System Events
+        # Events during its life (using EventRow style)
         clear_box(self.tl_events_box)
         ov_events = resp.get("overlapping_events") or []
         if not ov_events:
-            elbl = Gtk.Label(label="No overlapping system events occurred during this process lifetime.")
+            elbl = Gtk.Label(label="No system events happened while this process ran.")
             elbl.add_css_class("lsg-muted")
             elbl.set_xalign(0.0)
             elbl.set_wrap(True)
+            elbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.tl_events_box.append(elbl)
         else:
-            for ev in ov_events[:40]:
-                erow = WrapRow(8)
-                erow.add_css_class("lsg-wake-row")
+            shown_events = ov_events[:40]
+            ev_groups = (
+                Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL),
+                Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL),
+                Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL),
+            )
+            for idx, ev in enumerate(shown_events):
+                erow = EventRow(spacing=10, row_spacing=4, min_tail_rem=18.0)
+                if idx < len(shown_events) - 1:
+                    erow.add_css_class("lsg-row-sep")
+
                 ts_l = Gtk.Label(label=format_local_time(str(ev.get("ts") or "")))
-                ts_l.add_css_class("lsg-mono-muted")
+                ts_l.add_css_class("lsg-num")
+                ts_l.add_css_class("lsg-muted")
+                ts_l.set_xalign(0.0)
+                ts_l.set_valign(Gtk.Align.CENTER)
+
                 sev = str(ev.get("severity") or "INFO").upper()
-                sev_p = make_severity_tag(sev)
-                cat_l = Gtk.Label(label=str(ev.get("category") or ""))
-                cat_l.add_css_class("lsg-mono")
+                sev_box = Gtk.Box()
+                sev_box.set_halign(Gtk.Align.START)
+                sev_box.set_valign(Gtk.Align.CENTER)
+                sev_box.append(make_severity_tag(sev))
+
+                cat_text = format_event_category(ev.get("category"))
+                cat_l = Gtk.Label(label=cat_text)
+                cat_l.set_xalign(0.0)
+                cat_l.set_valign(Gtk.Align.CENTER)
+                cat_l.set_ellipsize(Pango.EllipsizeMode.END)
+                cat_l.set_max_width_chars(24)
+                cat_l.set_tooltip_text(cat_text)
+
                 msg_l = Gtk.Label(label=str(ev.get("message") or ""))
-                msg_l.add_css_class("lsg-mono-muted")
                 msg_l.set_xalign(0.0)
+                msg_l.set_valign(Gtk.Align.START)
                 msg_l.set_hexpand(True)
-                msg_l.set_ellipsize(Pango.EllipsizeMode.END)
-                msg_l.set_max_width_chars(30)
-                msg_l.set_tooltip_text(msg_l.get_text())
+                msg_l.set_wrap(True)
+                msg_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                msg_l.set_max_width_chars(36)
+
+                for grp, cell in zip(ev_groups, (ts_l, sev_box, cat_l)):
+                    grp.add_widget(cell)
                 erow.append(ts_l)
-                erow.append(sev_p)
+                erow.append(sev_box)
                 erow.append(cat_l)
                 erow.append(msg_l)
                 self.tl_events_box.append(erow)

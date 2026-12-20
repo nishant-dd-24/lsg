@@ -946,10 +946,10 @@ ins.render_history_rows([
     {'boot_id': 'b', 'pid': 3, 'start_ticks': 3, 'comm': 'crit', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': '2026-12-20T09:01:00+00:00', 'exit_code': 139, 'peak_rss_kib': 1024},
 ])
 hist_labels = [w for w in walk(ins.hist_list_box) if isinstance(w, Gtk.Label)]
-ex0 = next(w for w in hist_labels if w.get_text() == 'exit 0')
-ex1 = next(w for w in hist_labels if w.get_text() == 'exit 1')
-ex139 = next(w for w in hist_labels if w.get_text() == 'exit 139')
-assert ex0.get_visible() is True and not ex0.has_css_class('lsg-pill')
+ex0 = next(w for w in hist_labels if w.get_text() == 'Finished')
+ex1 = next(w for w in hist_labels if w.get_text() == 'Failed (exit 1)')
+ex139 = next(w for w in hist_labels if w.get_text() == 'Crashed (signal 11)')
+assert ex0.get_visible() is True and ex0.has_css_class('lsg-muted') and not ex0.has_css_class('lsg-pill')
 assert ex1.has_css_class('lsg-pill-warn') and ex1.get_visible() is True
 assert ex139.has_css_class('lsg-pill-crit') and ex139.get_visible() is True
 
@@ -2489,6 +2489,262 @@ with (
         live_app.quit()
         return False
     GLib.timeout_add(50, _check_win)
+    assert live_app.run([]) == 0
+""")
+
+
+def test_inspector_history_layout_words_errors_and_dropdown_theme():
+    run_gtk("""
+from unittest.mock import patch
+gi.require_version('Gsk', '4.0')
+gi.require_version('Graphene', '1.0')
+from gi.repository import Gio, GLib, Graphene, Gsk
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.inspector import InspectorPage, exit_status_badge
+from lsg.ui.layouts import EventRow
+from lsg.ui.palette import DARK
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def card_widgets(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated')]
+
+# Result wording helper covers running, 0, 1, 137, 139, unknown
+assert exit_status_badge(None, None) == ('Still running', 'OK')
+assert exit_status_badge(0, '2026-12-20T09:00:00+00:00') == ('Finished', 'OK')
+assert exit_status_badge(1, '2026-12-20T09:00:00+00:00') == ('Failed (exit 1)', 'WARN')
+assert exit_status_badge(137, '2026-12-20T09:00:00+00:00') == ('Killed (signal 9)', 'CRIT')
+assert exit_status_badge(139, '2026-12-20T09:00:00+00:00') == ('Crashed (signal 11)', 'CRIT')
+assert exit_status_badge(None, '2026-12-20T09:00:00+00:00') == ('—', 'UNAVAILABLE')
+assert exit_status_badge('?', '2026-12-20T09:00:00+00:00') == ('—', 'UNAVAILABLE')
+
+calls = []
+ins = InspectorPage(query_fn=lambda cmd, extra=None: (calls.append((cmd, extra)), {'ok': True, 'boot_sessions': [], 'processes': []})[1])
+ins.set_mode('history', notify=False, load_history=False)
+
+# Only tl_card is a card box in history view; no inner drawer-section or wake-row boxes
+assert card_widgets(ins._history_box) == [ins.tl_card]
+assert not any(w.has_css_class('lsg-drawer-section') or w.has_css_class('lsg-wake-row') or w.has_css_class('lsg-lineage-pill') for w in walk(ins._history_box))
+
+# Filter buttons say what they do in words
+assert [ins.time_buttons[k].get_label() for k in ('1h', '24h', '7d', '30d', '90d')] == [
+    'Last hour', 'Last 24 hours', 'Last 7 days', 'Last 30 days', 'Last 90 days'
+]
+
+# Process recorder offline notice in words + documented commands
+ins.update({'daemon_up': True, 'procmon_connected': False, 'boot_id': 'boot-cur', 'deep': None, 'events': []})
+assert ins.procmon_banner.get_visible() is True
+banner_txt = ' '.join(visible_texts(ins.procmon_banner))
+assert 'Process recorder is not running' in banner_txt
+assert 'not being recorded' in banner_txt
+assert 'make install-procmon' in banner_txt
+assert 'sudo systemctl enable --now lsg-procmon.service' in banner_txt
+
+# History rows across all result variants, comma-formatted second line, and no bullet chains
+rows = [
+    {'boot_id': 'b1', 'pid': 10, 'start_ticks': 1, 'comm': 'worker', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': None, 'exit_code': None, 'peak_rss_kib': 10240, 'cpu_user_ms': 1200, 'cpu_sys_ms': 0, 'io_read_bytes': 1024 * 1024, 'io_write_bytes': 2 * 1024 * 1024, 'cgroup_unit': 'app-gnome.scope', 'cmdline': '/usr/bin/worker'},
+    {'boot_id': 'b1', 'pid': 11, 'start_ticks': 2, 'comm': 'ok_proc', 'started_at': '2026-12-20T09:01:00+00:00', 'ended_at': '2026-12-20T09:02:00+00:00', 'exit_code': 0, 'peak_rss_kib': 20480},
+    {'boot_id': 'b1', 'pid': 12, 'start_ticks': 3, 'comm': 'fail_proc', 'started_at': '2026-12-20T09:02:00+00:00', 'ended_at': '2026-12-20T09:03:00+00:00', 'exit_code': 1, 'peak_rss_kib': 4096},
+    {'boot_id': 'b1', 'pid': 13, 'start_ticks': 4, 'comm': 'kill_proc', 'started_at': '2026-12-20T09:03:00+00:00', 'ended_at': '2026-12-20T09:04:00+00:00', 'exit_code': 137, 'peak_rss_kib': 4096},
+    {'boot_id': 'b1', 'pid': 14, 'start_ticks': 5, 'comm': 'crash_proc', 'started_at': '2026-12-20T09:04:00+00:00', 'ended_at': '2026-12-20T09:05:00+00:00', 'exit_code': 139, 'peak_rss_kib': 4096},
+    {'boot_id': 'b1', 'pid': 15, 'start_ticks': 6, 'comm': 'unk_proc', 'started_at': '2026-12-20T09:05:00+00:00', 'ended_at': '2026-12-20T09:06:00+00:00', 'exit_code': None, 'peak_rss_kib': 4096},
+]
+ins.render_history_rows(rows)
+texts = visible_texts(ins._history_box)
+assert 'Past processes' in texts and '6 processes' in texts
+assert not any('SQLite' in t or 'Netlink' in t or ' · ' in t for t in texts), texts
+for w_txt in ('Still running', 'Finished', 'Failed (exit 1)', 'Killed (signal 9)', 'Crashed (signal 11)'):
+    assert w_txt in texts, w_txt
+assert 'CPU 1.2 s, read 1.00 MiB, wrote 2.00 MiB, app-gnome.scope' in texts
+assert ins.hist_col_hdr.get_visible()
+
+# Detail pane: title, lifetime sentence, live labels, ordinary buttons, EventRow events, and sample reason distinction
+long_inst = {
+    'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'pid': 14, 'start_ticks': 5, 'ppid': 1, 'uid': 1000,
+    'comm': 'crash_proc', 'exe': '/usr/bin/crash_proc', 'cmdline': '/usr/bin/crash_proc --run',
+    'cgroup_unit': 'app.scope', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': '2026-12-20T09:10:00+00:00',
+    'exit_code': 139, 'peak_rss_kib': 16384, 'thread_peak': 3, 'cpu_user_ms': 1200, 'cpu_sys_ms': 200,
+    'io_read_bytes': 1024, 'io_write_bytes': 2048,
+}
+ins.render_process_timeline({
+    'ok': True, 'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'pid': 14, 'instance': long_inst,
+    'parent': {'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'pid': 1, 'start_ticks': 1, 'comm': 'systemd'},
+    'children': [{'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'pid': 99, 'start_ticks': 8, 'comm': 'helper', 'ended_at': '2026-12-20T09:01:00+00:00', 'exit_code': 137}],
+    'samples': [],
+    'overlapping_events': [{'id': 1, 'ts': '2026-12-20T09:02:00+00:00', 'severity': 'WARN', 'category': 'gpu_wake', 'message': 'Woke GPU'}],
+})
+tl_texts = visible_texts(ins.tl_card)
+assert ins.tl_title.get_text() == 'crash_proc, PID 14'
+assert ins.tl_exit_pill.get_text() == 'Crashed (signal 11)' and ins.tl_exit_pill.has_css_class('lsg-pill-crit')
+assert 'Started ' in ins.tl_status.get_text() and 'ran for 10m 0s' in ins.tl_status.get_text()
+for lbl in ('PID, parent, user', 'Name', 'Program file', 'Command line', 'Control group', 'Boot ID', 'Started, ended', 'Peak memory (RSS), threads', 'CPU time', 'Data read, written (disk)', 'Parent', 'Started by it', 'Events during its life'):
+    assert lbl in tl_texts, lbl
+p_btn = ins.tl_parent_box.get_first_child()
+c_btn = ins.tl_children_flow.get_first_child().get_child()
+for b in (p_btn, c_btn):
+    assert isinstance(b, Gtk.Button) and b.has_css_class('lsg-btn')
+    assert not b.has_css_class('lsg-lineage-pill')
+    assert not any(ch in b.get_label() for ch in ('↑', '↓', '→', '·'))
+# Long-lived steady process with 0 samples does not falsely claim it ended too quickly
+assert 'ended before' not in ins.tl_chart_note.get_text().lower()
+assert 'stayed steady' in ins.tl_chart._empty_text.lower()
+# Events during its life use EventRow with formatted category
+ev_row = ins.tl_events_box.get_first_child()
+assert isinstance(ev_row, EventRow)
+assert 'GPU wake' in visible_texts(ev_row)
+
+# Short-lived process (< 120s) with 0 samples gets the short-lived explanation
+short_inst = {**long_inst, 'pid': 20, 'ended_at': '2026-12-20T09:00:00.250000+00:00', 'exit_code': 0}
+ins.render_process_timeline({'ok': True, 'boot_id': 'b1', 'pid': 20, 'instance': short_inst, 'children': [], 'samples': [], 'overlapping_events': []})
+assert ins.tl_exit_pill.get_text() == 'Finished' and ins.tl_exit_pill.has_css_class('lsg-muted')
+assert 'It ended before its use could be recorded' in ins.tl_chart_note.get_text()
+
+# Still-running process with 0 samples does not claim it ended
+run_inst = {**long_inst, 'pid': 21, 'ended_at': None, 'exit_code': None}
+ins.render_process_timeline({'ok': True, 'boot_id': 'b1', 'pid': 21, 'instance': run_inst, 'children': [], 'samples': [], 'overlapping_events': []})
+assert ins.tl_exit_pill.get_text() == 'Still running' and not ins.tl_exit_pill.has_css_class('lsg-muted')
+assert 'ended before' not in ins.tl_chart_note.get_text().lower()
+
+# Service errors show Retry where appropriate, and omit Retry for missing records
+ins._last_hist_target = ('b1', 14, 5)
+ins.render_process_timeline({'ok': False, 'pid': 14, 'error': 'process instance not found'})
+assert not ins.tl_retry_btn.get_visible()
+assert 'No saved details were found' in ins.tl_status.get_text()
+
+ins._apply_timeline_result(ins._tl_seq, 14, None)
+assert ins.tl_retry_btn.get_visible()
+assert 'not running' in ins.tl_status.get_text()
+with patch.object(ins, 'select_history_process') as m_sel:
+    ins.tl_retry_btn.emit('clicked')
+    m_sel.assert_called_once_with('b1', 14, 5)
+
+ins._apply_process_history(ins._hist_seq, None)
+retry_btns = [w for w in walk(ins.hist_list_box) if isinstance(w, Gtk.Button) and w.get_label() == 'Retry']
+assert len(retry_btns) == 1
+with patch.object(ins, 'refresh_history') as m_hist:
+    retry_btns[0].emit('clicked')
+    m_hist.assert_called_once_with(reload_boots=True)
+
+# Boot dropdown popover renders dark background & readable text, and window min width stays <= 437 with rows & selected boot
+app = LsgDashboardApp()
+app._load_css()
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(12):
+        while ctx.pending():
+            ctx.iteration(False)
+
+ins.render_boot_sessions([
+    {'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'started_at': '2026-12-20T09:00:00+00:00', 'kernel': '7.0.0-44-generic', 'process_count': 8123},
+], preferred_boot_id='3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871')
+ins.render_history_rows(rows)
+
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+win.set_default_size(1440, 900)
+win.set_child(ins.root)
+win.present()
+pump()
+
+hdr_kids = []
+c = ins.hist_col_hdr.get_first_child()
+while c:
+    hdr_kids.append(c)
+    c = c.get_next_sibling()
+first_row = ins.hist_list_box.get_first_child().get_child().get_first_child()
+row_kids = []
+c = first_row.get_first_child()
+while c:
+    row_kids.append(c)
+    c = c.get_next_sibling()
+for hk, rk in zip(hdr_kids, row_kids):
+    hp = hk.compute_point(ins.hist_col_hdr, Graphene.Point().init(0, 0))[1]
+    rp = rk.compute_point(first_row, Graphene.Point().init(0, 0))[1]
+    assert abs(hp.x - rp.x) < 1.5, (hk.get_text(), hp.x, rp.x)
+    assert hp.y == 0 and rp.y == 0
+
+# Open boot dropdown popover and verify listview rows render dark surface and accent selection (not light-theme white)
+import io
+import time
+import cairo
+gi.require_version('Gdk', '4.0')
+from gi.repository import Gdk
+loop = GLib.MainLoop()
+GLib.timeout_add(60, loop.quit)
+loop.run()
+pump()
+ins.boot_dropdown.emit('activate')
+popover = next(w for w in walk(ins.boot_dropdown) if isinstance(w, Gtk.Popover))
+lv = next(w for w in walk(popover) if isinstance(w, Gtk.ListView))
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    GLib.timeout_add(40, loop.quit)
+    loop.run()
+    pump()
+    r0 = lv.get_first_child()
+    if popover.get_width() > 0 and r0 is not None and r0.get_width() > 0 and r0.get_height() > 0:
+        break
+r0 = lv.get_first_child()
+r1 = r0.get_next_sibling() if r0 is not None else None
+pw, ph = popover.get_width(), popover.get_height()
+assert pw > 0 and ph > 0 and r0 is not None and r1 is not None
+white = Gdk.RGBA()
+white.parse('#FFFFFF')
+snap = Gtk.Snapshot()
+snap.append_color(white, Graphene.Rect().init(0, 0, pw, ph))
+popover.snapshot_child(popover.get_first_child(), snap)
+node = snap.to_node()
+assert node is not None
+ren = Gsk.CairoRenderer()
+ren.realize(None)
+tex = ren.render_texture(node, Graphene.Rect().init(0, 0, pw, ph))
+png_bytes = tex.save_to_png_bytes().get_data()
+ren.unrealize()
+surf = cairo.ImageSurface.create_from_png(io.BytesIO(png_bytes))
+surf.flush()
+raw = bytes(surf.get_data())
+st = surf.get_stride()
+p0 = r0.compute_point(popover, Graphene.Point().init(r0.get_width() / 2.0, 2.0))[1]
+p1 = r1.compute_point(popover, Graphene.Point().init(r1.get_width() / 2.0, 2.0))[1]
+off0 = int(p0.y) * st + int(p0.x) * 4
+off1 = int(p1.y) * st + int(p1.x) * 4
+rgb0 = (raw[off0 + 2], raw[off0 + 1], raw[off0])
+rgb1 = (raw[off1 + 2], raw[off1 + 1], raw[off1])
+assert rgb0 == (0x12, 0x14, 0x1A), f'Expected dark unselected dropdown row, got {rgb0}'
+assert rgb1 == (0x8C, 0x24, 0x34), f'Expected accent selected dropdown row, got {rgb1}'
+popover.popdown()
+pump()
+
+win.set_child(None)
+win.destroy()
+
+with (
+    patch('lsg.ui.dashboard.query_daemon', return_value=None),
+    patch('lsg.ui.inspector.query_daemon', return_value=None),
+    patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+):
+    live_app = LsgDashboardApp()
+    live_app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    def _check_hist_win():
+        live_app.page_inspector.set_mode('history', notify=False, load_history=False)
+        live_app.page_inspector.render_boot_sessions([
+            {'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'started_at': '2026-12-20T09:00:00+00:00', 'kernel': '7.0.0-44-generic-very-long-name', 'process_count': 8123},
+        ], preferred_boot_id='3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871')
+        live_app.page_inspector.render_history_rows(rows)
+        live_app._select_page('inspector')
+        assert live_app.win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+        live_app.win.close()
+        live_app.quit()
+        return False
+    GLib.timeout_add(50, _check_hist_win)
     assert live_app.run([]) == 0
 """)
 
