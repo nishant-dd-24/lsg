@@ -1,4 +1,4 @@
-"""Reusable GTK4 helper widgets and formatters for Crimson Nocturne UI."""
+"""Reusable GTK4 helper widgets and formatters for the LSG dashboard."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -228,13 +228,11 @@ def status_slug(status: str) -> str:
         return "crit"
     if low == "suspended":
         return "suspended"
-    if low == "crimson":
-        return "crimson"
     return "unavailable"
 
 
 def _swap_prefixed_class(widget: Gtk.Widget, prefix: str, new_suffix: str) -> None:
-    for suf in ("ok", "warn", "crit", "suspended", "unavailable", "crimson"):
+    for suf in ("ok", "warn", "crit", "suspended", "unavailable"):
         widget.remove_css_class(f"{prefix}{suf}")
     widget.add_css_class(f"{prefix}{new_suffix}")
 
@@ -373,7 +371,7 @@ def make_status_pill(text: str = "—", status: str = "UNAVAILABLE") -> Gtk.Labe
 def update_status_pill(pill: Gtk.Label, text: str, status: str) -> None:
     pill.set_text(text)
     slug = status_slug(status)
-    for suf in ("ok", "warn", "crit", "suspended", "unavailable", "crimson"):
+    for suf in ("ok", "warn", "crit", "suspended", "unavailable"):
         pill.remove_css_class(f"lsg-pill-{suf}")
     if slug in ("warn", "crit"):
         pill.add_css_class(f"lsg-pill-{slug}")

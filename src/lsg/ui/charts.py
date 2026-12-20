@@ -22,6 +22,20 @@ SERIES_LINE_WIDTH = 2.0
 SERIES_DASH_PATTERN = (6.0, 4.0)
 
 
+def nice_axis_max(peak: float, *, minimum: float = 4.0, headroom: float = 1.1) -> float:
+    """Return a 4-divisible integer axis ceiling at or above max(minimum, peak * headroom)."""
+    target = max(float(minimum), float(peak) * headroom if peak > 0 else float(minimum))
+    raw_step = max(1.0, target / 4.0)
+    magnitude = 10.0 ** int(len(str(int(raw_step))) - 1) if raw_step >= 10.0 else 1.0
+    while magnitude * 10.0 <= raw_step:
+        magnitude *= 10.0
+    for mult in (1, 2, 3, 4, 5, 6, 8, 10):
+        step = int(round(mult * magnitude))
+        if step >= raw_step:
+            return float(step * 4)
+    return float(int(round(10 * magnitude)) * 4)
+
+
 @dataclass
 class ChartSeries:
     label: str
@@ -195,6 +209,7 @@ def _draw_surface_and_grid(
     show_labels: bool,
     unit: str,
     scale: float = 1.0,
+    draw_grid: bool = True,
 ) -> tuple[float, float, float, float]:
     _rounded_rect(cr, 0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0), 8.0)
     cr.set_source_rgb(*rgb("surface"))
@@ -219,17 +234,21 @@ def _draw_surface_and_grid(
     plot_w = max(10.0, w - left_pad - right_pad)
     plot_h = max(10.0, h - top_pad - bottom_pad)
 
+    if not draw_grid and not show_labels:
+        return plot_x, plot_y, plot_w, plot_h
+
     sample_lh = tick_layouts[0.0][2] if show_labels else 0.0
     label_fracs = (0.25, 0.5, 0.75) if (not show_labels or plot_h >= 4.8 * sample_lh) else (0.5,)
 
     muted_rgb = rgb("text_muted")
     for frac in (0.25, 0.5, 0.75):
         gy = round(plot_y + plot_h * frac) + 0.5
-        cr.set_source_rgba(*muted_rgb, 0.14)
-        cr.set_line_width(1.0)
-        cr.move_to(plot_x, gy)
-        cr.line_to(plot_x + plot_w, gy)
-        cr.stroke()
+        if draw_grid:
+            cr.set_source_rgba(*muted_rgb, 0.14)
+            cr.set_line_width(1.0)
+            cr.move_to(plot_x, gy)
+            cr.line_to(plot_x + plot_w, gy)
+            cr.stroke()
 
         if show_labels and frac in label_fracs:
             layout, _, lh = tick_layouts[frac]
@@ -408,7 +427,9 @@ class SparklineChart(Gtk.DrawingArea):
 
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         scale = text_px(self) / _BASE_TEXT_PX
-        left_pad = 8.0 + 34.0 * scale if self.show_labels else 8.0
+        active_vals = self._target_values if self._slide_shift > 0 else self._values
+        has_data = len(active_vals) >= 2
+        left_pad = 8.0 + 34.0 * scale if (self.show_labels and has_data) else 8.0
         right_pad = 8.0
         top_pad = 8.0
         bottom_pad = 8.0
@@ -424,8 +445,25 @@ class SparklineChart(Gtk.DrawingArea):
                 hi = vmax * 1.1
 
         px, py, pw, ph = _draw_surface_and_grid(
-            self, cr, w, h, left_pad, right_pad, top_pad, bottom_pad, lo, hi, self.show_labels, self.unit, scale
+            self,
+            cr,
+            w,
+            h,
+            left_pad,
+            right_pad,
+            top_pad,
+            bottom_pad,
+            lo,
+            hi,
+            self.show_labels and has_data,
+            self.unit,
+            scale,
+            draw_grid=has_data,
         )
+
+        if not has_data:
+            _draw_empty_text(self, cr, self._empty_text, 11.0 * scale, px, pw, py + ph * 0.5)
+            return
 
         for thr, col in ((self.warn_threshold, rgb("warn")), (self.crit_threshold, rgb("crit"))):
             if thr is not None and lo < thr < hi:
@@ -438,18 +476,6 @@ class SparklineChart(Gtk.DrawingArea):
                 cr.line_to(px + pw, ty)
                 cr.stroke()
                 cr.restore()
-
-        active_vals = self._target_values if self._slide_shift > 0 else self._values
-        if len(active_vals) < 2:
-            mid_y = round(py + ph * 0.65) + 0.5
-            cr.set_source_rgba(*rgb("text_muted"), 0.25)
-            cr.set_line_width(1.2)
-            cr.move_to(px, mid_y)
-            cr.line_to(px + pw, mid_y)
-            cr.stroke()
-
-            _draw_empty_text(self, cr, self._empty_text, 11.0 * scale, px, pw, py + ph * 0.45)
-            return
 
         if self._slide_shift > 0 and self._slide_prev:
             pts = compute_slide_points(
@@ -499,9 +525,17 @@ class SparklineChart(Gtk.DrawingArea):
 class MultiSeriesChart(Gtk.DrawingArea):
     """Multi-line real-time Cairo history chart with VSync frame-clock slide."""
 
-    def __init__(self, height: int = 190, unit: str = "%") -> None:
+    def __init__(
+        self,
+        height: int = 190,
+        unit: str = "%",
+        min_val: float = 0.0,
+        max_val: float = 100.0,
+    ) -> None:
         super().__init__()
         self.unit = unit
+        self.min_val = min_val
+        self.max_val = max_val
         self._series: list[ChartSeries] = []
         self._target_series: list[ChartSeries] = []
         self._start_values: list[list[float]] = []
@@ -643,17 +677,57 @@ class MultiSeriesChart(Gtk.DrawingArea):
         self._anim_start_us = 0
         self._tick_id = self.add_tick_callback(self._on_tick)
 
+    def axis_range(self) -> tuple[float, float]:
+        """Return (min_val, max_val) used to label the Y-axis for the current series."""
+        drawable = [s for s in (self._target_series or self._series) if len(s.values) >= 2]
+        if not drawable:
+            return self.min_val, self.max_val
+        lo = min(s.min_val for s in drawable)
+        hi = max(s.max_val for s in drawable)
+        if hi <= lo:
+            hi = lo + 1.0
+        return lo, hi
+
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         scale = text_px(self) / _BASE_TEXT_PX
-        px, py, pw, ph = _draw_surface_and_grid(
-            self, cr, w, h, left_pad=8.0 + 36.0 * scale, right_pad=12.0, top_pad=12.0, bottom_pad=12.0,
-            min_val=0.0, max_val=100.0, show_labels=True, unit=self.unit, scale=scale,
-        )
-
         drawable = [(idx, s) for idx, s in enumerate(self._series) if len(s.values) >= 2]
         if not drawable:
-            _draw_empty_text(self, cr, self._empty_text, 12.0 * scale, px, pw, py + ph * 0.52)
+            px, py, pw, ph = _draw_surface_and_grid(
+                self,
+                cr,
+                w,
+                h,
+                left_pad=8.0,
+                right_pad=8.0,
+                top_pad=12.0,
+                bottom_pad=12.0,
+                min_val=self.min_val,
+                max_val=self.max_val,
+                show_labels=False,
+                unit=self.unit,
+                scale=scale,
+                draw_grid=False,
+            )
+            _draw_empty_text(self, cr, self._empty_text, 12.0 * scale, px, pw, py + ph * 0.5)
             return
+
+        axis_lo, axis_hi = self.axis_range()
+        px, py, pw, ph = _draw_surface_and_grid(
+            self,
+            cr,
+            w,
+            h,
+            left_pad=8.0 + 36.0 * scale,
+            right_pad=12.0,
+            top_pad=12.0,
+            bottom_pad=12.0,
+            min_val=axis_lo,
+            max_val=axis_hi,
+            show_labels=True,
+            unit=self.unit,
+            scale=scale,
+            draw_grid=True,
+        )
 
         for idx, series in drawable:
             vals = series.values[-60:]

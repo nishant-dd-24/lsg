@@ -1,4 +1,4 @@
-"""Crimson Nocturne GTK4 Dashboard for Linux System Guard (LSG)."""
+"""GTK4 Dashboard for Linux System Guard (LSG)."""
 from __future__ import annotations
 
 import json

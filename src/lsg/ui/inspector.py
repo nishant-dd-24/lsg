@@ -1,7 +1,7 @@
 """Live Kernel & 90-Day History Explorer page for the LSG GTK4 dashboard."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import threading
 from typing import Any, Callable
 
@@ -12,7 +12,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
-from lsg.ui.charts import ChartSeries, MultiSeriesChart
+from lsg.ui.charts import ChartSeries, MultiSeriesChart, nice_axis_max
 from lsg.ui.layouts import Columns, EventRow, HistoryRow, ProcessRow, WrapRow, sync_stack_motion
 from lsg.ui.widgets import (
     LegendItem,
@@ -24,7 +24,6 @@ from lsg.ui.widgets import (
     format_local_time,
     make_card,
     make_col_head,
-    make_count_label,
     make_dot,
     make_section,
     make_section_label,
@@ -153,6 +152,22 @@ def build_history_query_params(
         else:
             params["comm"] = q
     return params
+
+
+def format_history_started(ts: str, today: date | None = None) -> str:
+    """Format a start timestamp as HH:MM:SS when today in local time, else Mon D, HH:MM."""
+    if not ts:
+        return "—"
+    try:
+        dt_local = datetime.fromisoformat(str(ts)).astimezone()
+    except ValueError:
+        return str(ts)[:19]
+    ref_today = today if today is not None else datetime.now().astimezone().date()
+    if dt_local.date() == ref_today:
+        return dt_local.strftime("%H:%M:%S")
+    if abs((ref_today - dt_local.date()).days) > 180:
+        return dt_local.strftime("%Y-%m-%d %H:%M")
+    return f"{dt_local.strftime('%b')} {dt_local.day}, {dt_local.strftime('%H:%M')}"
 
 
 def format_proc_duration(started_at: str | None, ended_at: str | None) -> str:
@@ -332,6 +347,7 @@ class InspectorPage:
         self._mode: str = "live"
 
         # Live Kernel state
+        self._last_data: dict[str, Any] | None = None
         self._daemon_up: bool = False
         self._has_deep: bool = False
         self._processes: list[dict[str, Any]] = []
@@ -437,6 +453,8 @@ class InspectorPage:
         self._mode_seg.set_selected(target)
         sync_stack_motion(self.mode_stack, 120)
         self.mode_stack.set_visible_child_name(target)
+        if target == "live" and self._last_data is not None:
+            self.update(self._last_data)
         if changed and notify and self._on_mode_changed is not None:
             self._on_mode_changed(target)
         if target == "history" and load_history and not self._history_loaded:
@@ -447,6 +465,7 @@ class InspectorPage:
             GLib.source_remove(self._hist_search_debounce_id)
             self._hist_search_debounce_id = None
         self.tl_chart.cancel_animation()
+        self.tl_mem_chart.cancel_animation()
 
     def _build_live_view(self) -> Gtk.Box:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
@@ -597,7 +616,7 @@ class InspectorPage:
         drawer_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
 
         # Identity
-        self._sec_id = self._make_live_detail_group("Identity", "/proc/<pid>/stat, cmdline, exe, cgroup")
+        self._sec_id = self._make_detail_group("Identity", "/proc/<pid>/stat, cmdline, exe, cgroup")
         self.id_rows = {
             "pid": TelemetryRow("PID, parent, user"),
             "comm": TelemetryRow("Name", mono=False),
@@ -613,7 +632,7 @@ class InspectorPage:
             self._sec_id.append(r)
 
         # Scheduler
-        self._sec_sch = self._make_live_detail_group("Scheduler", "/proc/<pid>/stat, status, wchan")
+        self._sec_sch = self._make_detail_group("Scheduler", "/proc/<pid>/stat, status, wchan")
         self.sch_rows = {
             "state": TelemetryRow("State, waiting on"),
             "cpu": TelemetryRow("Last CPU, threads, priority", long=True, mono=False),
@@ -628,7 +647,7 @@ class InspectorPage:
             self._sec_sch.append(r)
 
         # Memory
-        self._sec_mem = self._make_live_detail_group("Memory", "/proc/<pid>/smaps_rollup")
+        self._sec_mem = self._make_detail_group("Memory", "/proc/<pid>/smaps_rollup")
         self.mem_rows = {
             "rss_pss": TelemetryRow("Memory in use (RSS), fair share (PSS)", long=True, mono=False),
             "swap_vsize": TelemetryRow("Swap, address space"),
@@ -641,7 +660,7 @@ class InspectorPage:
             self._sec_mem.append(r)
 
         # I/O
-        self._sec_io = self._make_live_detail_group("I/O", "/proc/<pid>/io")
+        self._sec_io = self._make_detail_group("I/O", "/proc/<pid>/io")
         self.io_rows = {
             "chars": TelemetryRow("Data read, written (all)"),
             "bytes": TelemetryRow("Data read, written (disk)"),
@@ -652,7 +671,7 @@ class InspectorPage:
             self._sec_io.append(r)
 
         # Open files
-        self._sec_fds = self._make_live_detail_group("Open files", "/proc/<pid>/fd/*")
+        self._sec_fds = self._make_detail_group("Open files", "/proc/<pid>/fd/*")
         self.fds_summary_lbl = Gtk.Label(label="Count: —")
         self.fds_summary_lbl.add_css_class("lsg-num")
         self.fds_summary_lbl.add_css_class("lsg-muted")
@@ -668,7 +687,7 @@ class InspectorPage:
         self._sec_fds.append(self._fds_scroll)
 
         # Threads
-        self._sec_threads = self._make_live_detail_group("Threads", "/proc/<pid>/task/*/stat")
+        self._sec_threads = self._make_detail_group("Threads", "/proc/<pid>/task/*/stat")
         self.threads_summary_lbl = Gtk.Label(label="Count: —")
         self.threads_summary_lbl.add_css_class("lsg-num")
         self.threads_summary_lbl.add_css_class("lsg-muted")
@@ -706,8 +725,6 @@ class InspectorPage:
         tl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         box.append(tl)
         return box
-
-    _make_live_detail_group = _make_detail_group
 
     def _setup_boot_dropdown_factories(self) -> None:
         btn_factory = Gtk.SignalListItemFactory()
@@ -890,7 +907,7 @@ class InspectorPage:
         self.hist_count_pill = sec_hist.count
         sec_hist.box.set_tooltip_text("Recorded process history across boot sessions")
 
-        self.hist_col_hdr = HistoryRow(spacing=10, row_spacing=4)
+        self.hist_col_hdr = HistoryRow(spacing=10, row_spacing=4, min_name_rem=5.5)
         self.hist_col_hdr.set_margin_start(9)
         self.hist_col_hdr.set_margin_end(9)
         self.hist_col_hdr.add_css_class("lsg-row-sep")
@@ -1022,26 +1039,32 @@ class InspectorPage:
         sec_lin.append(lbl_children)
         sec_lin.append(self.tl_children_flow)
 
-        # Resource chart
+        # Resource charts
         sec_curve = self._make_detail_group(
             "CPU and memory over time",
             "Checkpoints recorded every 60 seconds when memory changes by 8 MiB or CPU reaches 2%",
         )
-        curve_leg = WrapRow(12)
         self.tl_leg_cpu = LegendItem("CPU (%)", "series_cpu")
-        self.tl_leg_rss = LegendItem("Memory (MiB)", "series_memory")
-        curve_leg.append(self.tl_leg_cpu)
-        curve_leg.append(self.tl_leg_rss)
-        self.tl_chart = MultiSeriesChart(height=150, unit="")
+        self.tl_leg_cpu.set_visible(False)
+        self.tl_chart = MultiSeriesChart(height=105, unit="%")
         self.tl_chart.set_series_list([], empty_text="Select a process to see its usage over time")
+
+        self.tl_leg_rss = LegendItem("Memory (MiB)", "series_memory")
+        self.tl_leg_rss.set_visible(False)
+        self.tl_mem_chart = MultiSeriesChart(height=105, unit=" MiB")
+        self.tl_mem_chart.set_series_list([], empty_text="No memory readings recorded")
+        self.tl_mem_chart.set_visible(False)
+
         self.tl_chart_note = Gtk.Label(label="")
         self.tl_chart_note.add_css_class("lsg-muted")
         self.tl_chart_note.set_xalign(0.0)
         self.tl_chart_note.set_wrap(True)
         self.tl_chart_note.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.tl_chart_note.set_visible(False)
-        sec_curve.append(curve_leg)
+        sec_curve.append(self.tl_leg_cpu)
         sec_curve.append(self.tl_chart)
+        sec_curve.append(self.tl_leg_rss)
+        sec_curve.append(self.tl_mem_chart)
         sec_curve.append(self.tl_chart_note)
 
         # Events during its life
@@ -1110,6 +1133,10 @@ class InspectorPage:
         self.tl_children_flow.append(clbl)
 
         self.tl_chart.set_series_list([], empty_text=empty_chart_text)
+        self.tl_mem_chart.set_series_list([], empty_text="")
+        self.tl_leg_cpu.set_visible(False)
+        self.tl_leg_rss.set_visible(False)
+        self.tl_mem_chart.set_visible(False)
         self.tl_leg_cpu.set_value("—")
         self.tl_leg_rss.set_value("—")
         self.tl_chart_note.set_text("")
@@ -1121,6 +1148,7 @@ class InspectorPage:
             self.select_history_process(*self._last_hist_target)
 
     def update(self, data: dict[str, Any]) -> None:
+        self._last_data = data
         self._procmon_connected = bool(data.get("procmon_connected", False))
         if data.get("boot_id"):
             self._current_boot_id = str(data["boot_id"])
@@ -1356,7 +1384,7 @@ class InspectorPage:
                 btn.add_css_class("active")
 
             outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            top = HistoryRow(spacing=10, row_spacing=4)
+            top = HistoryRow(spacing=10, row_spacing=4, min_name_rem=5.5)
 
             pid_lbl = Gtk.Label(label=str(pid))
             pid_lbl.add_css_class("lsg-num")
@@ -1372,8 +1400,9 @@ class InspectorPage:
             comm_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             comm_lbl.set_tooltip_text(comm)
 
-            started_full = format_local_time(str(proc.get("started_at") or ""))
-            started_short = started_full[-8:] if len(started_full) >= 8 and started_full != "—" else started_full
+            raw_started = str(proc.get("started_at") or "")
+            started_full = format_local_time(raw_started)
+            started_short = format_history_started(raw_started)
             started_lbl = Gtk.Label(label=started_short)
             started_lbl.add_css_class("lsg-num")
             started_lbl.add_css_class("lsg-muted")
@@ -1651,7 +1680,7 @@ class InspectorPage:
                 )
                 self.tl_children_flow.append(c_btn)
 
-        # Resource chart
+        # Resource charts (CPU % and Memory MiB on the same time range, each with its own axis)
         samples = resp.get("samples") or []
         cpu_vals = [float(s["cpu_pct"]) for s in samples if isinstance(s.get("cpu_pct"), (int, float))]
         rss_vals = [float(s["rss_kib"]) / 1024.0 for s in samples if isinstance(s.get("rss_kib"), (int, float))]
@@ -1660,20 +1689,38 @@ class InspectorPage:
 
         self.tl_chart_note.set_visible(True)
         if len(samples) >= 2 and (len(cpu_vals) >= 2 or len(rss_vals) >= 2):
-            series_list: list[ChartSeries] = []
+            self.tl_leg_cpu.set_visible(True)
+            self.tl_leg_rss.set_visible(True)
             if len(cpu_vals) >= 2:
-                series_list.append(
-                    ChartSeries("CPU%", cpu_vals, "series_cpu", unit="%", min_val=0.0, max_val=max(100.0, max(cpu_vals)), fill=True)
+                cpu_peak = max(cpu_vals)
+                cpu_max = 100.0 if cpu_peak <= 100.0 else nice_axis_max(cpu_peak, minimum=100.0)
+                self.tl_chart.set_series_list(
+                    [ChartSeries("CPU%", cpu_vals, "series_cpu", unit="%", min_val=0.0, max_val=cpu_max, fill=True)]
                 )
+            else:
+                self.tl_chart.set_series_list([], empty_text="No CPU readings recorded")
+
             if len(rss_vals) >= 2:
-                series_list.append(
-                    ChartSeries("RSS", rss_vals, "series_memory", unit="MiB", min_val=0.0, max_val=max(10.0, max(rss_vals) * 1.15), fill=False)
+                mem_max = nice_axis_max(max(rss_vals), minimum=4.0)
+                self.tl_mem_chart.set_series_list(
+                    [ChartSeries("RSS", rss_vals, "series_memory", unit=" MiB", min_val=0.0, max_val=mem_max, fill=True)]
                 )
-            self.tl_chart.set_series_list(series_list)
+            else:
+                self.tl_mem_chart.set_series_list([], empty_text="No memory readings recorded")
+            self.tl_mem_chart.set_visible(True)
+
+            t0 = format_history_started(str(samples[0].get("ts") or ""))
+            t1 = format_history_started(str(samples[-1].get("ts") or ""))
+            span_txt = f" from {t0} to {t1}" if t0 != "—" and t1 != "—" else ""
             self.tl_chart_note.set_text(
-                f"{len(samples)} checkpoints recorded (every 60 s when memory changed by 8 MiB or CPU reached 2%)."
+                f"{len(samples)} checkpoints recorded{span_txt} "
+                "(every 60 s when memory changed by 8 MiB or CPU reached 2%)."
             )
         else:
+            self.tl_leg_cpu.set_visible(False)
+            self.tl_leg_rss.set_visible(False)
+            self.tl_mem_chart.set_series_list([], empty_text="")
+            self.tl_mem_chart.set_visible(False)
             lifetime_sec = _lifetime_seconds(inst.get("started_at"), inst.get("ended_at"))
             ended_quickly = bool(inst.get("ended_at")) and lifetime_sec is not None and lifetime_sec < 120.0
             if len(samples) == 1:

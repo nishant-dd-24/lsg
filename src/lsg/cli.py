@@ -392,7 +392,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch_p.add_argument("--count", type=int, default=None, help="Stop after N samples")
 
     sub.add_parser("doctor", parents=[sock_parent], help="Run Protection Center and Workload audit")
-    sub.add_parser("dashboard", parents=[sock_parent], help="Open the Crimson Nocturne GTK4 dashboard")
+    sub.add_parser("dashboard", parents=[sock_parent], help="Open the GTK4 dashboard")
     sub.add_parser("tray", parents=[sock_parent], help="Run the lightweight GNOME AppIndicator tray")
 
     tui_p = sub.add_parser("tui", parents=[sock_parent], help="Open the Crimson Nocturne curses TUI")

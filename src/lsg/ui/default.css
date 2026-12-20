@@ -1,4 +1,4 @@
-/* Linux System Guard — Hybrid Gothic Futurism / Crimson Nocturne */
+/* Linux System Guard — GTK4 dashboard stylesheet */
 
 window.lsg-window {
     background-color: @lsg_window;
@@ -36,19 +36,23 @@ scale:focus-visible > trough {
 
 selection,
 label > selection,
-label > selection:focus-within,
 text > selection,
-text > selection:focus-within,
 entry > text > selection,
-entry > text > selection:focus-within,
 spinbutton > text > selection,
-spinbutton > text > selection:focus-within,
 textview > text > selection,
-textview > text > selection:focus-within,
 textview > text:selected,
+editablelabel > stack > text > selection {
+    background-color: transparent;
+    color: inherit;
+}
+
+label:focus > selection,
+text:focus > selection,
+entry > text:focus > selection,
+spinbutton > text:focus > selection,
+textview > text:focus > selection,
 textview > text:focus:selected,
-editablelabel > stack > text > selection,
-editablelabel > stack > text > selection:focus-within {
+editablelabel > stack > text:focus > selection {
     background-color: @lsg_accent;
     color: @lsg_text;
 }
@@ -221,18 +225,11 @@ button.lsg-nav-btn.active {
     padding: 14px 16px;
 }
 
-.lsg-card-hero,
 .lsg-card-elevated {
     background-color: @lsg_raised;
     border: 1px solid @lsg_border;
     border-radius: 10px;
     padding: 15px 18px;
-}
-
-.lsg-chart-surface {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 10px;
 }
 
 .lsg-section {
@@ -337,7 +334,6 @@ button.lsg-nav-btn.active {
 }
 
 /* Status text accents (for icons/labels, not primary big numbers) */
-.lsg-status-ok { color: @lsg_ok; }
 .lsg-status-warn { color: @lsg_warn; }
 .lsg-status-crit { color: @lsg_crit; }
 .lsg-status-suspended { color: @lsg_text_muted; }
@@ -562,13 +558,6 @@ separator {
 }
 
 /* Kernel & Process Inspector (InspectorPage) */
-.lsg-wake-row {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 8px;
-    padding: 7px 10px;
-}
-
 .lsg-search {
     background-color: @lsg_surface;
     color: @lsg_text;

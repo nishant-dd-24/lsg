@@ -37,7 +37,6 @@ from lsg.ui.widgets import (
     format_uptime,
     make_card,
     make_col_head,
-    make_count_label,
     make_dot,
     make_progress_bar,
     make_section,
@@ -637,8 +636,7 @@ class HardwarePage:
 
         # Processor load and speed
         sec_cpus = make_section("Processor load and speed", count="", spacing=10)
-        self.cpus_sec_box = sec_cpus.box
-        self.cpus_sec_box.set_tooltip_text("/proc/stat + /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
+        sec_cpus.box.set_tooltip_text("/proc/stat + /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
         assert sec_cpus.count is not None
         self.cpus_pill = sec_cpus.count
         self.cpus_pill.set_visible(False)
@@ -658,8 +656,7 @@ class HardwarePage:
 
         # Time spent idle
         sec_idle = make_section("Time spent idle", spacing=10)
-        self.idle_sec_box = sec_idle.box
-        self.idle_sec_box.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
+        sec_idle.box.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
         self.cstate_summary_lbl = Gtk.Label(label="")
         self.cstate_summary_lbl.add_css_class("lsg-num")
         self.cstate_summary_lbl.add_css_class("lsg-muted")

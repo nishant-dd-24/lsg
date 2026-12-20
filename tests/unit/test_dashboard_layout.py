@@ -659,7 +659,8 @@ assert [(s.color, s.dashed) for s in ov.history_chart._target_series] == [
 assert [(s.color, s.dashed) for s in hw.chart_cpu._target_series] == [('series_cpu', False), ('series_cpu', True)]
 assert [(s.color, s.dashed) for s in hw.chart_gpu._target_series] == [('series_gpu', False), ('series_gpu', True), ('series_memory', False)]
 assert [(s.color, s.dashed) for s in hw.chart_mem._target_series] == [('series_memory', False), ('series_memory', True)]
-assert [(s.color, s.dashed) for s in ins.tl_chart._target_series] == [('series_cpu', False), ('series_memory', False)]
+assert [(s.color, s.dashed) for s in ins.tl_chart._target_series] == [('series_cpu', False)]
+assert [(s.color, s.dashed) for s in ins.tl_mem_chart._target_series] == [('series_memory', False)]
 assert [role for _, role in _CStateResidencyBar._SEGMENTS] == ['idle_0', 'idle_1', 'idle_2', 'idle_3']
 assert [(l.role, l.square) for l in (hw.leg_c0, hw.leg_c1, hw.leg_c6, hw.leg_c8)] == [
     ('idle_0', True), ('idle_1', True), ('idle_2', True), ('idle_3', True)
@@ -4116,6 +4117,254 @@ finally:
     st.set_property('gtk-theme-name', orig_theme)
     st.set_property('gtk-application-prefer-dark-theme', orig_dark)
     set_active(DARK)
+""")
+
+
+def test_every_css_class_in_default_css_is_used_in_python():
+    from pathlib import Path
+
+    css = resources.files("lsg.ui").joinpath("default.css").read_text(encoding="utf-8")
+    css_classes = sorted(set(re.findall(r"\.(lsg-[A-Za-z0-9_-]+)", css)))
+    assert css_classes
+
+    ui_pkg = resources.files("lsg.ui")
+    py_text = "\n".join(
+        entry.read_text(encoding="utf-8")
+        for entry in ui_pkg.iterdir()
+        if entry.name.endswith(".py") and entry.name != "tray.py"
+    )
+    dynamic_classes = {
+        "lsg-bar-warn",
+        "lsg-bar-crit",
+        "lsg-dot-ok",
+        "lsg-dot-warn",
+        "lsg-dot-crit",
+        "lsg-dot-suspended",
+        "lsg-dot-unavailable",
+        "lsg-pill-warn",
+        "lsg-pill-crit",
+        "lsg-status-warn",
+        "lsg-status-crit",
+        "lsg-status-suspended",
+        "lsg-status-unavailable",
+    }
+    unused = [
+        cls
+        for cls in css_classes
+        if cls not in py_text and cls not in dynamic_classes
+    ]
+    assert not unused, f"Unused CSS classes in default.css: {unused}"
+
+    design_lines = Path("DESIGN.md").read_text(encoding="utf-8").splitlines()
+    assert len(design_lines) <= 25, len(design_lines)
+
+
+def test_inspector_history_started_date_and_split_resource_charts():
+    run_gtk("""
+from datetime import datetime, timedelta
+from unittest.mock import patch
+import cairo
+from gi.repository import Gio, GLib
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.inspector import InspectorPage, format_history_started
+from lsg.ui.palette import DARK
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+now_local = datetime.now().astimezone()
+today_dt = now_local.replace(hour=9, minute=15, second=30, microsecond=0)
+old_dt = today_dt - timedelta(days=3)
+assert format_history_started(today_dt.isoformat(), today=today_dt.date()) == '09:15:30'
+assert format_history_started(old_dt.isoformat(), today=today_dt.date()) == f"{old_dt.strftime('%b')} {old_dt.day}, {old_dt.strftime('%H:%M')}"
+
+ins = InspectorPage(query_fn=lambda *_: {'ok': True, 'boot_sessions': [], 'processes': []})
+ins.set_mode('history', notify=False, load_history=False)
+rows = [
+    {'boot_id': 'b1', 'pid': 10, 'start_ticks': 1, 'comm': 'today_proc', 'started_at': today_dt.isoformat(), 'ended_at': None, 'exit_code': None, 'peak_rss_kib': 10240},
+    {'boot_id': 'b1', 'pid': 11, 'start_ticks': 2, 'comm': 'old_proc', 'started_at': old_dt.isoformat(), 'ended_at': (old_dt + timedelta(minutes=5)).isoformat(), 'exit_code': 0, 'peak_rss_kib': 3174400},
+]
+ins.render_history_rows(rows)
+labels = [w.get_text() for w in walk(ins.hist_list_box) if isinstance(w, Gtk.Label)]
+assert today_dt.strftime('%H:%M:%S') in labels, labels
+assert f"{old_dt.strftime('%b')} {old_dt.day}, {old_dt.strftime('%H:%M')}" in labels, labels
+
+# Split CPU (%) and Memory (MiB) charts on the same time range with independent axes
+inst = {
+    'boot_id': 'b1', 'pid': 11, 'start_ticks': 2, 'ppid': 1, 'uid': 1000,
+    'comm': 'old_proc', 'started_at': old_dt.isoformat(), 'ended_at': (old_dt + timedelta(minutes=5)).isoformat(),
+    'exit_code': 0, 'peak_rss_kib': 3174400,
+}
+ins.render_process_timeline({
+    'ok': True, 'boot_id': 'b1', 'pid': 11, 'instance': inst, 'children': [], 'overlapping_events': [],
+    'samples': [
+        {'ts': old_dt.isoformat(), 'cpu_pct': 12.0, 'rss_kib': 524288},
+        {'ts': (old_dt + timedelta(minutes=2)).isoformat(), 'cpu_pct': 48.0, 'rss_kib': 2097152},
+        {'ts': (old_dt + timedelta(minutes=4)).isoformat(), 'cpu_pct': 76.5, 'rss_kib': 3174400},
+    ],
+})
+assert ins.tl_chart.get_visible() and ins.tl_mem_chart.get_visible()
+assert ins.tl_chart.unit == '%' and ins.tl_mem_chart.unit == ' MiB'
+assert ins.tl_chart.axis_range() == (0.0, 100.0)
+mem_lo, mem_hi = ins.tl_mem_chart.axis_range()
+assert mem_lo == 0.0 and mem_hi >= 3100.0 * 1.1 and mem_hi % 4 == 0, (mem_lo, mem_hi)
+assert [s.color for s in ins.tl_chart._target_series] == ['series_cpu']
+assert [s.color for s in ins.tl_mem_chart._target_series] == ['series_memory']
+
+surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 105)
+ins.tl_chart._on_draw(ins.tl_chart, cairo.Context(surf), 320, 105)
+ins.tl_mem_chart._on_draw(ins.tl_mem_chart, cairo.Context(surf), 320, 105)
+
+# Multi-core CPU > 100% expands CPU axis above 100%
+ins.render_process_timeline({
+    'ok': True, 'boot_id': 'b1', 'pid': 11, 'instance': inst, 'children': [], 'overlapping_events': [],
+    'samples': [
+        {'ts': old_dt.isoformat(), 'cpu_pct': 140.0, 'rss_kib': 16384},
+        {'ts': (old_dt + timedelta(minutes=2)).isoformat(), 'cpu_pct': 240.0, 'rss_kib': 32768},
+    ],
+})
+cpu_lo, cpu_hi = ins.tl_chart.axis_range()
+assert cpu_lo == 0.0 and cpu_hi >= 240.0 and cpu_hi % 4 == 0, (cpu_lo, cpu_hi)
+
+# < 2 samples hides second chart cleanly
+ins.render_process_timeline({
+    'ok': True, 'boot_id': 'b1', 'pid': 11, 'instance': inst, 'children': [], 'overlapping_events': [],
+    'samples': [],
+})
+assert not ins.tl_mem_chart.get_visible()
+
+# Full window stays <= 437 px wide with past-day Started dates
+with (
+    patch('lsg.ui.dashboard.query_daemon', return_value=None),
+    patch('lsg.ui.inspector.query_daemon', return_value=None),
+    patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+):
+    app = LsgDashboardApp()
+    app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    def _check():
+        app.page_inspector.set_mode('history', notify=False, load_history=False)
+        app.page_inspector.render_history_rows(rows)
+        app._select_page('inspector')
+        assert app.win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+        app.win.close()
+        app.quit()
+        return False
+    GLib.timeout_add(50, _check)
+    assert app.run([]) == 0
+""")
+
+
+def test_empty_charts_draw_no_grid_or_limit_lines():
+    run_gtk("""
+import cairo
+from lsg.ui.charts import MultiSeriesChart, SparklineChart
+from lsg.ui.palette import DARK
+
+def hex_rgb(hex_str):
+    h = hex_str.lstrip('#')
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+surf_rgb = hex_rgb(DARK.surface)
+
+def render_bytes(widget, w, h):
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    widget._on_draw(widget, cairo.Context(surf), w, h)
+    surf.flush()
+    return bytes(surf.get_data()), surf.get_stride()
+
+def pixel_rgb(raw, stride, x, y):
+    off = y * stride + x * 4
+    return (raw[off + 2], raw[off + 1], raw[off])
+
+sp = SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=50.0, crit_threshold=80.0, height=80)
+sp.set_series([], empty_text='No readings yet')
+raw_sp, st_sp = render_bytes(sp, 240, 80)
+# Along x=10 and x=230 (inside plot surface, outside centred text), every interior y must be pure surface (no grid or limit lines)
+for x in (10, 230):
+    for y in range(6, 74):
+        assert pixel_rgb(raw_sp, st_sp, x, y) == surf_rgb, (x, y, pixel_rgb(raw_sp, st_sp, x, y))
+
+ms = MultiSeriesChart(height=160, unit='%')
+ms.set_series_list([], empty_text='Select a process to see its usage over time')
+raw_ms, st_ms = render_bytes(ms, 320, 160)
+for x in (12, 308):
+    for y in range(8, 152):
+        assert pixel_rgb(raw_ms, st_ms, x, y) == surf_rgb, (x, y, pixel_rgb(raw_ms, st_ms, x, y))
+""")
+
+
+def test_unfocused_number_field_does_not_keep_crimson_selection():
+    run_gtk("""
+import io
+import cairo
+gi.require_version('Gdk', '4.0')
+gi.require_version('Gsk', '4.0')
+gi.require_version('Graphene', '1.0')
+from gi.repository import Gdk, GLib, Graphene, Gsk
+from lsg.common.config import load_config
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.pages import SettingsPage
+from lsg.ui.palette import DARK
+
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(12):
+        while ctx.pending():
+            ctx.iteration(False)
+
+def count_accent_pixels(widget):
+    w, h = widget.get_width(), widget.get_height()
+    assert w > 0 and h > 0
+    bg = Gdk.RGBA()
+    bg.parse(DARK.window)
+    snap = Gtk.Snapshot()
+    snap.append_color(bg, Graphene.Rect().init(0, 0, w, h))
+    ch = widget.get_first_child()
+    while ch:
+        widget.snapshot_child(ch, snap)
+        ch = ch.get_next_sibling()
+    ren = Gsk.CairoRenderer()
+    ren.realize(None)
+    tex = ren.render_texture(snap.to_node(), Graphene.Rect().init(0, 0, w, h))
+    png = tex.save_to_png_bytes().get_data()
+    ren.unrealize()
+    surf = cairo.ImageSurface.create_from_png(io.BytesIO(png))
+    surf.flush()
+    raw = bytes(surf.get_data())
+    accent = (0x8C, 0x24, 0x34)
+    return sum(1 for i in range(0, len(raw), 4) if (raw[i + 2], raw[i + 1], raw[i]) == accent)
+
+app = LsgDashboardApp()
+app._load_css()
+st = SettingsPage(load_config(), lambda *_: None)
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+win.set_default_size(600, 600)
+win.set_child(st.root)
+win.present()
+pump()
+
+st.sp_dwell.grab_focus()
+pump()
+assert count_accent_pixels(st.sp_dwell) > 0
+
+st.sw_observe.grab_focus()
+pump()
+assert count_accent_pixels(st.sp_dwell) == 0
+
+st.sp_dwell.grab_focus()
+pump()
+assert count_accent_pixels(st.sp_dwell) > 0
+st.sp_cooldown.grab_focus()
+pump()
+assert count_accent_pixels(st.sp_dwell) == 0
+
+win.destroy()
+app.do_shutdown()
 """)
 
 
