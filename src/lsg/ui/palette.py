@@ -24,7 +24,17 @@ class Palette:
     accent_border: str
     accent_dim: str
     accent_bg: str
+    accent_line: str
+    focus: str
     selection_bg: str
+    bar: str
+    series_cpu: str
+    series_gpu: str
+    series_memory: str
+    idle_0: str
+    idle_1: str
+    idle_2: str
+    idle_3: str
     ok: str
     ok_bg: str
     ok_border: str
@@ -50,7 +60,7 @@ DARK = Palette(
     raised_hover="#202330",
     border="#252834",
     text="#ECEEF2",
-    text_muted="#8B92A3",
+    text_muted="#9AA1B2",
     unavailable="#6E7687",
     unavailable_bg="#14161D",
     unavailable_dot="#5E6577",
@@ -59,7 +69,17 @@ DARK = Palette(
     accent_border="#A83043",
     accent_dim="#5A1A26",
     accent_bg="#2A131A",
+    accent_line="#C8475B",
+    focus="#E0657A",
     selection_bg="#1E151B",
+    bar="#7C879E",
+    series_cpu="#2B78DC",
+    series_gpu="#BC85F7",
+    series_memory="#0AA88A",
+    idle_0="#CFE1FB",
+    idle_1="#8DB7F2",
+    idle_2="#4F8DE0",
+    idle_3="#3C72BE",
     ok="#6EC89B",
     ok_bg="#13251E",
     ok_border="#244738",
@@ -68,7 +88,7 @@ DARK = Palette(
     warn_border="#4D3A1F",
     notice_bg="#1A1714",
     warn_tile_bg="#1C1712",
-    crit="#E04F5F",
+    crit="#F0707E",
     crit_bg="#2A1419",
     crit_border="#57232C",
     crit_tile_bg="#221318",

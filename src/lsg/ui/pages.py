@@ -116,10 +116,10 @@ class _CStateResidencyBar(Gtk.DrawingArea):
     """Lightweight static stacked Cairo bar showing aggregated C-state residency."""
 
     _SEGMENTS = (
-        ("C0 Active", "accent"),
-        ("C1", "warn"),
-        ("C6", "secondary"),
-        ("C8/C10", "ok"),
+        ("C0 Active", "idle_0"),
+        ("C1", "idle_1"),
+        ("C6", "idle_2"),
+        ("C8/C10", "idle_3"),
     )
 
     def __init__(self) -> None:
@@ -246,17 +246,17 @@ class OverviewPage:
 
         self.cpu_card, self.cpu_val, self.cpu_pill, self.cpu_detail, self.cpu_chart, self.cpu_fan_badge = self._make_kpi_card(
             "CPU",
-            SparklineChart(min_val=25.0, max_val=105.0, warn_threshold=cpu_t["warn_temp_c"], crit_threshold=cpu_t["crit_temp_c"], height=78),
+            SparklineChart(min_val=25.0, max_val=105.0, warn_threshold=cpu_t["warn_temp_c"], crit_threshold=cpu_t["crit_temp_c"], height=78, base_color="series_cpu"),
             fan_placeholder="CPU Fan —",
         )
         self.gpu_card, self.gpu_val, self.gpu_pill, self.gpu_detail, self.gpu_chart, self.gpu_fan_badge = self._make_kpi_card(
             "NVIDIA dGPU",
-            SparklineChart(min_val=25.0, max_val=95.0, warn_threshold=gpu_t["warn_temp_c"], crit_threshold=gpu_t["crit_temp_c"], height=78),
+            SparklineChart(min_val=25.0, max_val=95.0, warn_threshold=gpu_t["warn_temp_c"], crit_threshold=gpu_t["crit_temp_c"], height=78, base_color="series_gpu"),
             fan_placeholder="GPU Fan —",
         )
         self.mem_card, self.mem_val, self.mem_pill, self.mem_detail, self.mem_chart, _ = self._make_kpi_card(
             "Memory & storage",
-            SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=mem_t["warn_used_pct"], crit_threshold=mem_t["crit_used_pct"], height=78),
+            SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=mem_t["warn_used_pct"], crit_threshold=mem_t["crit_used_pct"], height=78, base_color="series_memory"),
         )
         grid.append(self.cpu_card)
         grid.append(self.gpu_card)
@@ -267,17 +267,17 @@ class OverviewPage:
         hist_card = make_card(elevated=False, spacing=10)
         hist_card.set_vexpand(True)
 
-        hdr = WrapRow(8)
+        hdr = WrapRow(12)
         htitle = make_section_label("Thermal & utilization history (last 60 samples)")
         htitle.set_hexpand(True)
         htitle.set_valign(Gtk.Align.CENTER)
         hdr.append(htitle)
 
-        self.leg_cpu_t = LegendItem("CPU", "lsg-dot-crimson")
-        self.leg_gpu_t = LegendItem("GPU", "lsg-dot-warn")
-        self.leg_cpu_u = LegendItem("Load%", "lsg-dot-ok")
-        self.leg_ram_u = LegendItem("RAM%", "lsg-dot-steel")
-        for leg in (self.leg_cpu_t, self.leg_gpu_t, self.leg_cpu_u, self.leg_ram_u):
+        self.leg_cpu_t = LegendItem("CPU", "series_cpu")
+        self.leg_cpu_u = LegendItem("Load%", "series_cpu", dashed=True)
+        self.leg_gpu_t = LegendItem("GPU", "series_gpu")
+        self.leg_ram_u = LegendItem("RAM%", "series_memory")
+        for leg in (self.leg_cpu_t, self.leg_cpu_u, self.leg_gpu_t, self.leg_ram_u):
             hdr.append(leg)
         hist_card.append(hdr)
 
@@ -430,10 +430,10 @@ class OverviewPage:
         self.leg_ram_u.set_value(mem_txt)
 
         self.history_chart.set_series_list([
-            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "accent", unit="°C", fill=True),
-            ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "warn", unit="°C", fill=False),
-            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "ok", unit="%", fill=False),
-            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "secondary", unit="%", fill=False),
+            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "series_cpu", unit="°C", fill=True),
+            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "series_cpu", unit="%", fill=False, dashed=True),
+            ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "series_gpu", unit="°C", fill=False),
+            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "series_memory", unit="%", fill=False),
         ])
 
 
@@ -449,11 +449,11 @@ class HardwarePage:
 
         # Card 1: CPU
         c_cpu = make_card(spacing=8)
-        h_cpu = WrapRow(8)
+        h_cpu = WrapRow(12)
         l_cpu = make_section_label("CPU thermal & utilization")
         l_cpu.set_hexpand(True)
-        self.leg_cpu_t = LegendItem("Temp", "lsg-dot-crimson")
-        self.leg_cpu_u = LegendItem("Util", "lsg-dot-ok")
+        self.leg_cpu_t = LegendItem("Temp", "series_cpu")
+        self.leg_cpu_u = LegendItem("Util", "series_cpu", dashed=True)
         h_cpu.append(l_cpu)
         h_cpu.append(self.leg_cpu_t)
         h_cpu.append(self.leg_cpu_u)
@@ -464,16 +464,16 @@ class HardwarePage:
 
         # Card 2: GPU
         c_gpu = make_card(spacing=8)
-        h_gpu = WrapRow(8)
+        h_gpu = WrapRow(12)
         l_gpu = make_section_label("NVIDIA dGPU telemetry")
         l_gpu.set_hexpand(True)
-        self.leg_gpu_t = LegendItem("Temp", "lsg-dot-warn")
-        self.leg_gpu_v = LegendItem("VRAM%", "lsg-dot-crimson")
-        self.leg_gpu_u = LegendItem("Util", "lsg-dot-ok")
+        self.leg_gpu_t = LegendItem("Temp", "series_gpu")
+        self.leg_gpu_u = LegendItem("Util", "series_gpu", dashed=True)
+        self.leg_gpu_v = LegendItem("VRAM%", "series_memory")
         h_gpu.append(l_gpu)
         h_gpu.append(self.leg_gpu_t)
-        h_gpu.append(self.leg_gpu_v)
         h_gpu.append(self.leg_gpu_u)
+        h_gpu.append(self.leg_gpu_v)
         self.chart_gpu = MultiSeriesChart(height=155, unit="")
         c_gpu.append(h_gpu)
         c_gpu.append(self.chart_gpu)
@@ -482,11 +482,11 @@ class HardwarePage:
 
         # Card 3: Memory & Swap full-width chart
         c_mem = make_card(spacing=8)
-        h_mem = WrapRow(8)
+        h_mem = WrapRow(12)
         l_mem = make_section_label("Memory & swap utilization")
         l_mem.set_hexpand(True)
-        self.leg_mem_u = LegendItem("RAM", "lsg-dot-crimson")
-        self.leg_swap_u = LegendItem("Swap", "lsg-dot-warn")
+        self.leg_mem_u = LegendItem("RAM", "series_memory")
+        self.leg_swap_u = LegendItem("Swap", "series_memory", dashed=True)
         h_mem.append(l_mem)
         h_mem.append(self.leg_mem_u)
         h_mem.append(self.leg_swap_u)
@@ -565,11 +565,11 @@ class HardwarePage:
         self.cstate_bar.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
         cstate_card.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
 
-        leg_row = WrapRow(8)
-        self.leg_c0 = LegendItem("C0 Active", "lsg-dot-crimson")
-        self.leg_c1 = LegendItem("C1", "lsg-dot-warn")
-        self.leg_c6 = LegendItem("C6", "lsg-dot-steel")
-        self.leg_c8 = LegendItem("C8/C10", "lsg-dot-ok")
+        leg_row = WrapRow(12)
+        self.leg_c0 = LegendItem("C0 Active", "idle_0", square=True)
+        self.leg_c1 = LegendItem("C1", "idle_1", square=True)
+        self.leg_c6 = LegendItem("C6", "idle_2", square=True)
+        self.leg_c8 = LegendItem("C8/C10", "idle_3", square=True)
         for leg in (self.leg_c0, self.leg_c1, self.leg_c6, self.leg_c8):
             leg_row.append(leg)
 
@@ -645,8 +645,8 @@ class HardwarePage:
         self.leg_cpu_t.set_value(format_reading(readings, "cpu.temp_c")[0])
         self.leg_cpu_u.set_value(format_reading(readings, "cpu.util_pct")[0])
         self.chart_cpu.set_series_list([
-            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "accent", fill=True),
-            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "ok", fill=False),
+            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "series_cpu", fill=True),
+            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "series_cpu", fill=False, dashed=True),
         ])
 
         gpu_txt, gpu_st = format_reading(readings, "gpu.temp_c")
@@ -657,16 +657,16 @@ class HardwarePage:
             self.chart_gpu.set_series_list([], empty_text="dGPU Sleeping (D3cold) · Zero-Wake")
         else:
             self.chart_gpu.set_series_list([
-                ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "warn", fill=True),
-                ChartSeries("VRAM %", _series_values(series, "gpu.vram_pct"), "accent", fill=False),
-                ChartSeries("GPU Util", _series_values(series, "gpu.util_pct"), "ok", fill=False),
+                ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "series_gpu", fill=True),
+                ChartSeries("GPU Util", _series_values(series, "gpu.util_pct"), "series_gpu", fill=False, dashed=True),
+                ChartSeries("VRAM %", _series_values(series, "gpu.vram_pct"), "series_memory", fill=False),
             ])
 
         self.leg_mem_u.set_value(format_reading(readings, "memory.used_pct")[0])
         self.leg_swap_u.set_value(format_reading(readings, "swap.used_pct")[0])
         self.chart_mem.set_series_list([
-            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "accent", fill=True),
-            ChartSeries("Swap Used", _series_values(series, "swap.used_pct"), "warn", fill=False),
+            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "series_memory", fill=True),
+            ChartSeries("Swap Used", _series_values(series, "swap.used_pct"), "series_memory", fill=False, dashed=True),
         ])
 
         self._update_silicon_matrix(deep, cfg)
@@ -1236,8 +1236,8 @@ class WorkloadsPage:
                 top.append(vram_lbl)
                 top.append(btn)
 
-                bar = make_progress_bar("crimson")
-                update_progress_bar(bar, vram_mib / max(1.0, total_vram), "crimson")
+                bar = make_progress_bar("OK")
+                update_progress_bar(bar, vram_mib / max(1.0, total_vram), "OK")
                 card.append(top)
                 card.append(bar)
                 self.ollama_box.append(card)
@@ -1298,8 +1298,8 @@ class WorkloadsPage:
                     actions.append(b_kill)
                     top.append(actions)
 
-                bar = make_progress_bar("crimson")
-                update_progress_bar(bar, mib / max(1.0, total_vram), "crimson")
+                bar = make_progress_bar("OK")
+                update_progress_bar(bar, mib / max(1.0, total_vram), "OK")
                 card.append(top)
                 card.append(bar)
                 self.gpu_box.append(card)

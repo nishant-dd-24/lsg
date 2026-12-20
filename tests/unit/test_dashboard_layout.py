@@ -149,7 +149,7 @@ col = make_col_head('Local time')
 assert col.get_text() == 'Local time'
 assert col.has_css_class('lsg-col-head')
 
-leg = LegendItem('CPU', 'lsg-dot-crimson')
+leg = LegendItem('CPU', 'series_cpu')
 assert leg.val_lbl.has_css_class('lsg-num') and not leg.val_lbl.has_css_class('lsg-mono')
 
 num_row = TelemetryRow('Active Bitmask')
@@ -296,6 +296,7 @@ assert max(found.values()) <= 420, found
 def test_overview_ram_legend_matches_its_line():
     run_gtk("""
 from lsg.ui.pages import OverviewPage
+from lsg.ui.widgets import LegendItem
 from lsg.common.config import load_config
 
 def walk(w):
@@ -307,8 +308,11 @@ def walk(w):
 
 page = OverviewPage(load_config())
 ram = next(w for w in walk(page.root) if isinstance(w, Gtk.Label) and w.get_text().startswith('RAM%'))
-classes = [c for s in walk(ram.get_parent()) for c in s.get_css_classes()]
-assert 'lsg-dot-steel' in classes, classes
+leg = ram.get_parent()
+assert isinstance(leg, LegendItem)
+assert leg.role == 'series_memory' and not leg.dashed and not leg.square
+assert not leg.has_css_class('lsg-pill')
+assert isinstance(leg.swatch, Gtk.DrawingArea)
 """)
 
 
@@ -458,11 +462,11 @@ def draw_pixel(draw_fn, w, h, x, y):
 
 sp = SparklineChart()
 ms = MultiSeriesChart()
-ms.set_series_list([ChartSeries('CPU', [50.0, 50.0], 'accent')])
+ms.set_series_list([ChartSeries('CPU', [50.0, 50.0], 'series_cpu')])
 cs = _CStateResidencyBar()
 cs.set_buckets({'C0 Active': 100.0, 'C1': 0.0, 'C6': 0.0, 'C8/C10': 0.0})
 
-alt = replace(DARK, surface='#204060', accent='#A03050')
+alt = replace(DARK, surface='#204060', series_cpu='#A03050', idle_0='#105090')
 try:
     set_active(DARK)
     sp_dark = draw_pixel(lambda cr, w, h: sp._on_draw(sp, cr, w, h), 80, 40, 12, 4)
@@ -479,7 +483,197 @@ finally:
     set_active(DARK)
 
 assert sp_dark == (0x12, 0x14, 0x1A) and sp_alt == (0x20, 0x40, 0x60), (sp_dark, sp_alt)
-assert cs_dark == (0x8C, 0x24, 0x34) and cs_alt == (0xA0, 0x30, 0x50), (cs_dark, cs_alt)
+assert cs_dark == (0xCF, 0xE1, 0xFB) and cs_alt == (0x10, 0x50, 0x90), (cs_dark, cs_alt)
 assert ms_bg_dark == (0x12, 0x14, 0x1A) and ms_bg_alt == (0x20, 0x40, 0x60), (ms_bg_dark, ms_bg_alt)
-assert ms_line_dark == (0x8C, 0x24, 0x34) and ms_line_alt == (0xA0, 0x30, 0x50), (ms_line_dark, ms_line_alt)
+assert ms_line_dark == (0x2B, 0x78, 0xDC) and ms_line_alt == (0xA0, 0x30, 0x50), (ms_line_dark, ms_line_alt)
+""")
+
+
+def _wcag_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    channels = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _wcag_contrast(fg: str, bg: str) -> float:
+    l1, l2 = _wcag_luminance(fg), _wcag_luminance(bg)
+    if l1 < l2:
+        l1, l2 = l2, l1
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def test_palette_wcag_contrast():
+    from lsg.ui.palette import DARK
+
+    for bg in ("window", "surface", "raised"):
+        for fg in ("text", "text_muted", "ok", "warn", "crit", "focus"):
+            ratio = _wcag_contrast(getattr(DARK, fg), getattr(DARK, bg))
+            assert ratio >= 4.5, f"{fg} on {bg}: {ratio:.2f} < 4.5"
+
+    for fg, bg in (("ok", "ok_bg"), ("warn", "warn_bg"), ("crit", "crit_bg"), ("text", "accent")):
+        ratio = _wcag_contrast(getattr(DARK, fg), getattr(DARK, bg))
+        assert ratio >= 4.5, f"{fg} on {bg}: {ratio:.2f} < 4.5"
+
+    for fg in ("series_cpu", "series_gpu", "series_memory", "bar", "accent_line", "focus", "idle_0", "idle_1", "idle_2", "idle_3"):
+        ratio = _wcag_contrast(getattr(DARK, fg), DARK.surface)
+        assert ratio >= 3.0, f"{fg} on surface: {ratio:.2f} < 3.0"
+
+
+def test_charts_and_legends_use_subject_roles_not_status_roles():
+    run_gtk("""
+import cairo
+from lsg.common.config import load_config
+from lsg.ui.charts import ChartSeries, MultiSeriesChart, SparklineChart
+from lsg.ui.inspector import InspectorPage
+from lsg.ui.pages import HardwarePage, OverviewPage, _CStateResidencyBar
+from lsg.ui.palette import rgb
+from lsg.ui.widgets import LegendItem
+
+STATUS_ROLES = {'ok', 'warn', 'crit', 'ok_bg', 'warn_bg', 'crit_bg', 'unavailable', 'suspended'}
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+cfg = load_config()
+pts = [{'ts': f't{i}', 'value': 40.0 + i, 'status': 'OK'} for i in range(5)]
+data = {
+    'daemon_up': True, 'paused': False, 'procmon_connected': True, 'boot_id': 'b1',
+    'readings': {
+        'cpu.temp_c': {'value': 60.0, 'status': 'OK', 'unit': '°C'},
+        'cpu.util_pct': {'value': 25.0, 'status': 'OK', 'unit': '%'},
+        'gpu.temp_c': {'value': 52.0, 'status': 'OK', 'unit': '°C'},
+        'gpu.util_pct': {'value': 15.0, 'status': 'OK', 'unit': '%'},
+        'gpu.vram_pct': {'value': 50.0, 'status': 'OK', 'unit': '%'},
+        'memory.used_pct': {'value': 48.0, 'status': 'OK', 'unit': '%'},
+        'swap.used_pct': {'value': 4.0, 'status': 'OK', 'unit': '%'},
+    },
+    'series': {k: pts for k in ('cpu.temp_c', 'cpu.util_pct', 'gpu.temp_c', 'gpu.util_pct', 'gpu.vram_pct', 'memory.used_pct', 'swap.used_pct')},
+    'deep': {
+        'cores': [{'core_id': 0, 'kind': 'P', 'label': 'Core 0', 'temp_c': 60.0}],
+        'cpus': [{'cpu_id': 0, 'kind': 'P', 'freq_mhz': 3000.0, 'util_pct': 20.0, 'cstate_pct': {'C0': 20.0, 'C6': 80.0}}],
+    },
+    'events': [], 'gpu_wake_events': [], 'recovery': None,
+    'audit': {'sysrq': {'value': 244}, 'writeback': {}, 'ntfs_shared': {}},
+}
+
+ov = OverviewPage(cfg); ov.update(data, cfg)
+hw = HardwarePage(cfg); hw.update(data, cfg)
+ins = InspectorPage(query_fn=lambda *_: {'ok': True, 'boot_sessions': [], 'processes': []})
+ins.render_process_timeline({
+    'ok': True, 'boot_id': 'b1', 'pid': 10,
+    'instance': {'boot_id': 'b1', 'pid': 10, 'start_ticks': 1, 'comm': 'app', 'started_at': '2026-12-20T09:00:00+00:00', 'exit_code': 0},
+    'samples': [
+        {'ts': '2026-12-20T09:00:00+00:00', 'cpu_pct': 10.0, 'rss_kib': 10240},
+        {'ts': '2026-12-20T09:01:00+00:00', 'cpu_pct': 20.0, 'rss_kib': 20480},
+    ],
+    'children': [], 'overlapping_events': [],
+})
+
+for page in (ov, hw, ins):
+    for w in walk(page.root):
+        if isinstance(w, MultiSeriesChart):
+            for s in w._target_series:
+                assert s.color not in STATUS_ROLES, (s.label, s.color)
+        elif isinstance(w, SparklineChart):
+            assert w.base_color not in STATUS_ROLES, w.base_color
+        elif isinstance(w, LegendItem):
+            assert w.role not in STATUS_ROLES and not w.role.startswith('lsg-dot-'), w.role
+            assert not w.has_css_class('lsg-pill')
+
+assert (ov.cpu_chart.base_color, ov.gpu_chart.base_color, ov.mem_chart.base_color) == ('series_cpu', 'series_gpu', 'series_memory')
+assert [(s.color, s.dashed) for s in ov.history_chart._target_series] == [
+    ('series_cpu', False), ('series_cpu', True), ('series_gpu', False), ('series_memory', False)
+]
+assert [(s.color, s.dashed) for s in hw.chart_cpu._target_series] == [('series_cpu', False), ('series_cpu', True)]
+assert [(s.color, s.dashed) for s in hw.chart_gpu._target_series] == [('series_gpu', False), ('series_gpu', True), ('series_memory', False)]
+assert [(s.color, s.dashed) for s in hw.chart_mem._target_series] == [('series_memory', False), ('series_memory', True)]
+assert [(s.color, s.dashed) for s in ins.tl_chart._target_series] == [('series_cpu', False), ('series_memory', False)]
+assert [role for _, role in _CStateResidencyBar._SEGMENTS] == ['idle_0', 'idle_1', 'idle_2', 'idle_3']
+assert [(l.role, l.square) for l in (hw.leg_c0, hw.leg_c1, hw.leg_c6, hw.leg_c8)] == [
+    ('idle_0', True), ('idle_1', True), ('idle_2', True), ('idle_3', True)
+]
+
+# Sparkline returns subject colour below limits and turns warn/crit past limits
+sp = SparklineChart(warn_threshold=70.0, crit_threshold=90.0, base_color='series_gpu')
+sp.set_series([40.0, 50.0]); assert sp._active_color() == rgb('series_gpu')
+sp.set_series([40.0, 75.0]); assert sp._active_color() == rgb('warn')
+sp.set_series([40.0, 95.0]); assert sp._active_color() == rgb('crit')
+
+# Dashed flag survives MultiSeriesChart copies and draws gaps in line and legend swatch
+ms = MultiSeriesChart()
+ms.set_series_list([ChartSeries('CPU Util', [50.0, 50.0, 50.0], 'series_cpu', dashed=True)])
+ms.cancel_animation(snap=True)
+assert ms._series[0].dashed is True
+
+surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 160, 60)
+ms._on_draw(ms, cairo.Context(surf), 160, 60)
+surf.flush()
+data_bytes = bytes(surf.get_data())
+stride = surf.get_stride()
+target_rgb = tuple(round(c * 255) for c in rgb('series_cpu'))
+row_matches = [
+    sum(1 for y in range(25, 35) if (data_bytes[y * stride + x * 4 + 2], data_bytes[y * stride + x * 4 + 1], data_bytes[y * stride + x * 4]) == target_rgb) > 0
+    for x in range(55, 135)
+]
+assert any(row_matches) and not all(row_matches), 'Expected dashed gaps in MultiSeriesChart line'
+
+sw_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 18, 12)
+hw.leg_cpu_u._on_draw_swatch(hw.leg_cpu_u.swatch, cairo.Context(sw_surf), 18, 12)
+sw_surf.flush()
+sw_bytes = bytes(sw_surf.get_data())
+sw_stride = sw_surf.get_stride()
+sw_cols = [(sw_bytes[6 * sw_stride + x * 4 + 2], sw_bytes[6 * sw_stride + x * 4 + 1], sw_bytes[6 * sw_stride + x * 4]) == target_rgb for x in range(1, 17)]
+assert any(sw_cols) and not all(sw_cols), sw_cols
+""")
+
+
+def test_bars_focus_visible_and_css_contrast_rules():
+    css = resources.files("lsg.ui").joinpath("default.css").read_text()
+    assert ".lsg-dot-crimson" not in css
+    assert ".lsg-dot-steel" not in css
+    assert ".lsg-bar-ok" not in css
+    assert not re.search(r"@lsg_unavailable\b", css)
+    assert not re.search(r"@lsg_unavailable_dot\b", css)
+    assert "*:focus-visible" in css
+    assert "@lsg_focus" in css
+
+    run_gtk("""
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.widgets import make_progress_bar, update_progress_bar
+
+app = LsgDashboardApp()
+app._load_css()
+
+for initial in ('OK', 'crimson', 'UNAVAILABLE'):
+    bar = make_progress_bar(initial)
+    assert not any(bar.has_css_class(c) for c in ('lsg-bar-ok', 'lsg-bar-warn', 'lsg-bar-crit'))
+    update_progress_bar(bar, 0.5, 'OK')
+    assert not any(bar.has_css_class(c) for c in ('lsg-bar-ok', 'lsg-bar-warn', 'lsg-bar-crit'))
+    update_progress_bar(bar, 0.8, 'WARN')
+    assert bar.has_css_class('lsg-bar-warn') and not bar.has_css_class('lsg-bar-ok')
+    update_progress_bar(bar, 0.95, 'CRIT')
+    assert bar.has_css_class('lsg-bar-crit') and not bar.has_css_class('lsg-bar-warn')
+
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+lb = Gtk.LinkButton(uri='https://example.com', label='Docs')
+sw = Gtk.Switch(); sw.add_css_class('lsg-switch'); sw.set_active(True)
+btn = Gtk.Button(label='Action'); btn.add_css_class('lsg-btn')
+box.append(lb); box.append(sw); box.append(btn)
+win.set_child(box)
+win.present()
+from gi.repository import GLib
+ctx = GLib.MainContext.default()
+for _ in range(5):
+    while ctx.pending():
+        ctx.iteration(False)
+lc = lb.get_color()
+assert (round(lc.red * 255), round(lc.green * 255), round(lc.blue * 255)) == (0xE0, 0x65, 0x7A)
+win.destroy()
 """)

@@ -692,9 +692,9 @@ class InspectorPage:
 
         # Resource Curve
         sec_curve, _ = self._make_drawer_section("Resource curve (60s checkpoints)", "process_samples")
-        curve_leg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.tl_leg_cpu = LegendItem("CPU%", "lsg-dot-crimson")
-        self.tl_leg_rss = LegendItem("RSS", "lsg-dot-steel")
+        curve_leg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.tl_leg_cpu = LegendItem("CPU%", "series_cpu")
+        self.tl_leg_rss = LegendItem("RSS", "series_memory")
         curve_leg.append(self.tl_leg_cpu)
         curve_leg.append(self.tl_leg_rss)
         self.tl_chart = MultiSeriesChart(height=150, unit="")
@@ -1146,11 +1146,11 @@ class InspectorPage:
             series_list: list[ChartSeries] = []
             if len(cpu_vals) >= 2:
                 series_list.append(
-                    ChartSeries("CPU%", cpu_vals, "accent", unit="%", min_val=0.0, max_val=max(100.0, max(cpu_vals)), fill=True)
+                    ChartSeries("CPU%", cpu_vals, "series_cpu", unit="%", min_val=0.0, max_val=max(100.0, max(cpu_vals)), fill=True)
                 )
             if len(rss_vals) >= 2:
                 series_list.append(
-                    ChartSeries("RSS", rss_vals, "secondary", unit="MiB", min_val=0.0, max_val=max(10.0, max(rss_vals) * 1.15), fill=False)
+                    ChartSeries("RSS", rss_vals, "series_memory", unit="MiB", min_val=0.0, max_val=max(10.0, max(rss_vals) * 1.15), fill=False)
                 )
             self.tl_chart.set_series_list(series_list)
             self.tl_chart_note.set_text(

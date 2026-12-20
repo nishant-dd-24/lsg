@@ -10,7 +10,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
-from lsg.ui.charts import ease_out_cubic
+from lsg.ui.charts import ease_out_cubic, stroke_series_style
+from lsg.ui.palette import rgb
 
 
 def clear_box(box: Gtk.Box) -> None:
@@ -89,7 +90,7 @@ def update_dot(dot: Gtk.Box, status: str) -> None:
 class AnimatedProgressBar(Gtk.ProgressBar):
     """ProgressBar with VSync ~350ms cubic ease-out transitions (0% CPU when settled)."""
 
-    def __init__(self, status: str = "crimson") -> None:
+    def __init__(self, status: str = "OK") -> None:
         super().__init__()
         self.add_css_class("lsg-bar")
         self.set_hexpand(True)
@@ -130,10 +131,10 @@ class AnimatedProgressBar(Gtk.ProgressBar):
 
     def set_animated(self, fraction: float, status: str) -> None:
         clamped = max(0.0, min(1.0, fraction))
-        for suf in ("ok", "warn", "crit"):
+        for suf in ("warn", "crit"):
             self.remove_css_class(f"lsg-bar-{suf}")
         slug = status_slug(status)
-        if slug in ("ok", "warn", "crit"):
+        if slug in ("warn", "crit"):
             self.add_css_class(f"lsg-bar-{slug}")
 
         cur = self.get_fraction()
@@ -237,7 +238,7 @@ class AnimatedNumberLabel(Gtk.Label):
         self._tick_id = self.add_tick_callback(self._on_tick)
 
 
-def make_progress_bar(status: str = "crimson") -> AnimatedProgressBar:
+def make_progress_bar(status: str = "OK") -> AnimatedProgressBar:
     return AnimatedProgressBar(status=status)
 
 
@@ -246,23 +247,32 @@ def update_progress_bar(bar: Gtk.ProgressBar, fraction: float, status: str) -> N
         bar.set_animated(fraction, status)
         return
     bar.set_fraction(max(0.0, min(1.0, fraction)))
-    for suf in ("ok", "warn", "crit"):
+    for suf in ("warn", "crit"):
         bar.remove_css_class(f"lsg-bar-{suf}")
     slug = status_slug(status)
-    if slug in ("ok", "warn", "crit"):
+    if slug in ("warn", "crit"):
         bar.add_css_class(f"lsg-bar-{slug}")
 
 
 class LegendItem(Gtk.Box):
-    """Compact chart legend badge with colored dot, label, and live mono value."""
+    """Compact chart legend sample with drawn swatch, label, and live tabular value."""
 
-    def __init__(self, label: str, dot_hex_class: str) -> None:
+    def __init__(self, label: str, role: str, dashed: bool = False, *, square: bool = False) -> None:
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.add_css_class("lsg-pill")
-        self.dot = Gtk.Box()
-        self.dot.add_css_class("lsg-dot")
-        self.dot.add_css_class(dot_hex_class)
-        self.dot.set_valign(Gtk.Align.CENTER)
+        rgb(role)
+        self.role = role
+        self.dashed = dashed
+        self.square = square
+
+        self.swatch = Gtk.DrawingArea()
+        self.swatch.set_valign(Gtk.Align.CENTER)
+        if square:
+            self.swatch.set_content_width(10)
+            self.swatch.set_content_height(10)
+        else:
+            self.swatch.set_content_width(18)
+            self.swatch.set_content_height(12)
+        self.swatch.set_draw_func(self._on_draw_swatch)
 
         self.name_lbl = Gtk.Label(label=label)
         self.name_lbl.add_css_class("lsg-muted")
@@ -270,9 +280,26 @@ class LegendItem(Gtk.Box):
         self.val_lbl = Gtk.Label(label="—")
         self.val_lbl.add_css_class("lsg-num")
 
-        self.append(self.dot)
+        self.append(self.swatch)
         self.append(self.name_lbl)
         self.append(self.val_lbl)
+
+    def _on_draw_swatch(self, _area: Gtk.DrawingArea, cr: Any, w: int, h: int) -> None:
+        color = rgb(self.role)
+        if self.square:
+            side = float(min(w, h))
+            x = (w - side) / 2.0
+            y = (h - side) / 2.0
+            cr.set_source_rgb(*color)
+            cr.rectangle(x, y, side, side)
+            cr.fill()
+            return
+        y = h / 2.0
+        stroke_series_style(cr, color, dashed=self.dashed)
+        pad = 1.0 if self.dashed else 2.0
+        cr.move_to(pad, y)
+        cr.line_to(max(pad, w - pad), y)
+        cr.stroke()
 
     def set_value(self, text: str) -> None:
         self.val_lbl.set_text(text)

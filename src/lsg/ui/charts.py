@@ -18,6 +18,8 @@ from lsg.ui.palette import rgb
 
 _CHART_ANIM_US = 350_000  # ~350ms VSync eased transition
 _BASE_TEXT_PX = 13.0  # chart font sizes and label gaps below are drawn for this text size
+SERIES_LINE_WIDTH = 2.0
+SERIES_DASH_PATTERN = (6.0, 4.0)
 
 
 @dataclass
@@ -29,6 +31,22 @@ class ChartSeries:
     min_val: float = 0.0
     max_val: float = 100.0
     fill: bool = False
+    dashed: bool = False
+
+
+def stroke_series_style(
+    cr: cairo.Context, color_rgb: tuple[float, float, float], dashed: bool = False
+) -> None:
+    """Apply consistent line width, caps, and optional dash pattern for series and legend swatches."""
+    cr.set_source_rgb(*color_rgb)
+    cr.set_line_width(SERIES_LINE_WIDTH)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    if dashed:
+        cr.set_line_cap(cairo.LINE_CAP_BUTT)
+        cr.set_dash(SERIES_DASH_PATTERN)
+    else:
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_dash([])
 
 
 def ease_out_cubic(t: float) -> float:
@@ -215,12 +233,12 @@ def _draw_surface_and_grid(
 
         if show_labels and frac in label_fracs:
             layout, _, lh = tick_layouts[frac]
-            cr.set_source_rgba(*muted_rgb, 0.65)
+            cr.set_source_rgb(*muted_rgb)
             cr.move_to(8.0, gy - lh / 2.0)
             PangoCairo.show_layout(cr, layout)
 
     if show_labels:
-        cr.set_source_rgba(*muted_rgb, 0.65)
+        cr.set_source_rgb(*muted_rgb)
         max_layout, _, _ = tick_layouts[0.0]
         cr.move_to(8.0, plot_y)
         PangoCairo.show_layout(cr, max_layout)
@@ -244,7 +262,7 @@ def _draw_empty_text(
     layout, width, height = _make_chart_layout(widget, cr, text, size)
     if width > pw and pw > 1.0:
         layout, width, height = _make_chart_layout(widget, cr, text, size * pw / width)
-    cr.set_source_rgba(*rgb("text_muted"), 0.85)
+    cr.set_source_rgb(*rgb("text_muted"))
     cr.move_to(px + (pw - width) / 2.0, y - height / 2.0)
     PangoCairo.show_layout(cr, layout)
 
@@ -456,16 +474,13 @@ class SparklineChart(Gtk.DrawingArea):
         cr.line_to(pts[0][0], py + ph)
         cr.close_path()
         grad = cairo.LinearGradient(0.0, py, 0.0, py + ph)
-        grad.add_color_stop_rgba(0.0, *color, 0.34)
+        grad.add_color_stop_rgba(0.0, *color, 0.24)
         grad.add_color_stop_rgba(1.0, *color, 0.02)
         cr.set_source(grad)
         cr.fill()
 
         _trace_smooth_points(cr, pts, py, py + ph)
-        cr.set_source_rgb(*color)
-        cr.set_line_width(2.0)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        stroke_series_style(cr, color, dashed=False)
         cr.stroke()
         cr.restore()
 
@@ -514,6 +529,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
                     min_val=s.min_val,
                     max_val=s.max_val,
                     fill=s.fill,
+                    dashed=s.dashed,
                 )
                 for s in self._target_series
             ]
@@ -548,6 +564,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
                     min_val=tgt.min_val,
                     max_val=tgt.max_val,
                     fill=tgt.fill,
+                    dashed=tgt.dashed,
                 )
             )
         self._series = updated
@@ -568,6 +585,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
                 min_val=s.min_val,
                 max_val=s.max_val,
                 fill=s.fill,
+                dashed=s.dashed,
             )
             for s in series_list
         ]
@@ -578,7 +596,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
         same = (
             len(normalized) == len(self._target_series)
             and all(
-                a.label == b.label and a.values == b.values and a.color == b.color
+                a.label == b.label and a.values == b.values and a.color == b.color and a.dashed == b.dashed
                 for a, b in zip(normalized, self._target_series)
             )
         )
@@ -592,7 +610,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
         any_animatable = any(len(s.values) >= 2 and s.label in prev_by_label for s in normalized)
         if not any_animatable or not self.get_mapped():
             self._series = [
-                ChartSeries(s.label, list(s.values), s.color, s.unit, s.min_val, s.max_val, s.fill)
+                ChartSeries(s.label, list(s.values), s.color, s.unit, s.min_val, s.max_val, s.fill, s.dashed)
                 for s in normalized
             ]
             if self.get_mapped() or not any_animatable:
@@ -666,10 +684,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
                 cr.fill()
 
             _trace_smooth_points(cr, pts, py, py + ph)
-            cr.set_source_rgb(*series_rgb)
-            cr.set_line_width(2.0)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            stroke_series_style(cr, series_rgb, dashed=series.dashed)
             cr.stroke()
             cr.restore()
 
