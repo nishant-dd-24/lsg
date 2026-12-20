@@ -119,12 +119,8 @@ headerbar.lsg-header {
 }
 
 .lsg-brand {
-    background-color: @lsg_raised;
-    border: 1px solid @lsg_border;
-    border-left: 3px solid @lsg_accent;
-    border-radius: 9px;
-    padding: 10px 12px;
-    margin-bottom: 10px;
+    padding: 6px 8px 10px 8px;
+    margin-bottom: 6px;
 }
 
 .lsg-brand-mark {
@@ -157,9 +153,8 @@ button.lsg-nav-btn {
     background-image: none;
     color: @lsg_text_muted;
     border: 1px solid transparent;
-    border-left: 3px solid transparent;
     border-radius: 8px;
-    padding: 9px 11px;
+    padding: 9px 12px;
     font-weight: 500;
     box-shadow: none;
     transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
@@ -169,7 +164,6 @@ button.lsg-nav-btn:hover {
     background-color: @lsg_card;
     color: @lsg_text;
     border-color: @lsg_border;
-    border-left-color: @lsg_accent_dim;
 }
 
 /* Icon-only sidebar for narrow windows */
@@ -182,8 +176,7 @@ button.lsg-nav-btn:hover {
 button.lsg-nav-btn.active {
     background-color: @lsg_raised;
     color: @lsg_text;
-    border-color: @lsg_border;
-    border-left: 3px solid @lsg_accent;
+    border-color: @lsg_accent_line;
     font-weight: 600;
 }
 
@@ -200,7 +193,6 @@ button.lsg-nav-btn.active {
     border: 1px solid @lsg_border;
     border-radius: 10px;
     padding: 14px 16px;
-    transition: border-color 150ms ease-out, background-color 150ms ease-out;
 }
 
 .lsg-card-hero,
@@ -209,19 +201,12 @@ button.lsg-nav-btn.active {
     border: 1px solid @lsg_border;
     border-radius: 10px;
     padding: 15px 18px;
-    transition: border-color 150ms ease-out, background-color 150ms ease-out;
-}
-
-.lsg-card:hover,
-.lsg-card-hero:hover,
-.lsg-card-elevated:hover {
-    border-color: @lsg_accent_dim;
 }
 
 .lsg-chart-surface {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;
-    border-radius: 8px;
+    border-radius: 10px;
 }
 
 .lsg-section {
@@ -282,7 +267,7 @@ button.lsg-nav-btn.active {
 .lsg-dot {
     min-width: 8px;
     min-height: 8px;
-    border-radius: 4px;
+    border-radius: 6px;
     background-color: @lsg_text_muted;
 }
 
@@ -317,7 +302,7 @@ button.lsg-nav-btn.active {
 .lsg-service-pill {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;
-    border-radius: 999px;
+    border-radius: 6px;
     padding: 4px 11px;
 }
 
@@ -335,7 +320,6 @@ button.lsg-nav-btn.active {
     background-color: @lsg_surface;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-bottom: 2px solid @lsg_accent;
     border-radius: 6px;
     padding: 4px 9px;
     font-family: monospace;
@@ -356,7 +340,7 @@ button.lsg-btn {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 12px;
     font-weight: 600;
     box-shadow: none;
@@ -373,7 +357,7 @@ button.lsg-btn-primary {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_accent_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 14px;
     font-weight: 600;
     box-shadow: none;
@@ -389,7 +373,7 @@ button.lsg-btn-danger {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_accent;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 11px;
     font-weight: 600;
     box-shadow: none;
@@ -400,28 +384,35 @@ button.lsg-btn-danger:hover {
     background-color: @lsg_accent;
 }
 
-button.lsg-filter-btn {
-    background-color: @lsg_card;
+.lsg-segmented {
+    background-color: @lsg_surface;
+    border: 1px solid @lsg_border;
+    border-radius: 8px;
+    padding: 3px;
+}
+
+button.lsg-segment {
+    background-color: transparent;
     background-image: none;
     color: @lsg_text_muted;
-    border: 1px solid @lsg_border;
-    border-radius: 999px;
-    padding: 4px 12px;
-    font-size: 0.85rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 0.92rem;
     font-weight: 600;
     box-shadow: none;
-    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
 }
 
-button.lsg-filter-btn:hover {
+button.lsg-segment:hover {
     color: @lsg_text;
+    background-color: @lsg_card;
+}
+
+button.lsg-segment:checked {
     background-color: @lsg_raised;
-}
-
-button.lsg-filter-btn.active {
-    background-color: @lsg_accent_dim;
     color: @lsg_text;
-    border-color: @lsg_accent;
+    border-color: @lsg_accent_line;
 }
 
 /* Progress Bars */
@@ -430,7 +421,7 @@ progressbar > trough,
 progressbar.lsg-bar trough {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;
-    border-radius: 5px;
+    border-radius: 6px;
     min-height: 7px;
 }
 
@@ -439,7 +430,7 @@ progressbar > trough > progress,
 progressbar.lsg-bar progress {
     background-color: @lsg_bar;
     border-color: @lsg_bar;
-    border-radius: 4px;
+    border-radius: 6px;
     min-height: 7px;
 }
 
@@ -459,7 +450,7 @@ spinbutton.lsg-spin {
     background-color: @lsg_surface;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     font-variant-numeric: tabular-nums;
 }
 
@@ -580,7 +571,7 @@ switch.lsg-switch:checked > slider {
 .lsg-cpu-cell {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 7px 9px;
 }
 
@@ -611,8 +602,7 @@ switch.lsg-switch:checked > slider {
 .lsg-wake-row {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;
-    border-left: 3px solid @lsg_warn;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 7px 10px;
 }
 
@@ -620,7 +610,7 @@ switch.lsg-switch:checked > slider {
     background-color: @lsg_surface;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 4px 10px;
     font-size: 0.92rem;
 }
@@ -630,7 +620,7 @@ button.lsg-proc-row {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 10px;
     box-shadow: none;
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
@@ -642,9 +632,10 @@ button.lsg-proc-row:hover {
 }
 
 button.lsg-proc-row.active {
-    background-color: @lsg_selection_bg;
-    border-color: @lsg_accent;
-    border-left: 3px solid @lsg_accent;
+    background-color: @lsg_raised;
+    border-color: @lsg_accent_line;
+    color: @lsg_text;
+    font-weight: 600;
 }
 
 .lsg-drawer-section {
@@ -654,43 +645,11 @@ button.lsg-proc-row.active {
     padding: 9px 11px;
 }
 
-/* Inspector History (90d) Mode & Lifecycle Drawer */
-.lsg-mode-switch {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 8px;
-    padding: 3px;
-}
-
-button.lsg-mode-btn {
-    background-color: transparent;
-    background-image: none;
-    color: @lsg_text_muted;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 5px 14px;
-    font-size: 0.92rem;
-    font-weight: 600;
-    box-shadow: none;
-    transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
-}
-
-button.lsg-mode-btn:hover {
-    color: @lsg_text;
-    background-color: @lsg_raised;
-}
-
-button.lsg-mode-btn.active {
-    background-color: @lsg_accent_dim;
-    color: @lsg_text;
-    border-color: @lsg_accent;
-}
-
+/* Inspector History (90d) Notices & Lifecycle Drawer */
 .lsg-banner-info {
     background-color: @lsg_notice_bg;
     border: 1px solid @lsg_warn_border;
-    border-left: 3px solid @lsg_warn;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 9px 12px;
 }
 
@@ -700,7 +659,7 @@ dropdown.lsg-dropdown > button {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 10px;
     box-shadow: none;
 }
@@ -727,7 +686,7 @@ popover.menu > contents {
     background-color: @lsg_surface;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 8px;
+    border-radius: 10px;
 }
 
 dropdown popover listview > row.activatable:hover,
@@ -757,7 +716,7 @@ button.lsg-hist-row {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 7px 10px;
     box-shadow: none;
     transition: background-color 120ms ease-out, border-color 120ms ease-out;
@@ -769,9 +728,10 @@ button.lsg-hist-row:hover {
 }
 
 button.lsg-hist-row.active {
-    background-color: @lsg_selection_bg;
-    border-color: @lsg_accent;
-    border-left: 3px solid @lsg_accent;
+    background-color: @lsg_raised;
+    border-color: @lsg_accent_line;
+    color: @lsg_text;
+    font-weight: 600;
 }
 
 button.lsg-lineage-pill {
@@ -779,7 +739,7 @@ button.lsg-lineage-pill {
     background-image: none;
     color: @lsg_text;
     border: 1px solid @lsg_border;
-    border-radius: 999px;
+    border-radius: 6px;
     padding: 3px 10px;
     font-family: monospace;
     font-size: 0.85rem;

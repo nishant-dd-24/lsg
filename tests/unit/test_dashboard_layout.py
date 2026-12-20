@@ -922,6 +922,7 @@ assert c0_lbl.get_visible() is True and c0_lbl.get_text() == '60.0°C' and not c
 assert c1_lbl.has_css_class('lsg-status-crit') and not c1_lbl.has_css_class('lsg-pill')
 
 ins = InspectorPage(query_fn=lambda *_: {'ok': True, 'boot_sessions': [], 'processes': []})
+ins.set_mode('live', notify=False, load_history=False)
 ins.update({
     'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [],
     'gpu_wake_events': [{'id': 1, 'ts': '2026-12-20T09:00:00+00:00', 'category': 'gpu_wake', 'data': {'started_at': 'a', 'culprits': [{'comm': 'nvidia-smi', 'pid': 10}]}}],
@@ -962,4 +963,228 @@ c_lbl = next(w for w in wk_labels if w.get_text() == 'Up 3 hours (healthy)')
 assert c_lbl.get_visible() is True and not c_lbl.has_css_class('lsg-pill')
 assert not next(w for w in wk_labels if w.get_text() == '1 running').has_css_class('lsg-pill')
 assert not next(w for w in wk_labels if w.get_text() == '1 defined').has_css_class('lsg-pill')
+""")
+
+
+def test_css_borders_radii_and_non_clickable_surfaces():
+    raw_css = resources.files("lsg.ui").joinpath("default.css").read_text()
+    css = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.S)
+
+    for prop, val in re.findall(r"(border-(?:left|right|top|bottom)(?:-width)?)\s*:\s*([^;]+);", css):
+        for px in re.findall(r"(\d+(?:\.\d+)?)px", val):
+            assert float(px) <= 1.0, f"{prop}: {val}"
+
+    for prop, val in re.findall(r"\b(border|border-width)\s*:\s*([^;]+);", css):
+        for px in re.findall(r"(\d+(?:\.\d+)?)px", val):
+            assert float(px) <= 1.0, f"{prop}: {val}"
+
+    blocks = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+    for selector, body in blocks:
+        sel = " ".join(selector.split())
+        radii = re.findall(r"border-radius\s*:\s*([^;]+);", body)
+        for radius in radii:
+            tokens = radius.split()
+            for tok in tokens:
+                if tok == "999px":
+                    assert "switch" in sel, f"999px used outside switch in {sel}"
+                else:
+                    assert tok in ("6px", "8px", "10px"), f"Unexpected radius {tok} in {sel}"
+
+        if any(card in sel for card in (".lsg-card", ".lsg-card-hero", ".lsg-card-elevated")):
+            assert ":hover" not in sel, sel
+            assert "transition" not in body, sel
+
+        if sel == ".lsg-brand":
+            assert "background-color" not in body and "border" not in body and "border-radius" not in body
+
+        if sel == ".lsg-keycap":
+            assert "border-bottom" not in body
+
+        if sel == ".lsg-banner-info":
+            assert "border-left" not in body
+
+
+def test_make_section_and_segmented_toggle_controls():
+    run_gtk("""
+import time
+from unittest.mock import patch
+gi.require_version('Graphene', '1.0')
+from gi.repository import GLib, Graphene
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.inspector import InspectorPage
+from lsg.ui.pages import EventsPage
+from lsg.ui.widgets import Section, SegmentedControl, make_section
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+sec_plain = make_section('Core temperatures')
+assert isinstance(sec_plain, Section)
+assert sec_plain.box.get_orientation() == Gtk.Orientation.VERTICAL
+assert sec_plain.count is None
+assert not any(c.startswith('lsg-card') for c in sec_plain.box.get_css_classes())
+
+box, header, count_lbl = make_section('Events', count='120 events', spacing=12)
+assert count_lbl is not None and count_lbl.get_text() == '120 events'
+assert count_lbl.has_css_class('lsg-muted') and count_lbl.has_css_class('lsg-num')
+assert count_lbl.get_valign() == Gtk.Align.CENTER
+assert box.get_spacing() == 12
+btn_tail = Gtk.Button(label='Export')
+header.append(btn_tail)
+
+win = Gtk.Window()
+win.set_default_size(600, 200)
+win.set_child(box)
+win.present()
+ctx = GLib.MainContext.default()
+for _ in range(5):
+    while ctx.pending():
+        ctx.iteration(False)
+title_lbl = header.get_first_child()
+x_title = title_lbl.compute_point(header, Graphene.Point().init(0, 0))[1].x
+x_count = count_lbl.compute_point(header, Graphene.Point().init(0, 0))[1].x
+x_tail = btn_tail.compute_point(header, Graphene.Point().init(0, 0))[1].x
+assert x_title < x_count < x_tail and (x_tail - x_count) > 100, (x_title, x_count, x_tail)
+win.destroy()
+assert box.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
+
+# Events severity filter: grouped ToggleButtons, CSS, mouse/keyboard/code updates
+ev = EventsPage(lambda: None)
+ev_renders = []
+orig_render = ev._render_rows
+ev._render_rows = lambda: (ev_renders.append(ev._filter), orig_render())
+ev.update({'events': [
+    {'id': 1, 'ts': '2026-12-20T09:00:00+00:00', 'severity': 'INFO', 'category': 'daemon', 'message': 'ok'},
+    {'id': 2, 'ts': '2026-12-20T09:01:00+00:00', 'severity': 'WARN', 'category': 'memory', 'message': 'high'},
+    {'id': 3, 'ts': '2026-12-20T09:02:00+00:00', 'severity': 'CRITICAL', 'category': 'thermal', 'message': 'hot'},
+]})
+ev_renders.clear()
+for b in ev._filter_btns.values():
+    assert isinstance(b, Gtk.ToggleButton)
+    assert b.get_accessible_role() == Gtk.AccessibleRole.TOGGLE_BUTTON
+    assert b.get_focusable() and b.get_can_focus()
+    assert b.has_css_class('lsg-segment')
+assert ev._filter_seg.has_css_class('lsg-segmented')
+assert ev._filter_btns['ALL'].get_active() is True
+
+ev._filter_btns['WARN'].set_active(True)
+assert ev._filter == 'WARN' and ev._filter_btns['ALL'].get_active() is False
+assert ev_renders == ['WARN']
+
+ev._filter_btns['CRITICAL'].emit('clicked')
+assert ev._filter == 'CRITICAL' and ev._filter_btns['WARN'].get_active() is False
+assert ev_renders == ['WARN', 'CRITICAL']
+
+ev._set_filter('INFO')
+assert ev._filter_btns['INFO'].get_active() is True
+assert ev_renders == ['WARN', 'CRITICAL', 'INFO']
+
+# Inspector mode, sort, and time segmented controls
+rpc_calls = []
+mode_changes = []
+def fake_query(cmd, extra=None):
+    rpc_calls.append((cmd, extra))
+    if cmd == 'boot_sessions':
+        return {'ok': True, 'boot_sessions': []}
+    return {'ok': True, 'processes': []}
+
+ins = InspectorPage(
+    inspect_fn=lambda pid: {'ok': False, 'pid': pid, 'error': 'none'},
+    on_mode_changed=mode_changes.append,
+    query_fn=fake_query,
+)
+for grp in (ins._mode_seg, ins._sort_seg, ins._time_seg):
+    assert isinstance(grp, SegmentedControl)
+    assert grp.has_css_class('lsg-segmented')
+    for b in grp.buttons.values():
+        assert isinstance(b, Gtk.ToggleButton)
+        assert b.get_accessible_role() == Gtk.AccessibleRole.TOGGLE_BUTTON
+        assert b.has_css_class('lsg-segment')
+
+assert ins.btn_mode_live.get_active() is True
+with patch.object(ins, 'refresh_history') as m_ref:
+    ins.btn_mode_history.set_active(True)
+    assert ins.mode == 'history'
+    assert ins.btn_mode_live.get_active() is False
+    assert mode_changes == ['history']
+    assert m_ref.call_count == 1
+
+    ins.set_mode('live')
+    assert ins.btn_mode_live.get_active() is True
+    assert ins.btn_mode_history.get_active() is False
+    assert mode_changes == ['history', 'live']
+    assert m_ref.call_count == 1
+
+    ins.set_mode('history', notify=False, load_history=False)
+    assert ins.btn_mode_history.get_active() is True
+    assert mode_changes == ['history', 'live']
+    assert m_ref.call_count == 1
+
+ins.set_mode('live', notify=False, load_history=False)
+ins.update({
+    'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [],
+    'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'cpus': [], 'processes': [
+        {'pid': 20, 'state': 'S', 'comm': 'b', 'threads': 2, 'rss_kib': 4096},
+        {'pid': 10, 'state': 'R', 'comm': 'a', 'threads': 1, 'rss_kib': 1024},
+    ]},
+})
+sort_renders = []
+orig_proc_render = ins._render_process_table
+ins._render_process_table = lambda: (sort_renders.append(ins._sort_mode), orig_proc_render())
+ins.sort_buttons['pid'].set_active(True)
+assert ins._sort_mode == 'pid' and list(ins._proc_buttons) == [10, 20]
+assert sort_renders == ['pid']
+ins.sort_buttons['threads'].emit('clicked')
+assert ins._sort_mode == 'threads' and list(ins._proc_buttons) == [20, 10]
+assert sort_renders == ['pid', 'threads']
+ins._set_sort_mode('rss')
+assert ins.sort_buttons['rss'].get_active() is True and list(ins._proc_buttons) == [20, 10]
+assert sort_renders == ['pid', 'threads', 'rss']
+
+hist_loads = []
+ins.load_process_history = lambda: hist_loads.append(ins._hist_since)
+ins.time_buttons['24h'].set_active(True)
+assert ins._hist_since == '24h' and hist_loads == ['24h']
+ins._set_time_filter('7d')
+assert ins.time_buttons['7d'].get_active() is True and hist_loads == ['24h', '7d']
+
+with patch.object(ins, 'refresh_history') as m_ref:
+    ins.open_boot_history('boot-x')
+    assert ins.time_buttons['90d'].get_active() is True
+    assert ins.btn_mode_history.get_active() is True
+    assert hist_loads == ['24h', '7d']
+    assert m_ref.call_count == 1
+
+# Verify brand has no box, keyboard activate() works on segmented toggles, and selected rows stay marked
+app = LsgDashboardApp()
+app._load_css()
+sidebar = app._build_sidebar()
+brand = next(w for w in walk(sidebar) if w.has_css_class('lsg-brand'))
+assert brand is not None
+w_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+w_box.append(sidebar)
+w_box.append(ins.root)
+test_win = Gtk.Window()
+test_win.add_css_class('lsg-window')
+test_win.set_child(w_box)
+test_win.present()
+for _ in range(5):
+    while ctx.pending():
+        ctx.iteration(False)
+ins.set_mode('history', notify=False, load_history=False)
+ins.btn_mode_live.activate()
+deadline = time.monotonic() + 1.0
+while not ins.btn_mode_live.get_active() and time.monotonic() < deadline:
+    while ctx.pending():
+        ctx.iteration(False)
+    time.sleep(0.01)
+assert ins.btn_mode_live.get_active() is True and ins.mode == 'live'
+with patch('lsg.ui.inspector.GLib.idle_add'):
+    ins.select_pid(10)
+assert ins._proc_buttons[10].has_css_class('active')
+test_win.destroy()
 """)

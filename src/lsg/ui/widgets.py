@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import re
-from typing import Any
+from typing import Any, Callable, NamedTuple, Sequence
 
 import gi
 
@@ -12,6 +12,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
 from lsg.ui.charts import ease_out_cubic, stroke_series_style
+from lsg.ui.layouts import WrapRow
 from lsg.ui.palette import rgb
 
 
@@ -45,6 +46,88 @@ def make_card(elevated: bool = False, spacing: int = 8) -> Gtk.Box:
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
     box.add_css_class("lsg-card-elevated" if elevated else "lsg-card")
     return box
+
+
+class Section(NamedTuple):
+    """Plain section container with a wrapping header row and optional count label."""
+
+    box: Gtk.Box
+    header: WrapRow
+    count: Gtk.Label | None
+
+
+def make_section(title: str, count: str | None = None, spacing: int = 10) -> Section:
+    """Create a borderless, background-free section with a wrapping header and optional count."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    header = WrapRow(8)
+    heading = make_section_label(title)
+    heading.set_valign(Gtk.Align.CENTER)
+    header.append(heading)
+
+    count_lbl: Gtk.Label | None = None
+    if count is not None:
+        count_lbl = make_count_label(count)
+        count_lbl.set_hexpand(True)
+        header.append(count_lbl)
+    else:
+        heading.set_hexpand(True)
+
+    box.append(header)
+    return Section(box=box, header=header, count=count_lbl)
+
+
+class SegmentedControl(Gtk.Box):
+    """Connected group of Gtk.ToggleButtons acting as a single-selection segmented control."""
+
+    def __init__(
+        self,
+        options: Sequence[tuple[str, str]],
+        active_key: str,
+        on_change: Callable[[str], None],
+        *,
+        accessible_name: str | None = None,
+    ) -> None:
+        super().__init__(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=2,
+            accessible_role=Gtk.AccessibleRole.GROUP,
+        )
+        self.add_css_class("lsg-segmented")
+        if accessible_name:
+            self.update_property([Gtk.AccessibleProperty.LABEL], [accessible_name])
+        self.buttons: dict[str, Gtk.ToggleButton] = {}
+        self._on_change = on_change
+        self._syncing = False
+
+        first: Gtk.ToggleButton | None = None
+        for key, label in options:
+            btn = Gtk.ToggleButton(label=label)
+            btn.add_css_class("lsg-segment")
+            if first is None:
+                first = btn
+            else:
+                btn.set_group(first)
+            if key == active_key:
+                btn.set_active(True)
+            btn.connect("toggled", self._on_btn_toggled, key)
+            self.buttons[key] = btn
+            self.append(btn)
+
+    def _on_btn_toggled(self, btn: Gtk.ToggleButton, key: str) -> None:
+        if self._syncing or not btn.get_active():
+            return
+        self._on_change(key)
+
+    def set_selected(self, key: str) -> None:
+        """Select a segment without re-firing the change callback."""
+        btn = self.buttons.get(key)
+        if btn is None or btn.get_active():
+            return
+        self._syncing = True
+        try:
+            btn.set_active(True)
+        finally:
+            self._syncing = False
 
 
 def make_section_label(text: str) -> Gtk.Label:

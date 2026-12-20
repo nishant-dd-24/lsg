@@ -24,6 +24,7 @@ from lsg.ui.palette import rgb
 from lsg.ui.widgets import (
     AnimatedNumberLabel,
     LegendItem,
+    SegmentedControl,
     TelemetryRow,
     clear_box,
     format_local_time,
@@ -1541,15 +1542,15 @@ class EventsPage:
         self.hdr_lbl.set_valign(Gtk.Align.CENTER)
         hdr.append(self.hdr_lbl)
 
-        self._filter_btns: dict[str, Gtk.Button] = {}
-        for sev in ("ALL", "INFO", "WARN", "CRITICAL"):
-            btn = Gtk.Button(label="All" if sev == "ALL" else sev)
-            btn.add_css_class("lsg-filter-btn")
-            if sev == "ALL":
-                btn.add_css_class("active")
-            btn.connect("clicked", lambda _, s=sev: self._set_filter(s))
-            self._filter_btns[sev] = btn
-            hdr.append(btn)
+        self._filter_seg = SegmentedControl(
+            [(sev, "All" if sev == "ALL" else sev) for sev in ("ALL", "INFO", "WARN", "CRITICAL")],
+            active_key=self._filter,
+            on_change=self._set_filter,
+            accessible_name="Filter events by severity",
+        )
+        self._filter_seg.set_valign(Gtk.Align.CENTER)
+        self._filter_btns: dict[str, Gtk.ToggleButton] = self._filter_seg.buttons
+        hdr.append(self._filter_seg)
 
         btn_exp = Gtk.Button(label="Export JSON")
         btn_exp.add_css_class("lsg-btn")
@@ -1576,12 +1577,10 @@ class EventsPage:
         self.root.append(self.table_card)
 
     def _set_filter(self, sev: str) -> None:
+        if sev not in self._filter_btns:
+            return
         self._filter = sev
-        for key, btn in self._filter_btns.items():
-            if key == sev:
-                btn.add_css_class("active")
-            else:
-                btn.remove_css_class("active")
+        self._filter_seg.set_selected(sev)
         self._render_rows()
 
     def update(self, data: dict[str, Any]) -> None:

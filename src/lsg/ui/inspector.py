@@ -16,6 +16,7 @@ from lsg.ui.charts import ChartSeries, MultiSeriesChart
 from lsg.ui.layouts import Columns, WrapRow
 from lsg.ui.widgets import (
     LegendItem,
+    SegmentedControl,
     TelemetryRow,
     clear_box,
     format_local_time,
@@ -261,21 +262,17 @@ class InspectorPage:
         mode_title.set_hexpand(True)
         mode_title.set_valign(Gtk.Align.CENTER)
 
-        mode_switch = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        mode_switch.add_css_class("lsg-mode-switch")
-        self.btn_mode_live = Gtk.Button(label="Live Kernel")
-        self.btn_mode_live.add_css_class("lsg-mode-btn")
-        self.btn_mode_live.add_css_class("active")
-        self.btn_mode_live.connect("clicked", lambda *_: self.set_mode("live"))
-
-        self.btn_mode_history = Gtk.Button(label="History (90d)")
-        self.btn_mode_history.add_css_class("lsg-mode-btn")
-        self.btn_mode_history.connect("clicked", lambda *_: self.set_mode("history"))
-
-        mode_switch.append(self.btn_mode_live)
-        mode_switch.append(self.btn_mode_history)
+        self._mode_seg = SegmentedControl(
+            [("live", "Live Kernel"), ("history", "History (90d)")],
+            active_key=self._mode,
+            on_change=self.set_mode,
+            accessible_name="Inspector view mode",
+        )
+        self._mode_seg.set_valign(Gtk.Align.CENTER)
+        self.btn_mode_live: Gtk.ToggleButton = self._mode_seg.buttons["live"]
+        self.btn_mode_history: Gtk.ToggleButton = self._mode_seg.buttons["history"]
         mode_hdr.append(mode_title)
-        mode_hdr.append(mode_switch)
+        mode_hdr.append(self._mode_seg)
         self.root.append(mode_hdr)
 
         self.mode_stack = Gtk.Stack()
@@ -299,12 +296,7 @@ class InspectorPage:
         target = "history" if mode == "history" else "live"
         changed = target != self._mode
         self._mode = target
-        if target == "live":
-            self.btn_mode_live.add_css_class("active")
-            self.btn_mode_history.remove_css_class("active")
-        else:
-            self.btn_mode_history.add_css_class("active")
-            self.btn_mode_live.remove_css_class("active")
+        self._mode_seg.set_selected(target)
         self.mode_stack.set_visible_child_name(target)
         if changed and notify and self._on_mode_changed is not None:
             self._on_mode_changed(target)
@@ -409,16 +401,14 @@ class InspectorPage:
         self.search_entry.set_placeholder_text("Filter by comm, pid, or cmdline...")
         self.search_entry.connect("search-changed", lambda *_: self._on_search_changed())
 
-        sort_row = WrapRow(6)
-        self.sort_buttons: dict[str, Gtk.Button] = {}
-        for mode, label in SORT_OPTIONS:
-            btn = Gtk.Button(label=label)
-            btn.add_css_class("lsg-filter-btn")
-            if mode == self._sort_mode:
-                btn.add_css_class("active")
-            btn.connect("clicked", lambda _, m=mode: self._set_sort_mode(m))
-            self.sort_buttons[mode] = btn
-            sort_row.append(btn)
+        self._sort_seg = SegmentedControl(
+            SORT_OPTIONS,
+            active_key=self._sort_mode,
+            on_change=self._set_sort_mode,
+            accessible_name="Sort processes",
+        )
+        self._sort_seg.set_halign(Gtk.Align.START)
+        self.sort_buttons: dict[str, Gtk.ToggleButton] = self._sort_seg.buttons
 
         proc_scroll = Gtk.ScrolledWindow()
         proc_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -430,7 +420,7 @@ class InspectorPage:
         proc_card.append(proc_hdr)
         proc_card.append(proc_src)
         proc_card.append(self.search_entry)
-        proc_card.append(sort_row)
+        proc_card.append(self._sort_seg)
         proc_card.append(proc_scroll)
         split.append(proc_card)
 
@@ -587,15 +577,15 @@ class InspectorPage:
         self.hist_search_entry.connect("activate", lambda *_: self.load_process_history())
         flt_row.append(self.hist_search_entry)
 
-        self.time_buttons: dict[str, Gtk.Button] = {}
-        for tkey in TIME_FILTERS:
-            btn = Gtk.Button(label=tkey)
-            btn.add_css_class("lsg-filter-btn")
-            if tkey == self._hist_since:
-                btn.add_css_class("active")
-            btn.connect("clicked", lambda _, k=tkey: self._set_time_filter(k))
-            self.time_buttons[tkey] = btn
-            flt_row.append(btn)
+        self._time_seg = SegmentedControl(
+            [(tkey, tkey) for tkey in TIME_FILTERS],
+            active_key=self._hist_since,
+            on_change=self._set_time_filter,
+            accessible_name="History time range",
+        )
+        self._time_seg.set_valign(Gtk.Align.CENTER)
+        self.time_buttons: dict[str, Gtk.ToggleButton] = self._time_seg.buttons
+        flt_row.append(self._time_seg)
 
         hist_src = Gtk.Label(
             label="SQLite 90-day ledger: boot_sessions · process_instances · process_samples (on-demand)"
@@ -795,11 +785,7 @@ class InspectorPage:
         """Switch to History (90d) mode pre-filtered to the given boot_id."""
         self._hist_boot_id = str(boot_id)
         self._hist_since = "90d"
-        for k, btn in self.time_buttons.items():
-            if k == "90d":
-                btn.add_css_class("active")
-            else:
-                btn.remove_css_class("active")
+        self._time_seg.set_selected("90d")
         self.set_mode("history", notify=True, load_history=False)
         self.refresh_history(reload_boots=True, preferred_boot_id=str(boot_id))
 
@@ -886,11 +872,7 @@ class InspectorPage:
 
     def _set_time_filter(self, key: str) -> None:
         self._hist_since = key
-        for k, btn in self.time_buttons.items():
-            if k == key:
-                btn.add_css_class("active")
-            else:
-                btn.remove_css_class("active")
+        self._time_seg.set_selected(key)
         self.load_process_history()
 
     def load_process_history(self) -> None:
@@ -1369,11 +1351,7 @@ class InspectorPage:
 
     def _set_sort_mode(self, mode: str) -> None:
         self._sort_mode = mode
-        for key, btn in self.sort_buttons.items():
-            if key == mode:
-                btn.add_css_class("active")
-            else:
-                btn.remove_css_class("active")
+        self._sort_seg.set_selected(mode)
         self._render_process_table()
 
     def _render_process_table(self) -> None:
