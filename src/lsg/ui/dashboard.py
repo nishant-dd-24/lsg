@@ -1,7 +1,10 @@
 """Crimson Nocturne GTK4 Dashboard for Linux System Guard (LSG)."""
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tempfile
 import threading
 import uuid
 from datetime import datetime
@@ -19,7 +22,7 @@ from lsg import __version__
 from lsg.common.client import query_daemon
 from lsg.common.config import ConfigError, load_config
 from lsg.common.logging import configure_logging
-from lsg.common.paths import user_css_file
+from lsg.common.paths import user_css_file, window_state_file
 from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
@@ -67,6 +70,76 @@ NAV_ITEMS = [
 ]
 
 _START_SERVICE_CMD = "systemctl --user start lsg.service"
+
+DEFAULT_WINDOW_WIDTH = 1100
+DEFAULT_WINDOW_HEIGHT = 720
+MIN_WINDOW_WIDTH = 360
+MIN_WINDOW_HEIGHT = 360
+MAX_WINDOW_WIDTH = 8192
+MAX_WINDOW_HEIGHT = 8192
+
+
+def _valid_window_state(width: Any, height: Any, maximized: Any) -> tuple[int, int, bool] | None:
+    for val, low, high in (
+        (width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+        (height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+    ):
+        if not (isinstance(val, int) and not isinstance(val, bool) and low <= val <= high):
+            return None
+    if not isinstance(maximized, bool):
+        return None
+    return width, height, maximized
+
+
+def load_window_state(path: Path | None = None) -> tuple[int, int, bool]:
+    """Load saved (width, height, maximized) from JSON, falling back to defaults."""
+    target = path if path is not None else window_state_file()
+    default = (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return default
+    if not isinstance(data, dict):
+        return default
+    parsed = _valid_window_state(data.get("width"), data.get("height"), data.get("maximized", False))
+    return parsed if parsed is not None else default
+
+
+def save_window_state(
+    width: int,
+    height: int,
+    maximized: bool,
+    path: Path | None = None,
+) -> bool:
+    """Persist (width, height, maximized) atomically; return False on invalid data or write error."""
+    parsed = _valid_window_state(width, height, maximized)
+    if parsed is None:
+        return False
+    valid_width, valid_height, valid_max = parsed
+    target = path if path is not None else window_state_file()
+    payload = json.dumps({"width": valid_width, "height": valid_height, "maximized": valid_max}) + "\n"
+    tmp_path: Path | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+            encoding="utf-8",
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+        os.replace(tmp_path, target)
+        return True
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
 
 
 def _announce_notice(widget: Gtk.Widget | None, message: str, *, high: bool = False) -> None:
@@ -795,10 +868,13 @@ class LsgDashboardApp(Gtk.Application):
 
         self._load_css()
 
+        width, height, maximized = load_window_state()
         self.win = Gtk.ApplicationWindow(application=self, title="Linux System Guard")
         self.win.set_icon_name("lsg")
         self.win.add_css_class("lsg-window")
-        self.win.set_default_size(1100, 720)
+        self.win.set_default_size(width, height)
+        if maximized:
+            self.win.maximize()
 
         header = Gtk.HeaderBar()
         header.add_css_class("lsg-header")
@@ -931,7 +1007,21 @@ class LsgDashboardApp(Gtk.Application):
         if surface is not None and surface.find_property("state") is not None:
             surface.connect("notify::state", lambda *_: self._on_visibility_changed(win, None))
 
-    def _on_close_request(self, _win: Gtk.ApplicationWindow) -> bool:
+    def _save_window_geometry(self, win: Gtk.Window) -> None:
+        if not isinstance(win, Gtk.Window):
+            return
+        width = win.get_property("default-width")
+        height = win.get_property("default-height")
+        maximized = bool(win.is_maximized())
+        if not maximized and (width <= 0 or height <= 0):
+            if width <= 0:
+                width = win.get_width()
+            if height <= 0:
+                height = win.get_height()
+        save_window_state(width, height, maximized)
+
+    def _on_close_request(self, win: Gtk.ApplicationWindow) -> bool:
+        self._save_window_geometry(win)
         self._stop_timers()
         self._pause_animations()
         self._send_subscribe_async(0, (), refresh_after=False, wait_briefly=True)

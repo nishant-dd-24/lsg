@@ -24,5 +24,9 @@ def user_css_file() -> Path:
     return config_dir() / "lsg.css"
 
 
+def window_state_file() -> Path:
+    return state_dir() / "window.json"
+
+
 def default_config_file() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "lsg.default.toml"

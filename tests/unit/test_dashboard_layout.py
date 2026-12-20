@@ -3647,3 +3647,244 @@ with (
     assert out.get('ok') is True
 """)
 
+
+def test_window_state_validation_and_error_handling(tmp_path, monkeypatch):
+    from pathlib import Path
+    from lsg.common.paths import window_state_file
+    from lsg.ui.dashboard import (
+        DEFAULT_WINDOW_HEIGHT,
+        DEFAULT_WINDOW_WIDTH,
+        MAX_WINDOW_HEIGHT,
+        MAX_WINDOW_WIDTH,
+        MIN_WINDOW_HEIGHT,
+        MIN_WINDOW_WIDTH,
+        load_window_state,
+        save_window_state,
+    )
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    state_path = window_state_file()
+    assert state_path == Path(tmp_path) / "lsg" / "window.json"
+
+    # Missing file -> defaults
+    assert load_window_state() == (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+
+    # Round trip at valid sizes and boundaries
+    for dims in (
+        (900, 620, False),
+        (880, 600, True),
+        (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, False),
+        (MAX_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, True),
+    ):
+        assert save_window_state(*dims) is True
+        assert load_window_state() == dims
+
+    # Broken JSON, wrong root type, invalid UTF-8, and directory at file path -> defaults
+    for raw in ("", "{bad json", "[1100, 720]", "null", '"hello"'):
+        state_path.write_text(raw, encoding="utf-8")
+        assert load_window_state() == (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+
+    state_path.write_bytes(b"\xff\xfe\xfd")
+    assert load_window_state() == (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+
+    # Absurd dimensions and wrong types -> defaults
+    bad_payloads = [
+        {"width": MIN_WINDOW_WIDTH - 1, "height": 720, "maximized": False},
+        {"width": 900, "height": MIN_WINDOW_HEIGHT - 1, "maximized": False},
+        {"width": 0, "height": 0, "maximized": False},
+        {"width": -800, "height": 720, "maximized": False},
+        {"width": MAX_WINDOW_WIDTH + 1, "height": 720, "maximized": False},
+        {"width": 1100, "height": MAX_WINDOW_HEIGHT + 1, "maximized": False},
+        {"width": 900.5, "height": 720, "maximized": False},
+        {"width": "900", "height": 720, "maximized": False},
+        {"width": True, "height": 720, "maximized": False},
+        {"width": 900, "height": False, "maximized": False},
+        {"width": 900, "height": 720, "maximized": "yes"},
+        {"width": 900, "height": 720, "maximized": 1},
+        {"height": 720, "maximized": False},
+        {"width": 900, "maximized": False},
+    ]
+    import json
+
+    for payload in bad_payloads:
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+        assert load_window_state() == (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+
+    # Unreadable file -> defaults without error
+    state_path.write_text(json.dumps({"width": 900, "height": 620, "maximized": False}), encoding="utf-8")
+    if os.geteuid() != 0:
+        state_path.chmod(0o000)
+        try:
+            assert load_window_state() == (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+        finally:
+            state_path.chmod(0o600)
+
+    state_path.unlink()
+    state_path.mkdir()
+    assert load_window_state() == (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, False)
+    state_path.rmdir()
+
+    # Unwritable folder / blocked parent path -> returns False without raising or leaving temp files
+    if os.geteuid() != 0:
+        state_path.parent.chmod(0o500)
+        try:
+            assert save_window_state(900, 620, False) is False
+            assert list(state_path.parent.iterdir()) == []
+        finally:
+            state_path.parent.chmod(0o700)
+
+    blocking_file = tmp_path / "blocked_state_home"
+    blocking_file.write_text("not a dir", encoding="utf-8")
+    monkeypatch.setenv("XDG_STATE_HOME", str(blocking_file))
+    assert save_window_state(900, 620, False) is False
+
+
+def test_dashboard_window_size_persistence():
+    run_gtk("""
+import json
+import os
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+gi.require_version('GLib', '2.0')
+from gi.repository import Gio, GLib
+import lsg.ui.dashboard as dash_mod
+from lsg.common.paths import window_state_file
+from lsg.ui.dashboard import LsgDashboardApp, load_window_state
+
+def pump(rounds=10):
+    ctx = GLib.MainContext.default()
+    for _ in range(rounds):
+        while ctx.pending():
+            ctx.iteration(False)
+
+def resize_win(win, w, h):
+    win.set_visible(False)
+    pump()
+    win.set_default_size(w, h)
+    win.present()
+    pump()
+
+def run_app(cb):
+    with (
+        patch('lsg.ui.dashboard.query_daemon', return_value=None),
+        patch('lsg.ui.inspector.query_daemon', return_value=None),
+        patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+    ):
+        app = LsgDashboardApp()
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        res = {}
+        def _step():
+            cb(app, res)
+            return False
+        GLib.timeout_add(50, _step)
+        assert app.run([]) == 0
+        return res
+
+with tempfile.TemporaryDirectory() as tmp_dir:
+    old_state = os.environ.get('XDG_STATE_HOME')
+    os.environ['XDG_STATE_HOME'] = tmp_dir
+    state_path = window_state_file()
+    try:
+        # 1. Missing file -> defaults 1100x720, not maximized; closing saves state and ignores active page
+        loaded_calls = []
+        orig_load = load_window_state
+        def spy_load(path=None):
+            val = orig_load(path)
+            loaded_calls.append(val)
+            return val
+
+        with patch('lsg.ui.dashboard.load_window_state', side_effect=spy_load):
+            def step1(app, res):
+                assert loaded_calls == [(1100, 720, False)]
+                assert app.win.is_maximized() is False
+                assert not app.error_notice.get_visible()
+                app._select_page('hardware')
+                resize_win(app.win, 880, 620)
+                app.win.close()
+                app.quit()
+                res['ok'] = True
+            assert run_app(step1).get('ok') is True
+
+        saved1 = json.loads(state_path.read_text(encoding='utf-8'))
+        assert saved1 == {'width': 880, 'height': 620, 'maximized': False}, saved1
+
+        # 2. Reopen -> restores 880x620, does not restore Hardware page, and keeps un-maximized size when maximized
+        def step2(app, res):
+            assert app._active_page == 'overview'
+            assert app.win.get_default_size() == (880, 620)
+            assert app.win.get_property('default-width') == 880
+            assert app.win.get_property('default-height') == 620
+            assert app.win.is_maximized() is False
+            app.win.maximize()
+            pump(15)
+            assert app.win.is_maximized() is True
+            app.win.close()
+            app.quit()
+            res['ok'] = True
+        assert run_app(step2).get('ok') is True
+
+        saved2 = json.loads(state_path.read_text(encoding='utf-8'))
+        assert saved2 == {'width': 880, 'height': 620, 'maximized': True}, saved2
+
+        # 3. Reopen while maximized -> starts maximized with un-maximized default size preserved
+        def step3(app, res):
+            assert app.win.is_maximized() is True
+            assert app.win.get_default_size() == (880, 620)
+            app.win.unmaximize()
+            pump(15)
+            assert app.win.is_maximized() is False
+            resize_win(app.win, 740, 560)
+            app.win.close()
+            app.quit()
+            res['ok'] = True
+        assert run_app(step3).get('ok') is True
+
+        saved3 = json.loads(state_path.read_text(encoding='utf-8'))
+        assert saved3 == {'width': 740, 'height': 560, 'maximized': False}, saved3
+
+        # 4. Broken JSON -> opens at 1100x720 with no error shown
+        state_path.write_text('{not valid json', encoding='utf-8')
+        loaded_calls.clear()
+        with patch('lsg.ui.dashboard.load_window_state', side_effect=spy_load):
+            def step4(app, res):
+                assert loaded_calls == [(1100, 720, False)]
+                assert app.win.is_maximized() is False
+                assert not app.error_notice.get_visible()
+                app.win.close()
+                app.quit()
+                res['ok'] = True
+            assert run_app(step4).get('ok') is True
+
+        # 5. Absurd values -> opens at 1100x720 with no error shown
+        state_path.write_text(json.dumps({'width': 50000, 'height': 10, 'maximized': False}), encoding='utf-8')
+        loaded_calls.clear()
+        with patch('lsg.ui.dashboard.load_window_state', side_effect=spy_load):
+            def step5(app, res):
+                assert loaded_calls == [(1100, 720, False)]
+                assert app.win.is_maximized() is False
+                assert not app.error_notice.get_visible()
+                app.win.close()
+                app.quit()
+                res['ok'] = True
+            assert run_app(step5).get('ok') is True
+
+        # 6. Unwritable state folder -> closing still succeeds cleanly without raising
+        if os.geteuid() != 0:
+            state_path.parent.chmod(0o500)
+            try:
+                def step6(app, res):
+                    app.win.close()
+                    assert app.win is None
+                    app.quit()
+                    res['ok'] = True
+                assert run_app(step6).get('ok') is True
+            finally:
+                state_path.parent.chmod(0o700)
+    finally:
+        if old_state is None:
+            os.environ.pop('XDG_STATE_HOME', None)
+        else:
+            os.environ['XDG_STATE_HOME'] = old_state
+""")
+
