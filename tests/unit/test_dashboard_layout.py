@@ -3205,3 +3205,445 @@ with (
     assert results.get('ok') is True
 """)
 
+
+def test_dashboard_shortcuts_menu_actions_and_cleanup():
+    run_gtk("""
+from unittest.mock import patch
+gi.require_version('GLib', '2.0')
+from gi.repository import Gio, GLib
+from lsg.common.runner import CommandResult
+from lsg.ui.dashboard import NAV_ITEMS, LsgDashboardApp
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def menu_entries(model):
+    out = []
+    for i in range(model.get_n_items()):
+        lbl_v = model.get_item_attribute_value(i, 'label', GLib.VariantType.new('s'))
+        act_v = model.get_item_attribute_value(i, 'action', GLib.VariantType.new('s'))
+        if lbl_v is not None:
+            out.append((lbl_v.get_string(), act_v.get_string() if act_v is not None else None))
+        sec = model.get_item_link(i, 'section')
+        if sec is not None:
+            out.extend(menu_entries(sec))
+    return out
+
+def pump(rounds=10):
+    ctx = GLib.MainContext.default()
+    for _ in range(rounds):
+        while ctx.pending():
+            ctx.iteration(False)
+
+with (
+    patch('lsg.ui.dashboard.query_daemon', return_value=None),
+    patch('lsg.ui.inspector.query_daemon', return_value=None),
+):
+    app = LsgDashboardApp()
+    app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    results = {}
+
+    def _run():
+        # Header bar main menu button has expected icon, accessible name, and items
+        assert app.btn_menu is not None
+        assert app.btn_menu.get_icon_name() == 'open-menu-symbolic'
+        assert Gtk.test_accessible_has_property(app.btn_menu, Gtk.AccessibleProperty.LABEL)
+        entries = menu_entries(app.btn_menu.get_menu_model())
+        assert entries == [
+            ('Settings', 'app.settings'),
+            ('Export report', 'app.export'),
+            ('Keyboard shortcuts', 'app.shortcuts'),
+        ], entries
+        assert app.win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+
+        # Accelerators wired for every action
+        assert '<Control>q' in app.get_accels_for_action('app.quit')
+        assert '<Control>w' in app.get_accels_for_action('app.close')
+        assert set(app.get_accels_for_action('app.refresh')) >= {'<Control>r', 'F5'}
+        assert '<Control>comma' in app.get_accels_for_action('app.settings')
+        assert '<Control>f' in app.get_accels_for_action('app.search')
+        sc_accels = set(app.get_accels_for_action('app.shortcuts'))
+        assert '<Control>question' in sc_accels and 'F1' in sc_accels
+        for idx, (key, _title, _icon) in enumerate(NAV_ITEMS, start=1):
+            assert f'<Alt>{idx}' in app.get_accels_for_action(f'app.page::{key}')
+
+        # Alt+1..8 page switching and Ctrl+comma Settings
+        for idx, (key, _title, _icon) in enumerate(NAV_ITEMS, start=1):
+            app.activate_action('page', GLib.Variant.new_string(key))
+            assert app._active_page == key
+            assert app.stack.get_visible_child_name() == key
+        app.activate_action('page', GLib.Variant.new_string('overview'))
+        app.activate_action('settings', None)
+        assert app._active_page == 'settings'
+
+        # Ctrl+F from another page switches to Inspector and focuses active search entry
+        app.activate_action('search', None)
+        pump()
+        assert app._active_page == 'inspector'
+        foc = app.win.get_focus()
+        assert foc is not None and foc.is_ancestor(app.page_inspector.search_entry)
+
+        app.page_inspector.set_mode('history', notify=False, load_history=False)
+        app.activate_action('page', GLib.Variant.new_string('overview'))
+        app.activate_action('search', None)
+        pump()
+        assert app._active_page == 'inspector'
+        foc_hist = app.win.get_focus()
+        assert foc_hist is not None and foc_hist.is_ancestor(app.page_inspector.hist_search_entry)
+
+        # Ctrl+R / F5 refresh action triggers trigger_refresh
+        with patch.object(app, 'trigger_refresh') as m_ref:
+            app.activate_action('refresh', None)
+            m_ref.assert_called_once()
+
+        # Export menu action invokes export command
+        with patch('lsg.ui.dashboard.run_command', return_value=CommandResult(('x',), 0, '', '', False, 1)) as m_exp:
+            with patch.object(app, 'trigger_refresh'):
+                app.activate_action('export', None)
+                deadline = GLib.get_monotonic_time() + 2_000_000
+                while app._export_busy and GLib.get_monotonic_time() < deadline:
+                    pump(4)
+                assert m_exp.call_count == 1
+
+        # Shortcuts window opens with two-column list, dark styling, min width <= 437, and closes cleanly
+        app.activate_action('shortcuts', None)
+        pump()
+        sc_win = app._shortcuts_win
+        assert sc_win is not None and sc_win.get_visible()
+        assert sc_win.has_css_class('lsg-window')
+        assert sc_win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+        sc_texts = [w.get_text() for w in walk(sc_win) if isinstance(w, Gtk.Label) and w.get_text()]
+        assert any('Refresh readings' in t for t in sc_texts)
+        assert any('Open Settings' in t for t in sc_texts)
+        assert any('Focus process search' in t for t in sc_texts)
+        assert any(w.has_css_class('lsg-keycap') for w in walk(sc_win))
+
+        # Close when shortcuts window is active closes only shortcuts window
+        with patch.object(app, 'get_active_window', return_value=sc_win):
+            app.activate_action('close', None)
+        pump()
+        assert app._shortcuts_win is None and app.win is not None
+
+        # Reopen shortcuts and verify Escape closes it, then test Quit (Ctrl+Q) runs close cleanup and exits cleanly
+        app.activate_action('shortcuts', None)
+        pump()
+        assert app._shortcuts_win is not None
+        sc_obs = app._shortcuts_win.observe_controllers()
+        esc_sc = next(
+            (
+                c.get_item(j)
+                for i in range(sc_obs.get_n_items())
+                for c in [sc_obs.get_item(i)]
+                if isinstance(c, Gtk.ShortcutController)
+                for j in range(c.get_n_items())
+                if c.get_item(j).get_trigger().to_string() == 'Escape'
+            ),
+            None,
+        )
+        assert esc_sc is not None
+        esc_sc.get_action().activate(Gtk.ShortcutActionFlags.EXCLUSIVE, app._shortcuts_win, None)
+        pump()
+        assert app._shortcuts_win is None and app.win is not None
+
+        app.activate_action('shortcuts', None)
+        pump()
+        assert app._shortcuts_win is not None
+        with (
+            patch.object(app, '_stop_timers', wraps=app._stop_timers) as m_stop,
+            patch.object(app, '_pause_animations', wraps=app._pause_animations) as m_pause,
+            patch.object(app, '_send_subscribe_async', wraps=app._send_subscribe_async) as m_sub,
+        ):
+            app.activate_action('quit', None)
+            assert m_stop.called
+            assert m_pause.called
+            assert any(c.args[:2] == (0, ()) and c.kwargs.get('wait_briefly') is True for c in m_sub.call_args_list)
+        assert app.win is None and app._shortcuts_win is None
+        assert app._timer_id is None and app._heartbeat_id is None
+        results['quit_ok'] = True
+        return False
+
+    GLib.timeout_add(40, _run)
+    assert app.run([]) == 0
+    assert results.get('quit_ok') is True
+
+    # Also test Close (Ctrl+W) on main window runs _on_close_request cleanup
+    app2 = LsgDashboardApp()
+    app2.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    results2 = {}
+
+    def _run2():
+        with (
+            patch.object(app2, '_stop_timers', wraps=app2._stop_timers) as m_stop,
+            patch.object(app2, '_pause_animations', wraps=app2._pause_animations) as m_pause,
+            patch.object(app2, '_send_subscribe_async', wraps=app2._send_subscribe_async) as m_sub,
+        ):
+            app2.activate_action('close', None)
+            assert m_stop.called
+            assert m_pause.called
+            assert any(c.args[:2] == (0, ()) and c.kwargs.get('wait_briefly') is True for c in m_sub.call_args_list)
+        assert app2.win is None and app2._timer_id is None and app2._heartbeat_id is None
+        results2['close_ok'] = True
+        app2.quit()
+        return False
+
+    GLib.timeout_add(40, _run2)
+    assert app2.run([]) == 0
+    assert results2.get('close_ok') is True
+""")
+
+
+def test_process_context_menus_clipboard_inspect_and_refresh_stability():
+    run_gtk("""
+from unittest.mock import patch
+gi.require_version('GLib', '2.0')
+from gi.repository import Gio, GLib
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.inspector import InspectorPage
+from lsg.ui.pages import WorkloadsPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def menu_labels(model):
+    out = []
+    for i in range(model.get_n_items()):
+        lbl_v = model.get_item_attribute_value(i, 'label', GLib.VariantType.new('s'))
+        if lbl_v is not None:
+            out.append(lbl_v.get_string())
+        sec = model.get_item_link(i, 'section')
+        if sec is not None:
+            out.extend(menu_labels(sec))
+    return out
+
+def pump(rounds=10):
+    ctx = GLib.MainContext.default()
+    for _ in range(rounds):
+        while ctx.pending():
+            ctx.iteration(False)
+
+def read_clipboard(widget):
+    cb = widget.get_clipboard()
+    out = []
+    loop = GLib.MainLoop()
+    def _done(src, res):
+        out.append(src.read_text_finish(res))
+        loop.quit()
+    cb.read_text_async(None, _done)
+    GLib.timeout_add(1500, loop.quit)
+    loop.run()
+    return out[0] if out else None
+
+def find_controllers(widget):
+    click = None
+    sc_ctrl = None
+    obs = widget.observe_controllers()
+    for i in range(obs.get_n_items()):
+        c = obs.get_item(i)
+        if isinstance(c, Gtk.GestureClick) and c.get_button() == 3:
+            click = c
+        elif isinstance(c, Gtk.ShortcutController) and any(
+            c.get_item(j).get_trigger().to_string() == 'Menu|<Shift>F10'
+            for j in range(c.get_n_items())
+        ):
+            sc_ctrl = c
+    return click, sc_ctrl
+
+app = LsgDashboardApp()
+app._load_css()
+
+# 1. Inspector live process rows: right-click, Menu/Shift+F10, Copy PID / Copy command line / Copy name, no Stop/Kill, refresh stability
+ins_toasts = []
+ins = InspectorPage(
+    inspect_fn=lambda pid: {'ok': True, 'pid': pid, 'identity': {'pid': pid, 'comm': 'worker'}, 'scheduler': {}, 'memory': {}, 'io': {}, 'fds': {'count': 0, 'sample': []}, 'threads': []},
+    query_fn=lambda *_: {'ok': True, 'boot_sessions': [], 'processes': []},
+    on_toast=ins_toasts.append,
+)
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+win.set_default_size(1100, 720)
+win.set_child(ins.root)
+win.present()
+pump()
+
+live_procs = [
+    {'pid': 1001, 'state': 'R', 'comm': 'python3', 'threads': 2, 'rss_kib': 80000, 'cpu_id': 0, 'cmdline': '/usr/bin/python3 -m app'},
+    {'pid': 1002, 'state': 'S', 'comm': 'kworker/0:1', 'threads': 1, 'rss_kib': 0, 'cpu_id': 0, 'cmdline': ''},
+]
+ins.update({'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [], 'gpu_wake_events': [], 'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'cpus': [], 'processes': live_procs}})
+pump()
+
+btn_1001 = ins._proc_buttons[1001]
+btn_1002 = ins._proc_buttons[1002]
+click1, sc1 = find_controllers(btn_1001)
+assert click1 is not None and sc1 is not None
+assert sc1.get_item(0).get_trigger().to_string() == 'Menu|<Shift>F10'
+
+# Right-click opens menu for PID 1001 with Copy PID & Copy command line, no Stop/Kill
+click1.emit('pressed', 1, 12.0, 8.0)
+pump()
+assert ins._proc_menu.popover.get_visible()
+lbls = menu_labels(ins._proc_menu.popover.get_menu_model())
+assert lbls == ['Copy PID', 'Copy command line'], lbls
+assert not any('stop' in s.lower() or 'kill' in s.lower() for s in lbls)
+
+# Refresh completely replaces process list while menu stays open -> must not crash or switch target to PID 9999
+ins.update({'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [], 'gpu_wake_events': [], 'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'cpus': [], 'processes': [
+    {'pid': 9999, 'state': 'R', 'comm': 'other', 'threads': 1, 'rss_kib': 50000, 'cpu_id': 1, 'cmdline': '/usr/bin/other'},
+]}})
+pump()
+assert ins._proc_menu.popover.get_visible()
+ins._proc_menu.popover.activate_action('proc.copy-pid', None)
+assert read_clipboard(ins._proc_menu.popover) == '1001'
+ins._proc_menu.popover.activate_action('proc.copy-command', None)
+assert read_clipboard(ins._proc_menu.popover) == '/usr/bin/python3 -m app'
+ins._proc_menu.popover.popdown()
+pump()
+
+# Process without cmdline shows Copy name and copies comm via keyboard shortcut trigger
+ins.update({'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [], 'gpu_wake_events': [], 'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'cpus': [], 'processes': live_procs}})
+pump()
+btn_1002 = ins._proc_buttons[1002]
+_, sc2 = find_controllers(btn_1002)
+sc2.get_item(0).get_action().activate(Gtk.ShortcutActionFlags.EXCLUSIVE, btn_1002, None)
+pump()
+assert ins._proc_menu.popover.get_visible()
+assert menu_labels(ins._proc_menu.popover.get_menu_model()) == ['Copy PID', 'Copy name']
+ins._proc_menu.popover.activate_action('proc.copy-command', None)
+assert read_clipboard(ins._proc_menu.popover) == 'kworker/0:1'
+ins._proc_menu.popover.popdown()
+pump()
+
+# 2. Inspector history process rows: menu items, clipboard, and refresh stability
+ins.set_mode('history', notify=False, load_history=False)
+hist_rows = [
+    {'boot_id': 'b1', 'pid': 2001, 'start_ticks': 1, 'comm': 'worker', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': None, 'exit_code': None, 'peak_rss_kib': 10240, 'cmdline': '/usr/bin/worker --fast'},
+    {'boot_id': 'b1', 'pid': 2002, 'start_ticks': 2, 'comm': 'short', 'started_at': '2026-12-20T09:01:00+00:00', 'ended_at': '2026-12-20T09:02:00+00:00', 'exit_code': 0, 'peak_rss_kib': 4096, 'cmdline': ''},
+]
+ins.render_history_rows(hist_rows)
+pump()
+hbtn = ins._hist_row_buttons[('b1', 2001, 1)]
+hclick, hsc = find_controllers(hbtn)
+assert hclick is not None and hsc is not None
+hclick.emit('pressed', 1, 10.0, 10.0)
+pump()
+assert ins._hist_menu.popover.get_visible()
+hlbls = menu_labels(ins._hist_menu.popover.get_menu_model())
+assert hlbls == ['Copy PID', 'Copy command line']
+assert not any('stop' in s.lower() or 'kill' in s.lower() for s in hlbls)
+
+ins.render_history_rows([
+    {'boot_id': 'b1', 'pid': 7777, 'start_ticks': 9, 'comm': 'new', 'started_at': '2026-12-20T09:03:00+00:00', 'ended_at': None, 'exit_code': None, 'peak_rss_kib': 1024, 'cmdline': '/usr/bin/new'},
+])
+pump()
+assert ins._hist_menu.popover.get_visible()
+ins._hist_menu.popover.activate_action('proc.copy-pid', None)
+assert read_clipboard(ins._hist_menu.popover) == '2001'
+ins._hist_menu.popover.activate_action('proc.copy-command', None)
+assert read_clipboard(ins._hist_menu.popover) == '/usr/bin/worker --fast'
+ins._hist_menu.popover.popdown()
+
+ins.render_history_rows(hist_rows)
+pump()
+hbtn2 = ins._hist_row_buttons[('b1', 2002, 2)]
+_, hsc2 = find_controllers(hbtn2)
+hsc2.get_item(0).get_action().activate(Gtk.ShortcutActionFlags.EXCLUSIVE, hbtn2, None)
+pump()
+assert menu_labels(ins._hist_menu.popover.get_menu_model()) == ['Copy PID', 'Copy name']
+ins._hist_menu.popover.popdown()
+win.set_child(None)
+win.destroy()
+
+# 3. Workloads GPU programs + full app Show in Inspector + refresh stability
+with (
+    patch('lsg.ui.dashboard.query_daemon', return_value=None),
+    patch('lsg.ui.inspector.query_daemon', return_value=None),
+    patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+):
+    app2 = LsgDashboardApp()
+    app2.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    out = {}
+
+    def _run_wk():
+        base_wk = {
+            'daemon_up': True, 'paused': False, 'tier': 1, 'scopes': [],
+            'boot_id': 'b1', 'procmon_connected': True,
+            'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'cpus': [], 'processes': [
+                {'pid': 4120, 'state': 'S', 'comm': 'Xorg', 'threads': 1, 'rss_kib': 20000, 'cpu_id': 0, 'cmdline': '/usr/lib/xorg/Xorg'},
+                {'pid': 4121, 'state': 'R', 'comm': 'ollama', 'threads': 4, 'rss_kib': 400000, 'cpu_id': 1, 'cmdline': '/usr/local/bin/ollama serve'},
+            ]},
+            'series': {}, 'events': [], 'gpu_wake_events': [], 'recovery': None, 'audit': {},
+            'workloads': {'ollama_models': [], 'docker': {'available': False}, 'vms': {'available': False}},
+            'action_refusals': {'signal': None, 'unload': None},
+        }
+        wk_data1 = {
+            **base_wk,
+            'readings': {'gpu.vram_total_mib': {'status': 'OK', 'value': 6144}, 'gpu.processes': {'status': 'OK', 'value': [
+                {'pid': 4120, 'name': '/usr/lib/xorg/Xorg', 'type': 'G', 'mib': 220},
+                {'pid': 4121, 'name': 'ollama', 'type': 'C', 'mib': 3100},
+            ]}},
+        }
+        app2._render_all(wk_data1)
+        app2._select_page('workloads')
+        pump()
+
+        row0 = app2.page_workloads.gpu_box.get_first_child()
+        row1 = row0.get_next_sibling()
+        assert row0.get_focusable() and row1.get_focusable()
+        _, wsc0 = find_controllers(row0)
+        wclick1, wsc1 = find_controllers(row1)
+        assert wsc0 is not None and wclick1 is not None and wsc1 is not None
+
+        # Protected row opens via Menu/Shift+F10 and has Copy PID, Copy name, Show in Inspector (no Stop/Kill)
+        wsc0.get_item(0).get_action().activate(Gtk.ShortcutActionFlags.EXCLUSIVE, row0, None)
+        pump()
+        plbls = menu_labels(app2.page_workloads._gpu_menu.popover.get_menu_model())
+        assert plbls == ['Copy PID', 'Copy name', 'Show in Inspector'], plbls
+        assert not any('stop' in s.lower() or 'kill' in s.lower() for s in plbls)
+        app2.page_workloads._gpu_menu.popover.popdown()
+
+        # Non-protected row opens via right-click for PID 4121, survives GPU list rebuild, and Show in Inspector jumps to PID 4121
+        wclick1.emit('pressed', 1, 16.0, 10.0)
+        pump()
+        assert app2.page_workloads._gpu_menu.popover.get_visible()
+
+        wk_data2 = {
+            **base_wk,
+            'readings': {'gpu.vram_total_mib': {'status': 'OK', 'value': 6144}, 'gpu.processes': {'status': 'OK', 'value': [
+                {'pid': 8888, 'name': 'other-gpu', 'type': 'C', 'mib': 900},
+            ]}},
+        }
+        app2._render_all(wk_data2)
+        pump()
+        assert app2.page_workloads._gpu_menu.popover.get_visible()
+        app2.page_workloads._gpu_menu.popover.activate_action('proc.copy-pid', None)
+        assert read_clipboard(app2.page_workloads._gpu_menu.popover) == '4121'
+        app2.page_workloads._gpu_menu.popover.activate_action('proc.copy-command', None)
+        assert read_clipboard(app2.page_workloads._gpu_menu.popover) == 'ollama'
+
+        app2.page_inspector.set_mode('history', notify=False, load_history=False)
+        with patch.object(app2.page_inspector, 'select_pid', wraps=app2.page_inspector.select_pid) as m_sel:
+            app2.page_workloads._gpu_menu.popover.activate_action('proc.show-in-inspector', None)
+            m_sel.assert_called_once_with(4121)
+        pump()
+        assert app2._active_page == 'inspector'
+        assert app2.page_inspector.mode == 'live'
+        assert app2.page_inspector._selected_pid == 4121
+
+        out['ok'] = True
+        app2.win.close()
+        app2.quit()
+        return False
+
+    GLib.timeout_add(40, _run_wk)
+    assert app2.run([]) == 0
+    assert out.get('ok') is True
+""")
+

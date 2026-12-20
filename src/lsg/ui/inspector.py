@@ -16,6 +16,7 @@ from lsg.ui.charts import ChartSeries, MultiSeriesChart
 from lsg.ui.layouts import Columns, EventRow, HistoryRow, ProcessRow, WrapRow, sync_stack_motion
 from lsg.ui.widgets import (
     LegendItem,
+    ProcessContextMenu,
     SegmentedControl,
     TelemetryRow,
     clear_box,
@@ -322,10 +323,12 @@ class InspectorPage:
         inspect_fn: Callable[[int], dict[str, Any] | None] | None = None,
         on_mode_changed: Callable[[str], None] | None = None,
         query_fn: Callable[[str, dict[str, Any] | None], dict[str, Any] | None] | None = None,
+        on_toast: Callable[[str], None] | None = None,
     ) -> None:
         self._query_fn = query_fn or (lambda cmd, extra=None: query_daemon(cmd, extra, timeout=3.0))
         self._inspect_fn = inspect_fn or (lambda pid: self._query_fn("inspect_pid", {"pid": pid}))
         self._on_mode_changed = on_mode_changed
+        self._on_toast = on_toast
         self._mode: str = "live"
 
         # Live Kernel state
@@ -341,6 +344,7 @@ class InspectorPage:
         self._wake_sig: Any = None
         self._proc_sig: Any = None
         self._proc_buttons: dict[int, Gtk.Button] = {}
+        self._proc_meta: dict[int, dict[str, Any]] = {}
         self._proc_rows: dict[
             int,
             tuple[
@@ -407,6 +411,8 @@ class InspectorPage:
 
         self._live_box = self._build_live_view()
         self._history_box = self._build_history_view()
+        self._proc_menu = ProcessContextMenu(self._live_box, on_toast=self._on_toast)
+        self._hist_menu = ProcessContextMenu(self._history_box, on_toast=self._on_toast)
         self.mode_stack.add_named(self._live_box, "live")
         self.mode_stack.add_named(self._history_box, "history")
         self.mode_stack.set_visible_child_name("live")
@@ -415,6 +421,14 @@ class InspectorPage:
     @property
     def mode(self) -> str:
         return self._mode
+
+    def focus_search(self) -> bool:
+        entry = self.hist_search_entry if self._mode == "history" else self.search_entry
+        return entry.grab_focus()
+
+    def cleanup_menus(self) -> None:
+        self._proc_menu.cleanup()
+        self._hist_menu.cleanup()
 
     def set_mode(self, mode: str, notify: bool = True, load_history: bool = True) -> None:
         target = "history" if mode == "history" else "live"
@@ -1434,6 +1448,8 @@ class InspectorPage:
             btn.set_child(outer)
             btn.update_property([Gtk.AccessibleProperty.LABEL], [f"PID {pid}, {comm}, {ex_txt}, {rss_txt}"])
             btn.connect("clicked", lambda _, k=key: self.select_history_process(*k))
+            row_target = (pid, comm, cmd_txt)
+            self._hist_menu.attach(btn, lambda t=row_target: t)
             self._hist_row_buttons[key] = btn
             self.hist_list_box.append(btn)
             if idx < n - 1:
@@ -1988,6 +2004,7 @@ class InspectorPage:
             self._clear_proc_col_groups()
             clear_box(self.proc_list_box)
             self._proc_buttons.clear()
+            self._proc_meta.clear()
             self._proc_rows.clear()
             self.proc_col_hdr.set_visible(False)
             if self._processes:
@@ -2019,6 +2036,7 @@ class InspectorPage:
                 cpu_id = proc.get("cpu_id")
                 cpu_txt = str(cpu_id) if cpu_id is not None else "—"
                 cmdline = str(proc.get("cmdline") or "")
+                self._proc_meta[pid] = {"pid": pid, "name": comm, "cmdline": cmdline.strip()}
 
                 set_reading(st_l, st_text, st_status)
                 if comm_l.get_text() != comm:
@@ -2056,6 +2074,7 @@ class InspectorPage:
         self._clear_proc_col_groups()
         clear_box(self.proc_list_box)
         self._proc_buttons.clear()
+        self._proc_meta.clear()
         self._proc_rows.clear()
 
         for idx, proc in enumerate(rows):
@@ -2132,6 +2151,15 @@ class InspectorPage:
 
             btn.set_child(outer)
             btn.connect("clicked", lambda _, target_pid=pid: self.select_pid(target_pid))
+            self._proc_meta[pid] = {"pid": pid, "name": comm, "cmdline": cmdline.strip()}
+            self._proc_menu.attach(
+                btn,
+                lambda target_pid=pid: (
+                    int(self._proc_meta[target_pid]["pid"]),
+                    str(self._proc_meta[target_pid]["name"]),
+                    str(self._proc_meta[target_pid]["cmdline"]),
+                ),
+            )
             self._proc_buttons[pid] = btn
             self._proc_rows[pid] = (btn, pid_lbl, st_lbl, comm_lbl, th_lbl, rss_lbl, cpu_lbl, cmd_lbl)
             self.proc_list_box.append(btn)

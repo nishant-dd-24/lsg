@@ -104,10 +104,36 @@ button.suggested-action {
 
 headerbar.lsg-header {
     background-color: @lsg_surface;
+    background-image: none;
     border-bottom: 1px solid @lsg_border;
     color: @lsg_text;
     padding: 4px 10px;
     box-shadow: none;
+}
+
+headerbar.lsg-header windowcontrols button {
+    color: @lsg_text;
+}
+
+headerbar.lsg-header menubutton.lsg-menu-btn > button {
+    background-color: @lsg_raised;
+    background-image: none;
+    color: @lsg_text;
+    border: 1px solid @lsg_border;
+    border-radius: 8px;
+    padding: 6px 10px;
+    box-shadow: none;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+}
+
+headerbar.lsg-header menubutton.lsg-menu-btn > button:hover {
+    background-color: @lsg_raised_hover;
+    border-color: @lsg_accent_dim;
+}
+
+headerbar.lsg-header menubutton.lsg-menu-btn > button:checked {
+    background-color: @lsg_raised_hover;
+    border-color: @lsg_accent_line;
 }
 
 /* Custom Icon Navigation Sidebar */
@@ -637,6 +663,36 @@ popover.menu > contents {
     padding: 4px;
 }
 
+popover.menu modelbutton {
+    color: @lsg_text;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+
+popover.menu modelbutton:disabled {
+    color: @lsg_text_muted;
+    opacity: 0.65;
+}
+
+popover.menu modelbutton > accelerator {
+    color: @lsg_text_muted;
+    font-size: 0.85rem;
+    margin-left: 16px;
+}
+
+popover.menu modelbutton:selected > accelerator {
+    color: @lsg_text;
+}
+
+popover.menu modelbutton:focus-visible {
+    outline-offset: -2px;
+}
+
+popover.menu separator {
+    background-color: @lsg_border;
+    margin: 4px 0;
+}
+
 dropdown popover listview > row {
     background-color: transparent;
     background-image: none;
@@ -691,4 +747,8 @@ button.lsg-hist-row.active {
     border-color: @lsg_accent_line;
     color: @lsg_text;
     font-weight: 600;
+}
+
+.lsg-gpu-row:focus-visible {
+    border-radius: 6px;
 }

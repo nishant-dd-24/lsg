@@ -13,7 +13,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gdk, GLib, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from lsg import __version__
 from lsg.common.client import query_daemon
@@ -36,7 +36,7 @@ from lsg.ui.pages import (
     SettingsPage,
     WorkloadsPage,
 )
-from lsg.ui.widgets import make_dot, update_dot
+from lsg.ui.widgets import copy_to_clipboard, make_dot, make_section, update_dot
 from lsg.workloads.manager import (
     action_refusals,
     classify_gpu_process,
@@ -200,6 +200,10 @@ class LsgDashboardApp(Gtk.Application):
         self.status_dot: Gtk.Box | None = None
         self.status_bar: Gtk.Label | None = None
         self.btn_pause: Gtk.Button | None = None
+        self.btn_menu: Gtk.MenuButton | None = None
+        self._shortcuts_win: Gtk.Window | None = None
+        self._actions_ready: bool = False
+        self._export_action: Gio.SimpleAction | None = None
         self.notices_box: Gtk.Box | None = None
         self.offline_notice: Gtk.Box | None = None
         self.offline_title: Gtk.Label | None = None
@@ -233,6 +237,201 @@ class LsgDashboardApp(Gtk.Application):
         self.page_recovery: RecoveryPage | None = None
         self.page_events: EventsPage | None = None
         self.page_settings: SettingsPage | None = None
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+        self._setup_actions()
+
+    def _setup_actions(self) -> None:
+        if self._actions_ready:
+            return
+        self._actions_ready = True
+
+        def add_simple(name: str, handler: Callable[..., None], accels: Sequence[str] = ()) -> Gio.SimpleAction:
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", handler)
+            self.add_action(act)
+            if accels:
+                self.set_accels_for_action(f"app.{name}", list(accels))
+            return act
+
+        add_simple("quit", self._on_quit_action, ["<Ctrl>q"])
+        add_simple("close", self._on_close_action, ["<Ctrl>w"])
+        add_simple("refresh", lambda *_: self.trigger_refresh(), ["<Ctrl>r", "F5"])
+        add_simple("settings", lambda *_: self._select_page("settings"), ["<Ctrl>comma"])
+        add_simple("search", lambda *_: self._focus_inspector_search(), ["<Ctrl>f"])
+        add_simple(
+            "shortcuts",
+            lambda *_: self._show_shortcuts(),
+            ["<Ctrl>question", "<Ctrl><Shift>question", "<Ctrl><Shift>slash", "F1"],
+        )
+        self._export_action = add_simple("export", self._export_report)
+
+        page_act = Gio.SimpleAction.new("page", GLib.VariantType.new("s"))
+        page_act.connect("activate", self._on_page_action)
+        self.add_action(page_act)
+        for idx, (key, _title, _icon) in enumerate(NAV_ITEMS, start=1):
+            self.set_accels_for_action(f"app.page::{key}", [f"<Alt>{idx}"])
+
+    def _on_quit_action(self, *_args: Any) -> None:
+        if self._shortcuts_win is not None:
+            sc_win = self._shortcuts_win
+            self._shortcuts_win = None
+            sc_win.destroy()
+        if self.win is not None:
+            self.win.close()
+        self.quit()
+
+    def _on_close_action(self, *_args: Any) -> None:
+        active = self.get_active_window()
+        if self._shortcuts_win is not None and active is self._shortcuts_win:
+            self._shortcuts_win.close()
+            return
+        if self.win is not None:
+            self.win.close()
+
+    def _on_page_action(self, _action: Gio.SimpleAction, param: GLib.Variant | None) -> None:
+        key = param.get_string() if param is not None else ""
+        if key in {k for k, _t, _i in NAV_ITEMS}:
+            self._select_page(key)
+
+    def _focus_inspector_search(self) -> None:
+        if self.win is not None and self.get_active_window() is not self.win:
+            self.win.present()
+        if self._active_page != "inspector":
+            self._select_page("inspector")
+        if self.page_inspector is not None:
+            self.page_inspector.focus_search()
+
+    def open_pid_inspector(self, pid: int) -> None:
+        if self.page_inspector is not None:
+            if self.page_inspector.mode != "live":
+                self.page_inspector.set_mode("live", notify=False)
+            self.page_inspector.select_pid(int(pid))
+        self._select_page("inspector")
+
+    @staticmethod
+    def _build_keycap_group(combos: Sequence[Sequence[str]]) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        box.set_valign(Gtk.Align.CENTER)
+        for c_idx, combo in enumerate(combos):
+            if c_idx > 0:
+                sep = Gtk.Label(label="/")
+                sep.add_css_class("lsg-muted")
+                sep.set_margin_start(2)
+                sep.set_margin_end(2)
+                box.append(sep)
+            for k_idx, key_name in enumerate(combo):
+                if k_idx > 0:
+                    plus = Gtk.Label(label="+")
+                    plus.add_css_class("lsg-muted")
+                    box.append(plus)
+                cap = Gtk.Label(label=key_name)
+                cap.add_css_class("lsg-keycap")
+                cap.set_valign(Gtk.Align.CENTER)
+                box.append(cap)
+        return box
+
+    def _on_shortcuts_close_request(self, _win: Gtk.Window) -> bool:
+        self._shortcuts_win = None
+        return False
+
+    def _show_shortcuts(self) -> None:
+        if self._shortcuts_win is not None:
+            self._shortcuts_win.present()
+            return
+
+        win = Gtk.Window(application=self, title="Keyboard shortcuts")
+        win.add_css_class("lsg-window")
+        win.set_default_size(520, 560)
+        if self.win is not None:
+            win.set_transient_for(self.win)
+            win.set_destroy_with_parent(True)
+
+        header = Gtk.HeaderBar()
+        header.add_css_class("lsg-header")
+        header_title = Gtk.Label(label="Keyboard shortcuts")
+        header_title.add_css_class("title")
+        header_title.set_ellipsize(Pango.EllipsizeMode.END)
+        header_title.set_single_line_mode(True)
+        header.set_title_widget(header_title)
+        win.set_titlebar(header)
+
+        esc_ctrl = Gtk.ShortcutController()
+        esc_ctrl.set_scope(Gtk.ShortcutScope.LOCAL)
+        esc_ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("Escape"),
+                Gtk.CallbackAction.new(lambda *_: (win.close(), True)[1]),
+            )
+        )
+        win.add_controller(esc_ctrl)
+        win.connect("close-request", self._on_shortcuts_close_request)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        body.set_margin_top(18)
+        body.set_margin_bottom(18)
+        body.set_margin_start(22)
+        body.set_margin_end(22)
+
+        key_col_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        groups: list[tuple[str, list[tuple[Sequence[Sequence[str]], str]]]] = [
+            (
+                "General",
+                [
+                    ((("Ctrl", "R"), ("F5",)), "Refresh readings"),
+                    ((("Ctrl", ","),), "Open Settings"),
+                    ((("Ctrl", "F"),), "Focus process search"),
+                    ((("Ctrl", "?"), ("F1",)), "Show keyboard shortcuts"),
+                    ((("Ctrl", "W"),), "Close window"),
+                    ((("Ctrl", "Q"),), "Quit"),
+                ],
+            ),
+            (
+                "Pages",
+                [
+                    ((("Alt", str(idx)),), f"Open {title}")
+                    for idx, (_key, title, _icon) in enumerate(NAV_ITEMS, start=1)
+                ],
+            ),
+            (
+                "Process lists",
+                [
+                    ((("Menu",), ("Shift", "F10")), "Open process menu (or right-click a row)"),
+                ],
+            ),
+        ]
+
+        for group_title, items in groups:
+            sec = make_section(group_title, spacing=10)
+            rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for idx, (combos, desc) in enumerate(items):
+                row = WrapRow(12)
+                if idx < len(items) - 1:
+                    row.add_css_class("lsg-row-sep")
+                keys = self._build_keycap_group(combos)
+                key_col_group.add_widget(keys)
+                lbl = Gtk.Label(label=desc)
+                lbl.set_xalign(0.0)
+                lbl.set_valign(Gtk.Align.CENTER)
+                lbl.set_hexpand(True)
+                lbl.set_wrap(True)
+                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                row.append(keys)
+                row.append(lbl)
+                rows_box.append(row)
+            sec.box.append(rows_box)
+            body.append(sec.box)
+
+        scroll.set_child(body)
+        win.set_child(scroll)
+        self._shortcuts_win = win
+        win.present()
 
     def _current_subscription(self) -> tuple[int, list[str]]:
         insp_mode = self.page_inspector.mode if self.page_inspector is not None else "live"
@@ -558,15 +757,7 @@ class LsgDashboardApp(Gtk.Application):
         self.notices_box.set_visible(show)
 
     def _copy_start_command(self, *_args: Any) -> None:
-        clipboard: Gdk.Clipboard | None = None
-        if self.btn_copy_start_cmd is not None:
-            clipboard = self.btn_copy_start_cmd.get_clipboard()
-        if clipboard is None:
-            display = Gdk.Display.get_default()
-            if display is not None:
-                clipboard = display.get_clipboard()
-        if clipboard is not None:
-            clipboard.set(_START_SERVICE_CMD)
+        if copy_to_clipboard(self.btn_copy_start_cmd, _START_SERVICE_CMD):
             self._set_toast("Copied command to clipboard", duration_sec=3.0)
 
     def _show_error_notice(self, kind: str, title: str, body: str, *, raw: str = "") -> None:
@@ -611,6 +802,11 @@ class LsgDashboardApp(Gtk.Application):
 
         header = Gtk.HeaderBar()
         header.add_css_class("lsg-header")
+        header_title = Gtk.Label(label="Linux System Guard")
+        header_title.add_css_class("title")
+        header_title.set_ellipsize(Pango.EllipsizeMode.END)
+        header_title.set_single_line_mode(True)
+        header.set_title_widget(header_title)
 
         btn_ref = Gtk.Button()
         btn_ref.add_css_class("lsg-btn")
@@ -621,6 +817,23 @@ class LsgDashboardApp(Gtk.Application):
         btn_ref.set_tooltip_text("Refresh readings now")
         btn_ref.connect("clicked", lambda *_: self.trigger_refresh())
         header.pack_start(btn_ref)
+
+        main_menu = Gio.Menu()
+        menu_actions = Gio.Menu()
+        menu_actions.append("Settings", "app.settings")
+        menu_actions.append("Export report", "app.export")
+        main_menu.append_section(None, menu_actions)
+        menu_help = Gio.Menu()
+        menu_help.append("Keyboard shortcuts", "app.shortcuts")
+        main_menu.append_section(None, menu_help)
+
+        self.btn_menu = Gtk.MenuButton()
+        self.btn_menu.set_icon_name("open-menu-symbolic")
+        self.btn_menu.set_menu_model(main_menu)
+        self.btn_menu.add_css_class("lsg-menu-btn")
+        self.btn_menu.set_tooltip_text("Main menu")
+        self.btn_menu.update_property([Gtk.AccessibleProperty.LABEL], ["Main menu"])
+        header.pack_end(self.btn_menu)
 
         self.btn_pause = Gtk.Button(label="Pause")
         self.btn_pause.add_css_class("lsg-btn")
@@ -634,13 +847,19 @@ class LsgDashboardApp(Gtk.Application):
         self.stack.set_hexpand(True)
         self.stack.set_vexpand(True)
 
+        toast_cb = lambda msg: self._set_toast(msg, duration_sec=3.0)
         self.page_overview = OverviewPage(self.cfg)
         self.page_hardware = HardwarePage(self.cfg)
-        self.page_inspector = InspectorPage(on_mode_changed=self._on_inspector_mode_changed)
+        self.page_inspector = InspectorPage(
+            on_mode_changed=self._on_inspector_mode_changed,
+            on_toast=toast_cb,
+        )
         self.page_protection = ProtectionPage()
         self.page_workloads = WorkloadsPage(
             self._run_action, request_ollama_unload, request_signal,
             on_open_settings=lambda: self._select_page("settings"),
+            on_inspect_pid=self.open_pid_inspector,
+            on_toast=toast_cb,
         )
         self.page_recovery = RecoveryPage(on_inspect_boot=self.open_boot_history)
         self.page_events = EventsPage(self._export_report)
@@ -716,6 +935,14 @@ class LsgDashboardApp(Gtk.Application):
         self._stop_timers()
         self._pause_animations()
         self._send_subscribe_async(0, (), refresh_after=False, wait_briefly=True)
+        if self._shortcuts_win is not None:
+            sc_win = self._shortcuts_win
+            self._shortcuts_win = None
+            sc_win.destroy()
+        if self.page_inspector is not None:
+            self.page_inspector.cleanup_menus()
+        if self.page_workloads is not None:
+            self.page_workloads.cleanup_menus()
         self.win = None
         return False
 
@@ -847,6 +1074,8 @@ class LsgDashboardApp(Gtk.Application):
         if self._export_busy:
             return
         self._export_busy = True
+        if self._export_action is not None:
+            self._export_action.set_enabled(False)
         if self.page_events is not None and hasattr(self.page_events, "btn_export"):
             self.page_events.btn_export.set_sensitive(False)
         out = Path.home() / "lsg-diagnostic-report.json"
@@ -859,6 +1088,8 @@ class LsgDashboardApp(Gtk.Application):
 
         def done() -> None:
             self._export_busy = False
+            if self._export_action is not None:
+                self._export_action.set_enabled(True)
             if self.page_events is not None and hasattr(self.page_events, "btn_export"):
                 self.page_events.btn_export.set_sensitive(True)
 

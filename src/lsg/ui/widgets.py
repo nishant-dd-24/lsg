@@ -8,12 +8,209 @@ from typing import Any, Callable, NamedTuple, Sequence
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import GLib, Gtk, Pango
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
 
 from lsg.ui.charts import ease_out_cubic, stroke_series_style
 from lsg.ui.layouts import WrapRow, apply_wrap_layout, motion_allowed
 from lsg.ui.palette import rgb
+
+
+def copy_to_clipboard(widget: Gtk.Widget | None, text: str) -> bool:
+    """Copy non-empty text to the widget's or display's clipboard."""
+    if not text:
+        return False
+    clipboard: Gdk.Clipboard | None = widget.get_clipboard() if widget is not None else None
+    if clipboard is None:
+        display = Gdk.Display.get_default()
+        if display is not None:
+            clipboard = display.get_clipboard()
+    if clipboard is None:
+        return False
+    clipboard.set(text)
+    return True
+
+
+class ProcessContextMenu:
+    """Shared PopoverMenu for process rows that keeps its opened target across row refreshes."""
+
+    def __init__(
+        self,
+        host: Gtk.Widget,
+        *,
+        show_inspect: bool = False,
+        on_inspect: Callable[[int], None] | None = None,
+        on_toast: Callable[[str], None] | None = None,
+    ) -> None:
+        self._host = host
+        self._show_inspect = show_inspect
+        self._on_inspect = on_inspect
+        self._on_toast = on_toast
+        self._target: dict[str, Any] | None = None
+
+        self._menu = Gio.Menu()
+        self._popover = Gtk.PopoverMenu.new_from_model(self._menu)
+        self._popover.set_parent(host)
+        self._popover.set_has_arrow(False)
+        self._popover.set_halign(Gtk.Align.START)
+
+        self._actions = Gio.SimpleActionGroup()
+        self._act_copy_pid = Gio.SimpleAction.new("copy-pid", None)
+        self._act_copy_pid.connect("activate", self._handle_copy_pid)
+        self._actions.add_action(self._act_copy_pid)
+
+        self._act_copy_cmd = Gio.SimpleAction.new("copy-command", None)
+        self._act_copy_cmd.connect("activate", self._handle_copy_command)
+        self._actions.add_action(self._act_copy_cmd)
+
+        self._act_inspect: Gio.SimpleAction | None = None
+        if self._show_inspect:
+            self._act_inspect = Gio.SimpleAction.new("show-in-inspector", None)
+            self._act_inspect.connect("activate", self._handle_inspect)
+            self._actions.add_action(self._act_inspect)
+
+        self._popover.insert_action_group("proc", self._actions)
+
+    @property
+    def popover(self) -> Gtk.PopoverMenu:
+        return self._popover
+
+    @property
+    def target(self) -> dict[str, Any] | None:
+        return dict(self._target) if self._target is not None else None
+
+    def cleanup(self) -> None:
+        if self._popover.get_parent() is not None:
+            self._popover.popdown()
+            self._popover.unparent()
+
+    def attach(self, widget: Gtk.Widget, get_target: Callable[[], tuple[int, str, str]]) -> None:
+        click = Gtk.GestureClick()
+        click.set_button(3)
+        click.connect("pressed", self._on_right_click, widget, get_target)
+        widget.add_controller(click)
+
+        sc_ctrl = Gtk.ShortcutController()
+        sc_ctrl.set_scope(Gtk.ShortcutScope.LOCAL)
+        sc_ctrl.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("Menu|<Shift>F10"),
+                Gtk.CallbackAction.new(self._on_keyboard_popup, widget, get_target),
+            )
+        )
+        widget.add_controller(sc_ctrl)
+
+    def _on_right_click(
+        self,
+        gesture: Gtk.GestureClick,
+        _n_press: int,
+        x: float,
+        y: float,
+        widget: Gtk.Widget,
+        get_target: Callable[[], tuple[int, str, str]],
+    ) -> None:
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        pid, name, cmdline = get_target()
+        self.open_for(widget, pid, name, cmdline, x=x, y=y)
+
+    def _on_keyboard_popup(
+        self,
+        _widget: Gtk.Widget,
+        _args: Any,
+        row_widget: Gtk.Widget,
+        get_target: Callable[[], tuple[int, str, str]],
+    ) -> bool:
+        pid, name, cmdline = get_target()
+        self.open_for(row_widget, pid, name, cmdline)
+        return True
+
+    def open_for(
+        self,
+        widget: Gtk.Widget,
+        pid: int,
+        name: str = "",
+        cmdline: str = "",
+        *,
+        x: float | None = None,
+        y: float | None = None,
+    ) -> None:
+        clean_name = str(name or "").strip()
+        clean_cmd = str(cmdline or "").strip()
+        self._target = {
+            "pid": int(pid),
+            "name": clean_name,
+            "cmdline": clean_cmd,
+        }
+        self._rebuild_menu(clean_name, clean_cmd)
+        rect = self._pointing_rect(widget, x, y)
+        if rect is not None:
+            self._popover.set_pointing_to(rect)
+        self._popover.popup()
+
+    def _rebuild_menu(self, name: str, cmdline: str) -> None:
+        self._menu.remove_all()
+        self._menu.append("Copy PID", "proc.copy-pid")
+        has_cmd = bool(cmdline)
+        copy_label = "Copy command line" if has_cmd else "Copy name"
+        self._act_copy_cmd.set_enabled(bool(cmdline or name))
+        self._menu.append(copy_label, "proc.copy-command")
+        if self._show_inspect and self._act_inspect is not None:
+            self._act_inspect.set_enabled(self._on_inspect is not None)
+            self._menu.append("Show in Inspector", "proc.show-in-inspector")
+
+    def _pointing_rect(
+        self,
+        widget: Gtk.Widget,
+        x: float | None,
+        y: float | None,
+    ) -> Gdk.Rectangle | None:
+        rect = Gdk.Rectangle()
+        w = max(1, widget.get_width())
+        h = max(1, widget.get_height())
+        px = float(x) if x is not None else min(48.0, w / 2.0)
+        py = float(y) if y is not None else h / 2.0
+        ok, pt = widget.compute_point(self._host, Graphene.Point().init(px, py))
+        if not ok:
+            rect.x, rect.y, rect.width, rect.height = 0, 0, 1, 1
+            return rect
+        host_w = self._host.get_width()
+        host_h = self._host.get_height()
+        rx = round(pt.x)
+        ry = round(pt.y)
+        if host_w > 0:
+            rx = max(0, min(host_w - 1, rx))
+        if host_h > 0:
+            ry = max(0, min(host_h - 1, ry))
+        rect.x, rect.y, rect.width, rect.height = rx, ry, 1, 1
+        return rect
+
+    def _handle_copy_pid(self, *_args: Any) -> None:
+        target = self._target
+        if target is None:
+            return
+        pid_str = str(target["pid"])
+        if copy_to_clipboard(self._popover, pid_str) and self._on_toast is not None:
+            self._on_toast(f"Copied PID {pid_str} to clipboard")
+
+    def _handle_copy_command(self, *_args: Any) -> None:
+        target = self._target
+        if target is None:
+            return
+        has_cmd = bool(target["cmdline"])
+        text = target["cmdline"] if has_cmd else target["name"]
+        if copy_to_clipboard(self._popover, text) and self._on_toast is not None:
+            self._on_toast(
+                "Copied command line to clipboard" if has_cmd else "Copied name to clipboard"
+            )
+
+    def _handle_inspect(self, *_args: Any) -> None:
+        target = self._target
+        if target is None or self._on_inspect is None:
+            return
+        self._popover.popdown()
+        self._on_inspect(int(target["pid"]))
 
 
 def clear_box(box: Gtk.Box) -> None:

@@ -27,6 +27,7 @@ from lsg.ui.palette import rgb
 from lsg.ui.widgets import (
     AnimatedNumberLabel,
     LegendItem,
+    ProcessContextMenu,
     SegmentedControl,
     TelemetryRow,
     clear_box,
@@ -1619,17 +1620,26 @@ class WorkloadsPage:
         on_signal: Callable[[int, bool], tuple[bool, str]],
         on_open_settings: Callable[[], None] | None = None,
         confirm_kill: Callable[[int, str, Callable[[], None]], None] | None = None,
+        on_inspect_pid: Callable[[int], None] | None = None,
+        on_toast: Callable[[str], None] | None = None,
     ) -> None:
         self._run_action = run_action
         self._on_unload = on_unload
         self._on_signal = on_signal
         self._confirm_kill = confirm_kill or self._ask_before_kill
+        self._on_inspect_pid = on_inspect_pid
         self._proc_names: dict[int, str] = {}
         self._active_actions: set[tuple[str, Any]] = set()
         self._action_buttons: dict[tuple[str, Any], list[tuple[Gtk.Button, str]]] = {}
         self._refusals: dict[str, str | None] = {}
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        self._gpu_menu = ProcessContextMenu(
+            self.root,
+            show_inspect=True,
+            on_inspect=self._on_inspect_pid,
+            on_toast=on_toast,
+        )
 
         # Shown only while the config forbids some action on this page
         self.notice = make_card(elevated=True, spacing=6)
@@ -1693,6 +1703,9 @@ class WorkloadsPage:
         self.root.append(self.infra_grid)
 
         self._last_sig: Any = None
+
+    def cleanup_menus(self) -> None:
+        self._gpu_menu.cleanup()
 
     def _ask_before_kill(self, pid: int, name: str, proceed: Callable[[], None]) -> None:
         dialog = Gtk.AlertDialog()
@@ -1880,12 +1893,18 @@ class WorkloadsPage:
         for idx, p in enumerate(procs):
             meta = classify_fn(p["pid"], p["name"], p.get("type", "?"))
             row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            row.add_css_class("lsg-gpu-row")
             if idx < len(procs) - 1:
                 row.add_css_class("lsg-row-sep")
             top = WrapRow(10)
 
             pname = str(p["name"])
             pid = int(p["pid"])
+            cmdline = str(p.get("cmdline") or "").strip()
+            row.set_focusable(True)
+            row.update_property([Gtk.AccessibleProperty.LABEL], [f"GPU program {pname}, PID {pid}"])
+            target = (pid, pname, cmdline)
+            self._gpu_menu.attach(row, lambda t=target: t)
             name_lbl = Gtk.Label(label=pname)
             name_lbl.add_css_class("lsg-mono")
             name_lbl.set_tooltip_text(pname)
