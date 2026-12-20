@@ -537,6 +537,118 @@ class HistoryRow(Gtk.Box):
         self.set_layout_manager(_HistoryRowLayout(spacing, row_spacing, min_name_rem))
 
 
+class _MaxWidthLayout(Gtk.LayoutManager):
+    """Cap child width at max_rem while shrinking freely down to the minimum width."""
+
+    def __init__(self, max_rem: float) -> None:
+        super().__init__()
+        self._max_rem = max_rem
+
+    def _cap(self, widget: Gtk.Widget, min_w: int) -> int:
+        return max(min_w, round(self._max_rem * text_px(widget)))
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if not kids:
+            return 0, 0, -1, -1
+        child = kids[0]
+        min_w = child.measure(_H, -1)[0]
+        cap = self._cap(widget, min_w)
+        if orientation == _H:
+            return min_w, cap, -1, -1
+        avail = max(min_w, min(for_size, cap)) if for_size >= 0 else cap
+        return child.measure(_V, avail)
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        kids = _children(widget)
+        if not kids:
+            return
+        child = kids[0]
+        min_w = child.measure(_H, -1)[0]
+        child_w = max(min_w, min(width, self._cap(widget, min_w)))
+        _place(widget, child, 0, 0, child_w, height)
+
+
+class MaxWidthBox(Gtk.Box):
+    """Left-aligned container that caps content width to max_rem and shrinks cleanly."""
+
+    def __init__(self, max_rem: float = 54.0) -> None:
+        super().__init__()
+        self.set_layout_manager(_MaxWidthLayout(max_rem))
+
+
+class _SettingRowLayout(Gtk.LayoutManager):
+    """Place label and control side by side when wide, or stack cleanly when narrow."""
+
+    def __init__(self, spacing: int, row_spacing: int, min_left_rem: float) -> None:
+        super().__init__()
+        self._spacing = spacing
+        self._row_spacing = row_spacing
+        self._min_left_rem = min_left_rem
+
+    def _inline(self, widget: Gtk.Widget, left: Gtk.Widget, ctrl: Gtk.Widget, available: int) -> tuple[bool, int, int]:
+        left_min = left.measure(_H, -1)[0]
+        ctrl_min, ctrl_nat, _, _ = ctrl.measure(_H, -1)
+        min_left = max(left_min, round(self._min_left_rem * text_px(widget)))
+        if min_left + self._spacing + ctrl_nat <= available:
+            ctrl_w = ctrl_nat
+            left_w = max(left_min, available - self._spacing - ctrl_w)
+            return True, left_w, ctrl_w
+        return False, max(left_min, available), max(ctrl_min, min(ctrl_nat, available))
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if len(kids) != 2:
+            return (0, 0, -1, -1) if not kids else kids[0].measure(orientation, for_size)
+        left, ctrl = kids
+        l_min, l_nat, _, _ = left.measure(_H, -1)
+        c_min, c_nat, _, _ = ctrl.measure(_H, -1)
+        nat_w = l_nat + self._spacing + c_nat
+        if orientation == _H:
+            return max(l_min, c_min), nat_w, -1, -1
+        avail = for_size if for_size >= 0 else nat_w
+        inline, left_w, ctrl_w = self._inline(widget, left, ctrl, avail)
+        lh_low, lh_nat, _, _ = left.measure(_V, left_w)
+        ch_low, ch_nat, _, _ = ctrl.measure(_V, ctrl_w)
+        if inline:
+            return max(lh_low, ch_low), max(lh_nat, ch_nat), -1, -1
+        return lh_low + self._row_spacing + ch_low, lh_nat + self._row_spacing + ch_nat, -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        kids = _children(widget)
+        if len(kids) != 2:
+            if kids:
+                _place(widget, kids[0], 0, 0, width, height)
+            return
+        left, ctrl = kids
+        inline, left_w, ctrl_w = self._inline(widget, left, ctrl, width)
+        lh = left.measure(_V, left_w)[1]
+        ch = ctrl.measure(_V, ctrl_w)[1]
+        if inline:
+            left_y = max(0, (height - lh) // 2)
+            ctrl_y = max(0, (height - ch) // 2)
+            _place(widget, left, 0, left_y, left_w, min(lh, height - left_y))
+            _place(widget, ctrl, width - ctrl_w, ctrl_y, ctrl_w, min(ch, height - ctrl_y))
+            return
+        _place(widget, left, 0, 0, left_w, lh)
+        y = lh + self._row_spacing
+        _place(widget, ctrl, 0, y, ctrl_w, min(ch, max(0, height - y)))
+
+
+class SettingRow(Gtk.Box):
+    """Responsive setting row keeping label and control aligned or stacked cleanly."""
+
+    def __init__(self, spacing: int = 12, row_spacing: int = 6, min_left_rem: float = 10.5) -> None:
+        super().__init__()
+        self.set_layout_manager(_SettingRowLayout(spacing, row_spacing, min_left_rem))
+
+
 def apply_wrap_layout(widget: Gtk.Widget, spacing: int = 2) -> None:
     """Attach a wrapping flow layout manager to a container widget."""
     widget.set_layout_manager(_FlowLayout(spacing))

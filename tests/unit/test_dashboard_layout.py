@@ -2748,3 +2748,165 @@ with (
     assert live_app.run([]) == 0
 """)
 
+
+def test_settings_groups_accessibility_buttons_and_validation(cfg, tmp_path):
+    run_gtk(f"""
+import copy
+from pathlib import Path
+gi.require_version('GLib', '2.0')
+gi.require_version('Graphene', '1.0')
+from gi.repository import GLib, Graphene
+from lsg.common.config import load_config
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.pages import SettingsPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(12):
+        while ctx.pending():
+            ctx.iteration(False)
+
+app = LsgDashboardApp()
+app._load_css()
+saved_calls = []
+st = SettingsPage(load_config(), lambda new_cfg, msg: saved_calls.append((new_cfg, msg)))
+
+sections = [w.get_text() for w in walk(st.root) if isinstance(w, Gtk.Label) and w.has_css_class('lsg-section')]
+assert sections == [
+    'Safety',
+    'Notifications',
+    'How often to check',
+    'Temperature limits',
+    'Memory limits',
+]
+
+cards = [w for w in walk(st.root) if w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated')]
+assert len(cards) == 5
+for card in cards:
+    rows = []
+    c = card.get_first_child()
+    while c:
+        rows.append(c)
+        c = c.get_next_sibling()
+    assert len(rows) >= 2
+    assert all(r.has_css_class('lsg-row-sep') for r in rows[:-1])
+    assert not rows[-1].has_css_class('lsg-row-sep')
+
+switches = [w for w in walk(st.root) if isinstance(w, Gtk.Switch)]
+spins = [w for w in walk(st.root) if isinstance(w, Gtk.SpinButton)]
+assert len(switches) == 4 and len(spins) == 12
+
+mnemonic_targets = {{w.get_mnemonic_widget(): w for w in walk(st.root) if isinstance(w, Gtk.Label) and w.get_mnemonic_widget() is not None}}
+for ctrl in switches + spins:
+    assert Gtk.test_accessible_has_relation(ctrl, Gtk.AccessibleRelation.LABELLED_BY), ctrl
+    assert ctrl in mnemonic_targets, ctrl
+
+for ctrl in (
+    st.sw_observe,
+    st.sw_ollama_unload,
+    st.sw_notify,
+    st.sw_dry_run,
+    st.sp_dwell,
+    st.sp_cooldown,
+    st.sp_sys_int,
+    st.sp_gpu_int,
+):
+    assert Gtk.test_accessible_has_relation(ctrl, Gtk.AccessibleRelation.DESCRIBED_BY), ctrl
+
+primary_btns = [w for w in walk(st.root) if isinstance(w, Gtk.Button) and w.has_css_class('lsg-btn-primary')]
+assert primary_btns == [st.btn_save]
+assert st.btn_save.get_label() == 'Save settings'
+assert st.btn_undo.get_label() == 'Undo changes'
+assert not st.btn_save.get_sensitive() and not st.btn_undo.get_sensitive()
+
+# Buttons track unsaved edits and revert cleanly
+orig_observe = st.sw_observe.get_active()
+st.sw_observe.set_active(not orig_observe)
+assert st.btn_save.get_sensitive() and st.btn_undo.get_sensitive()
+st.sw_observe.set_active(orig_observe)
+assert not st.btn_save.get_sensitive() and not st.btn_undo.get_sensitive()
+
+st.sp_sys_int.set_value(12)
+assert st.btn_save.get_sensitive() and st.btn_undo.get_sensitive()
+st.btn_undo.emit('clicked')
+assert st.sp_sys_int.get_value_as_int() == load_config()['polling']['system_interval_sec']
+assert not st.btn_save.get_sensitive() and not st.btn_undo.get_sensitive()
+
+# Limit conflict message appears before saving when warn >= crit for all four pairs
+for warn_sp, crit_sp, msg_part in (
+    (st.sp_cpu_warn, st.sp_cpu_crit, 'CPU critical'),
+    (st.sp_gpu_warn, st.sp_gpu_crit, 'GPU critical'),
+    (st.sp_vram_warn, st.sp_vram_crit, 'GPU VRAM critical'),
+    (st.sp_mem_warn, st.sp_mem_crit, 'Memory critical'),
+):
+    old_w = warn_sp.get_value_as_int()
+    c_val = crit_sp.get_value_as_int()
+    warn_sp.set_value(c_val)
+    assert Gtk.test_accessible_has_relation(warn_sp, Gtk.AccessibleRelation.ERROR_MESSAGE)
+    row = warn_sp.get_parent().get_parent()
+    row_texts = [w.get_text() for w in walk(row) if isinstance(w, Gtk.Label) and w.get_visible()]
+    assert any(msg_part in t for t in row_texts), row_texts
+    warn_sp.set_value(old_w)
+    assert not Gtk.test_accessible_has_relation(warn_sp, Gtk.AccessibleRelation.ERROR_MESSAGE)
+
+# Window sizing, left-alignment, click-on-label, validation focus, and save feedback
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+win.set_default_size(1440, 900)
+win.set_child(st.root)
+win.present()
+pump()
+
+assert st.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+assert st.content.get_width() <= 725
+pt = st.content.compute_point(st.root, Graphene.Point().init(0, 0))[1]
+assert abs(pt.x) < 1.0, pt.x
+
+# Label click toggles switch and focuses spin button
+obs_lbl = mnemonic_targets[st.sw_observe]
+st._on_label_clicked(None, 1, 1.0, 1.0, st.sw_observe)
+assert st.sw_observe.get_active() == (not orig_observe)
+st.btn_undo.emit('clicked')
+
+sys_lbl = mnemonic_targets[st.sp_sys_int]
+st._on_label_clicked(None, 1, 1.0, 1.0, st.sp_sys_int)
+assert win.get_focus() is not None and win.get_focus().is_ancestor(st.sp_sys_int)
+
+# Validation error stays in words, names the setting, and focuses the offending control
+st.sp_cpu_warn.set_value(st.sp_cpu_crit.get_value_as_int() + 3)
+st.btn_save.emit('clicked')
+pump()
+assert st.feedback_lbl.get_visible()
+err_txt = st.feedback_lbl.get_text()
+assert 'CPU warning' in err_txt and 'CPU critical' in err_txt
+assert 'ConfigError' not in err_txt and 'validate_config' not in err_txt
+assert win.get_focus() is not None and win.get_focus().is_ancestor(st.sp_cpu_warn)
+
+# Valid save writes to temp XDG_CONFIG_HOME and disables buttons with restart command feedback
+st.sp_cpu_warn.set_value(80)
+st.btn_save.emit('clicked')
+pump()
+assert len(saved_calls) == 1
+assert (Path({repr(str(tmp_path))}) / 'lsg' / 'config.toml').is_file()
+assert not st.btn_save.get_sensitive() and not st.btn_undo.get_sensitive()
+assert st.feedback_lbl.get_visible() and st.feedback_lbl.get_selectable()
+assert st.feedback_lbl.get_text() == (
+    'Settings saved. Restart the background service to apply new limits: '
+    'systemctl --user restart lsg.service'
+)
+
+assert st.paths_lbl.has_css_class('lsg-mono-muted') and st.paths_lbl.get_selectable()
+ptxt = st.paths_lbl.get_text()
+assert ptxt.startswith('Settings file: ') and ', Custom theme: ' in ptxt and ' · ' not in ptxt
+
+win.set_child(None)
+win.destroy()
+""")
+

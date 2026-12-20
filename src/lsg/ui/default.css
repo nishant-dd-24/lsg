@@ -367,6 +367,15 @@ button.lsg-btn-danger:hover {
     background-color: @lsg_accent;
 }
 
+button.lsg-btn:disabled,
+button.lsg-btn-primary:disabled,
+button.lsg-btn-danger:disabled {
+    background-color: @lsg_surface;
+    color: @lsg_text_muted;
+    border-color: @lsg_border;
+    opacity: 0.65;
+}
+
 .lsg-segmented {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;

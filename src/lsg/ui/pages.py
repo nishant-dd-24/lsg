@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,7 +21,7 @@ from lsg.ui.charts import (
     MultiSeriesChart,
     SparklineChart,
 )
-from lsg.ui.layouts import Columns, EventRow, WrapRow
+from lsg.ui.layouts import Columns, EventRow, MaxWidthBox, SettingRow, WrapRow
 from lsg.ui.palette import rgb
 from lsg.ui.widgets import (
     AnimatedNumberLabel,
@@ -2395,159 +2396,458 @@ class SettingsPage:
     def __init__(self, cfg: dict[str, Any], on_saved: Callable[[dict[str, Any], str], None]) -> None:
         self._cfg = copy.deepcopy(cfg)
         self._on_saved = on_saved
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self._loading = False
+        self._has_error = False
+        self._spin_controls: list[Gtk.SpinButton] = []
+        self._key_meta: dict[str, tuple[str, Gtk.Widget, str]] = {}
+        self._conflict_pairs: list[tuple[Gtk.SpinButton, Gtk.SpinButton, str, str, Gtk.Label]] = []
 
-        self.root.append(make_section_label("Monitoring & protection controls"))
-        c_prot = make_card(spacing=10)
-        self.sw_observe = self._add_switch_row(c_prot, "Observe-Only Mode", "Block stopping processes and unloading models from the Workloads page")
-        self.sw_ollama_unload = self._add_switch_row(c_prot, "Allow Ollama Unload", "Let the Workloads page unload models (needs Observe-Only Mode off)")
-        self.sw_dry_run = self._add_switch_row(c_prot, "Dry-Run Notifications", "Log alert transitions without sending desktop popups")
-        self.sw_notify = self._add_switch_row(c_prot, "Desktop Notifications Enabled", "Send notify-send alerts on threshold transitions")
-        self.sp_sys_int = self._add_spin_row(c_prot, "System Poll Interval (sec)", 1, 300, 1)
-        self.sp_gpu_int = self._add_spin_row(c_prot, "GPU Poll Interval (sec)", 1, 300, 1)
-        self.sp_dwell = self._add_spin_row(c_prot, "Alert Dwell Checks", 1, 20, 1)
-        self.sp_cooldown = self._add_spin_row(c_prot, "Alert Cooldown (sec)", 10, 86400, 10)
-        self.root.append(c_prot)
+        self.root = MaxWidthBox(max_rem=54.0)
+        self.root.set_hexpand(True)
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        self.root.append(self.content)
 
-        self.root.append(make_section_label("Thermal & resource thresholds"))
-        c_thr = make_card(spacing=10)
-        self.sp_cpu_warn = self._add_spin_row(c_thr, "CPU Warn Temp (°C)", 40, 105, 1)
-        self.sp_cpu_crit = self._add_spin_row(c_thr, "CPU Crit Temp (°C)", 45, 110, 1)
-        self.sp_gpu_warn = self._add_spin_row(c_thr, "GPU Warn Temp (°C)", 40, 100, 1)
-        self.sp_gpu_crit = self._add_spin_row(c_thr, "GPU Crit Temp (°C)", 45, 105, 1)
-        self.sp_vram_warn = self._add_spin_row(c_thr, "GPU VRAM Warn (%)", 50, 99, 1)
-        self.sp_vram_crit = self._add_spin_row(c_thr, "GPU VRAM Crit (%)", 55, 100, 1)
-        self.sp_mem_warn = self._add_spin_row(c_thr, "Memory Warn (%)", 50, 98, 1)
-        self.sp_mem_crit = self._add_spin_row(c_thr, "Memory Crit (%)", 55, 99, 1)
-        self.root.append(c_thr)
+        c_safety, _ = self._add_group("Safety")
+        self.sw_observe = self._add_switch_row(
+            c_safety,
+            "Observe-only mode",
+            "Block Stop, Kill, and Unload actions on the Workloads page",
+            "protection.observe_only",
+        )
+        self.sw_ollama_unload = self._add_switch_row(
+            c_safety,
+            "Let Workloads unload AI models",
+            "Requires observe-only mode to be turned off",
+            "workloads.allow_ollama_unload",
+        )
+        self._mark_row_separators(c_safety)
 
-        # Save Bar
-        footer = make_card(elevated=True, spacing=10)
-        paths_lbl = Gtk.Label(label=f"Config file: {user_config_file()}   ·   Theme CSS: {user_css_file()}")
-        paths_lbl.add_css_class("lsg-mono-muted")
-        paths_lbl.set_xalign(0.0)
-        paths_lbl.set_wrap(True)
-        paths_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        footer.append(paths_lbl)
+        c_notify, notify_units = self._add_group("Notifications")
+        self.sw_notify = self._add_switch_row(
+            c_notify,
+            "Desktop notifications",
+            "Send desktop alerts when a reading crosses a limit",
+            "notifications.enabled",
+        )
+        self.sw_dry_run = self._add_switch_row(
+            c_notify,
+            "Test mode (log alerts, do not show them)",
+            "Record alert transitions in Events without showing desktop popups",
+            "protection.dry_run",
+        )
+        self.sp_dwell, _ = self._add_spin_row(
+            c_notify,
+            "Checks before an alert",
+            1, 20, 1,
+            "notifications.dwell_checks",
+            subtitle="Consecutive checks over a limit before alerting (at least 3 for CPU temperature)",
+            unit_group=notify_units,
+        )
+        self.sp_cooldown, _ = self._add_spin_row(
+            c_notify,
+            "Wait between repeated alerts",
+            10, 86400, 10,
+            "notifications.cooldown_sec",
+            subtitle="Minimum time before sending the same alert again",
+            unit="seconds",
+            unit_group=notify_units,
+        )
+        self._mark_row_separators(c_notify)
 
+        c_poll, poll_units = self._add_group("How often to check")
+        self.sp_sys_int, _ = self._add_spin_row(
+            c_poll,
+            "Check the system every",
+            1, 300, 1,
+            "polling.system_interval_sec",
+            subtitle="How often to collect CPU, memory, and general system readings",
+            unit="seconds",
+            unit_group=poll_units,
+        )
+        self.sp_gpu_int, _ = self._add_spin_row(
+            c_poll,
+            "Check the GPU every",
+            1, 300, 1,
+            "polling.gpu_interval_sec",
+            subtitle="How often to collect GPU readings while the GPU is awake",
+            unit="seconds",
+            unit_group=poll_units,
+        )
+        self._mark_row_separators(c_poll)
+
+        c_temp, temp_units = self._add_group("Temperature limits")
+        self.sp_cpu_warn, cpu_warn_err = self._add_spin_row(
+            c_temp, "CPU warning", 40, 105, 1, "thresholds.cpu.warn_temp_c",
+            unit="°C", unit_group=temp_units, has_conflict=True,
+        )
+        self.sp_cpu_crit, _ = self._add_spin_row(
+            c_temp, "CPU critical", 45, 110, 1, "thresholds.cpu.crit_temp_c",
+            unit="°C", unit_group=temp_units,
+        )
+        self.sp_gpu_warn, gpu_warn_err = self._add_spin_row(
+            c_temp, "GPU warning", 40, 100, 1, "thresholds.gpu.warn_temp_c",
+            unit="°C", unit_group=temp_units, has_conflict=True,
+        )
+        self.sp_gpu_crit, _ = self._add_spin_row(
+            c_temp, "GPU critical", 45, 105, 1, "thresholds.gpu.crit_temp_c",
+            unit="°C", unit_group=temp_units,
+        )
+        self._mark_row_separators(c_temp)
+
+        c_mem, mem_units = self._add_group("Memory limits")
+        self.sp_vram_warn, vram_warn_err = self._add_spin_row(
+            c_mem, "GPU VRAM warning", 50, 99, 1, "thresholds.gpu.warn_vram_pct",
+            unit="%", unit_group=mem_units, has_conflict=True,
+        )
+        self.sp_vram_crit, _ = self._add_spin_row(
+            c_mem, "GPU VRAM critical", 55, 100, 1, "thresholds.gpu.crit_vram_pct",
+            unit="%", unit_group=mem_units,
+        )
+        self.sp_mem_warn, mem_warn_err = self._add_spin_row(
+            c_mem, "Memory warning", 50, 98, 1, "thresholds.memory.warn_used_pct",
+            unit="%", unit_group=mem_units, has_conflict=True,
+        )
+        self.sp_mem_crit, _ = self._add_spin_row(
+            c_mem, "Memory critical", 55, 99, 1, "thresholds.memory.crit_used_pct",
+            unit="%", unit_group=mem_units,
+        )
+        self._mark_row_separators(c_mem)
+
+        assert cpu_warn_err is not None and gpu_warn_err is not None
+        assert vram_warn_err is not None and mem_warn_err is not None
+        self._conflict_pairs = [
+            (self.sp_cpu_warn, self.sp_cpu_crit, "CPU critical", "°C", cpu_warn_err),
+            (self.sp_gpu_warn, self.sp_gpu_crit, "GPU critical", "°C", gpu_warn_err),
+            (self.sp_vram_warn, self.sp_vram_crit, "GPU VRAM critical", "%", vram_warn_err),
+            (self.sp_mem_warn, self.sp_mem_crit, "Memory critical", "%", mem_warn_err),
+        ]
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         btn_row = WrapRow(10)
-        self.feedback_lbl = Gtk.Label(label="Changes are validated via validate_config() before atomic write.")
-        self.feedback_lbl.add_css_class("lsg-muted")
+
+        self.btn_save = Gtk.Button(label="Save settings")
+        self.btn_save.add_css_class("lsg-btn-primary")
+        self.btn_save.set_sensitive(False)
+        self.btn_save.connect("clicked", lambda *_: self._handle_save())
+
+        self.btn_undo = Gtk.Button(label="Undo changes")
+        self.btn_undo.add_css_class("lsg-btn")
+        self.btn_undo.set_sensitive(False)
+        self.btn_undo.connect("clicked", lambda *_: self._undo_changes())
+
+        btn_row.append(self.btn_save)
+        btn_row.append(self.btn_undo)
+        footer.append(btn_row)
+
+        self.feedback_lbl = Gtk.Label(label="")
         self.feedback_lbl.set_xalign(0.0)
-        self.feedback_lbl.set_hexpand(True)
         self.feedback_lbl.set_wrap(True)
         self.feedback_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.feedback_lbl.set_max_width_chars(40)
+        self.feedback_lbl.set_selectable(True)
+        self.feedback_lbl.set_visible(False)
+        footer.append(self.feedback_lbl)
 
-        btn_reset = Gtk.Button(label="Reset")
-        btn_reset.add_css_class("lsg-btn")
-        btn_reset.connect("clicked", lambda *_: self.load_from_config(load_config()))
+        self.paths_lbl = Gtk.Label(label=f"Settings file: {user_config_file()}, Custom theme: {user_css_file()}")
+        self.paths_lbl.add_css_class("lsg-mono-muted")
+        self.paths_lbl.set_xalign(0.0)
+        self.paths_lbl.set_wrap(True)
+        self.paths_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.paths_lbl.set_selectable(True)
+        footer.append(self.paths_lbl)
 
-        btn_save = Gtk.Button(label="Save Config")
-        btn_save.add_css_class("lsg-btn-primary")
-        btn_save.connect("clicked", lambda *_: self._handle_save())
-
-        btn_row.append(self.feedback_lbl)
-        btn_row.append(btn_reset)
-        btn_row.append(btn_save)
-        footer.append(btn_row)
-        self.root.append(footer)
-
+        self.content.append(footer)
         self.load_from_config(cfg)
 
-    def _add_switch_row(self, parent: Gtk.Box, title: str, subtitle: str) -> Gtk.Switch:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    def _add_group(self, title: str) -> tuple[Gtk.Box, Gtk.SizeGroup]:
+        sec = make_section(title, spacing=10)
+        card = make_card(spacing=8)
+        sec.box.append(card)
+        self.content.append(sec.box)
+        return card, Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+
+    @staticmethod
+    def _mark_row_separators(card: Gtk.Box) -> None:
+        child = card.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            if nxt is not None:
+                child.add_css_class("lsg-row-sep")
+            child = nxt
+
+    def _on_label_clicked(
+        self,
+        _gesture: Gtk.GestureClick,
+        _n_press: int,
+        _x: float,
+        _y: float,
+        control: Gtk.Widget,
+    ) -> None:
+        if not control.get_sensitive():
+            return
+        control.grab_focus()
+        if isinstance(control, Gtk.Switch):
+            control.set_active(not control.get_active())
+
+    def _bind_row_accessibility(
+        self,
+        left: Gtk.Box,
+        title_lbl: Gtk.Label,
+        desc_lbl: Gtk.Label | None,
+        control: Gtk.Widget,
+        unit_lbl: Gtk.Label | None = None,
+    ) -> None:
+        title_lbl.set_mnemonic_widget(control)
+        if hasattr(Gtk, "AccessibleList"):
+            labelled: list[Gtk.Widget] = [title_lbl]
+            if unit_lbl is not None and unit_lbl.get_text():
+                labelled.append(unit_lbl)
+            rels = [Gtk.AccessibleRelation.LABELLED_BY]
+            vals = [Gtk.AccessibleList.new_from_list(labelled)]
+            if desc_lbl is not None:
+                rels.append(Gtk.AccessibleRelation.DESCRIBED_BY)
+                vals.append(Gtk.AccessibleList.new_from_list([desc_lbl]))
+            control.update_relation(rels, vals)
+        click = Gtk.GestureClick()
+        click.connect("released", self._on_label_clicked, control)
+        left.add_controller(click)
+
+    def _add_switch_row(self, parent: Gtk.Box, title: str, subtitle: str, key: str) -> Gtk.Switch:
+        row = SettingRow(spacing=12, row_spacing=6)
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        left.set_hexpand(True)
         t = Gtk.Label(label=title)
         t.set_xalign(0.0)
         t.set_wrap(True)
+        t.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         s = Gtk.Label(label=subtitle)
         s.add_css_class("lsg-muted")
         s.set_xalign(0.0)
         s.set_wrap(True)
+        s.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         left.append(t)
         left.append(s)
 
         sw = Gtk.Switch()
         sw.add_css_class("lsg-switch")
         sw.set_valign(Gtk.Align.CENTER)
+        sw.connect("notify::active", self._on_control_changed)
+        self._bind_row_accessibility(left, t, s, sw)
+        self._key_meta[key] = (title, sw, "")
+
         row.append(left)
         row.append(sw)
         parent.append(row)
         return sw
 
-    def _add_spin_row(self, parent: Gtk.Box, title: str, lo: int, hi: int, step: int) -> Gtk.SpinButton:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    def _add_spin_row(
+        self,
+        parent: Gtk.Box,
+        title: str,
+        lo: int,
+        hi: int,
+        step: int,
+        key: str,
+        *,
+        subtitle: str | None = None,
+        unit: str = "",
+        unit_group: Gtk.SizeGroup | None = None,
+        has_conflict: bool = False,
+    ) -> tuple[Gtk.SpinButton, Gtk.Label | None]:
+        row = SettingRow(spacing=12, row_spacing=6)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         lbl = Gtk.Label(label=title)
         lbl.set_xalign(0.0)
-        lbl.set_hexpand(True)
         lbl.set_wrap(True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        left.append(lbl)
+
+        desc_lbl: Gtk.Label | None = None
+        if subtitle:
+            desc_lbl = Gtk.Label(label=subtitle)
+            desc_lbl.add_css_class("lsg-muted")
+            desc_lbl.set_xalign(0.0)
+            desc_lbl.set_wrap(True)
+            desc_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            left.append(desc_lbl)
+
+        conflict_lbl: Gtk.Label | None = None
+        if has_conflict:
+            conflict_lbl = Gtk.Label(label="")
+            conflict_lbl.add_css_class("lsg-muted")
+            conflict_lbl.add_css_class("lsg-status-crit")
+            conflict_lbl.set_xalign(0.0)
+            conflict_lbl.set_wrap(True)
+            conflict_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            conflict_lbl.set_visible(False)
+            left.append(conflict_lbl)
+
         adj = Gtk.Adjustment(value=lo, lower=lo, upper=hi, step_increment=step, page_increment=step * 5)
         spin = Gtk.SpinButton(adjustment=adj, climb_rate=1.0, digits=0)
         spin.add_css_class("lsg-spin")
         spin.set_numeric(True)
-        spin.set_width_chars(6)
-        row.append(lbl)
-        row.append(spin)
+        spin.set_width_chars(5)
+        spin.connect("value-changed", self._on_control_changed)
+        spin.connect("changed", self._on_control_changed)
+
+        ctrl_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ctrl_box.set_valign(Gtk.Align.CENTER)
+        ctrl_box.append(spin)
+
+        unit_lbl: Gtk.Label | None = None
+        if unit or unit_group is not None:
+            unit_lbl = Gtk.Label(label=unit)
+            unit_lbl.add_css_class("lsg-muted")
+            unit_lbl.set_xalign(0.0)
+            if unit_group is not None:
+                unit_group.add_widget(unit_lbl)
+            ctrl_box.append(unit_lbl)
+
+        self._bind_row_accessibility(left, lbl, desc_lbl, spin, unit_lbl=unit_lbl)
+        self._spin_controls.append(spin)
+        self._key_meta[key] = (title, spin, unit)
+
+        row.append(left)
+        row.append(ctrl_box)
         parent.append(row)
-        return spin
+        return spin, conflict_lbl
 
-    def load_from_config(self, cfg: dict[str, Any]) -> None:
-        self._cfg = copy.deepcopy(cfg)
-        self.sw_observe.set_active(bool(cfg["protection"]["observe_only"]))
-        self.sw_ollama_unload.set_active(bool(cfg["workloads"]["allow_ollama_unload"]))
-        self.sw_dry_run.set_active(bool(cfg["protection"]["dry_run"]))
-        self.sw_notify.set_active(bool(cfg["notifications"]["enabled"]))
-        self.sp_sys_int.set_value(cfg["polling"]["system_interval_sec"])
-        self.sp_gpu_int.set_value(cfg["polling"]["gpu_interval_sec"])
-        self.sp_dwell.set_value(cfg["notifications"]["dwell_checks"])
-        self.sp_cooldown.set_value(cfg["notifications"]["cooldown_sec"])
-        self.sp_cpu_warn.set_value(cfg["thresholds"]["cpu"]["warn_temp_c"])
-        self.sp_cpu_crit.set_value(cfg["thresholds"]["cpu"]["crit_temp_c"])
-        self.sp_gpu_warn.set_value(cfg["thresholds"]["gpu"]["warn_temp_c"])
-        self.sp_gpu_crit.set_value(cfg["thresholds"]["gpu"]["crit_temp_c"])
-        self.sp_vram_warn.set_value(cfg["thresholds"]["gpu"]["warn_vram_pct"])
-        self.sp_vram_crit.set_value(cfg["thresholds"]["gpu"]["crit_vram_pct"])
-        self.sp_mem_warn.set_value(cfg["thresholds"]["memory"]["warn_used_pct"])
-        self.sp_mem_crit.set_value(cfg["thresholds"]["memory"]["crit_used_pct"])
+    def _spin_int(self, spin: Gtk.SpinButton) -> int:
+        txt = spin.get_text().strip()
+        if re.fullmatch(r"-?\d+", txt):
+            adj = spin.get_adjustment()
+            val = int(txt)
+            if int(adj.get_lower()) <= val <= int(adj.get_upper()):
+                return val
+        return spin.get_value_as_int()
 
-    def collect_config(self) -> dict[str, Any]:
+    def _on_control_changed(self, *_args: Any) -> None:
+        if self._loading:
+            return
+        self._sync_form_state(clear_saved_feedback=True)
+
+    def _clear_feedback(self) -> None:
+        self.feedback_lbl.remove_css_class("lsg-status-crit")
+        self.feedback_lbl.set_text("")
+        self.feedback_lbl.set_visible(False)
+
+    def _sync_form_state(self, clear_saved_feedback: bool = False) -> None:
+        for warn_sp, crit_sp, crit_name, unit, conflict_lbl in self._conflict_pairs:
+            w_val = self._spin_int(warn_sp)
+            c_val = self._spin_int(crit_sp)
+            if w_val >= c_val:
+                unit_txt = f" {unit}" if unit == "seconds" else unit
+                conflict_lbl.set_text(f"Must be lower than {crit_name} ({c_val}{unit_txt})")
+                conflict_lbl.set_visible(True)
+                warn_sp.update_relation([Gtk.AccessibleRelation.ERROR_MESSAGE], [conflict_lbl])
+            else:
+                conflict_lbl.set_text("")
+                conflict_lbl.set_visible(False)
+                warn_sp.reset_relation(Gtk.AccessibleRelation.ERROR_MESSAGE)
+
+        dirty = self._candidate(use_text=True) != self._cfg
+        self.btn_save.set_sensitive(dirty)
+        self.btn_undo.set_sensitive(dirty)
+        if clear_saved_feedback and not self._has_error:
+            self._clear_feedback()
+
+    def _undo_changes(self) -> None:
+        self._has_error = False
+        self.load_from_config(self._cfg)
+
+    def _candidate(self, *, use_text: bool = False) -> dict[str, Any]:
+        read_int = self._spin_int if use_text else (lambda sp: sp.get_value_as_int())
         candidate = copy.deepcopy(self._cfg)
         candidate["protection"]["observe_only"] = bool(self.sw_observe.get_active())
         candidate["workloads"]["allow_ollama_unload"] = bool(self.sw_ollama_unload.get_active())
         candidate["protection"]["dry_run"] = bool(self.sw_dry_run.get_active())
         candidate["notifications"]["enabled"] = bool(self.sw_notify.get_active())
-        candidate["polling"]["system_interval_sec"] = self.sp_sys_int.get_value_as_int()
-        candidate["polling"]["gpu_interval_sec"] = self.sp_gpu_int.get_value_as_int()
-        candidate["notifications"]["dwell_checks"] = self.sp_dwell.get_value_as_int()
-        candidate["notifications"]["cooldown_sec"] = self.sp_cooldown.get_value_as_int()
-        candidate["thresholds"]["cpu"]["warn_temp_c"] = self.sp_cpu_warn.get_value_as_int()
-        candidate["thresholds"]["cpu"]["crit_temp_c"] = self.sp_cpu_crit.get_value_as_int()
-        candidate["thresholds"]["gpu"]["warn_temp_c"] = self.sp_gpu_warn.get_value_as_int()
-        candidate["thresholds"]["gpu"]["crit_temp_c"] = self.sp_gpu_crit.get_value_as_int()
-        candidate["thresholds"]["gpu"]["warn_vram_pct"] = self.sp_vram_warn.get_value_as_int()
-        candidate["thresholds"]["gpu"]["crit_vram_pct"] = self.sp_vram_crit.get_value_as_int()
-        candidate["thresholds"]["memory"]["warn_used_pct"] = self.sp_mem_warn.get_value_as_int()
-        candidate["thresholds"]["memory"]["crit_used_pct"] = self.sp_mem_crit.get_value_as_int()
+        candidate["polling"]["system_interval_sec"] = read_int(self.sp_sys_int)
+        candidate["polling"]["gpu_interval_sec"] = read_int(self.sp_gpu_int)
+        candidate["notifications"]["dwell_checks"] = read_int(self.sp_dwell)
+        candidate["notifications"]["cooldown_sec"] = read_int(self.sp_cooldown)
+        candidate["thresholds"]["cpu"]["warn_temp_c"] = read_int(self.sp_cpu_warn)
+        candidate["thresholds"]["cpu"]["crit_temp_c"] = read_int(self.sp_cpu_crit)
+        candidate["thresholds"]["gpu"]["warn_temp_c"] = read_int(self.sp_gpu_warn)
+        candidate["thresholds"]["gpu"]["crit_temp_c"] = read_int(self.sp_gpu_crit)
+        candidate["thresholds"]["gpu"]["warn_vram_pct"] = read_int(self.sp_vram_warn)
+        candidate["thresholds"]["gpu"]["crit_vram_pct"] = read_int(self.sp_vram_crit)
+        candidate["thresholds"]["memory"]["warn_used_pct"] = read_int(self.sp_mem_warn)
+        candidate["thresholds"]["memory"]["crit_used_pct"] = read_int(self.sp_mem_crit)
         return candidate
 
+    def load_from_config(self, cfg: dict[str, Any]) -> None:
+        self._loading = True
+        try:
+            self._cfg = copy.deepcopy(cfg)
+            self._has_error = False
+            self.sw_observe.set_active(bool(cfg["protection"]["observe_only"]))
+            self.sw_ollama_unload.set_active(bool(cfg["workloads"]["allow_ollama_unload"]))
+            self.sw_dry_run.set_active(bool(cfg["protection"]["dry_run"]))
+            self.sw_notify.set_active(bool(cfg["notifications"]["enabled"]))
+            self.sp_sys_int.set_value(cfg["polling"]["system_interval_sec"])
+            self.sp_gpu_int.set_value(cfg["polling"]["gpu_interval_sec"])
+            self.sp_dwell.set_value(cfg["notifications"]["dwell_checks"])
+            self.sp_cooldown.set_value(cfg["notifications"]["cooldown_sec"])
+            self.sp_cpu_warn.set_value(cfg["thresholds"]["cpu"]["warn_temp_c"])
+            self.sp_cpu_crit.set_value(cfg["thresholds"]["cpu"]["crit_temp_c"])
+            self.sp_gpu_warn.set_value(cfg["thresholds"]["gpu"]["warn_temp_c"])
+            self.sp_gpu_crit.set_value(cfg["thresholds"]["gpu"]["crit_temp_c"])
+            self.sp_vram_warn.set_value(cfg["thresholds"]["gpu"]["warn_vram_pct"])
+            self.sp_vram_crit.set_value(cfg["thresholds"]["gpu"]["crit_vram_pct"])
+            self.sp_mem_warn.set_value(cfg["thresholds"]["memory"]["warn_used_pct"])
+            self.sp_mem_crit.set_value(cfg["thresholds"]["memory"]["crit_used_pct"])
+        finally:
+            self._loading = False
+        self._sync_form_state(clear_saved_feedback=True)
+
+    def collect_config(self) -> dict[str, Any]:
+        return self._candidate(use_text=False)
+
+    def _format_config_error(self, exc: ConfigError) -> tuple[str, Gtk.Widget | None]:
+        raw = str(exc)
+        keys = re.findall(r"'([^']+)'", raw)
+        if "must be less than" in raw and len(keys) >= 2:
+            m1 = self._key_meta.get(keys[0])
+            m2 = self._key_meta.get(keys[1])
+            if m1 and m2:
+                return f"{m1[0]} must be lower than {m2[0]}.", m1[1]
+            if keys[0] == "thresholds.filesystem.warn_used_pct":
+                return "Filesystem warning limit must be lower than filesystem critical limit.", None
+        if keys and keys[0] in self._key_meta:
+            name, widget, unit = self._key_meta[keys[0]]
+            bounds = re.search(r"between (-?\d+) and (-?\d+)", raw)
+            if bounds:
+                unit_txt = f" {unit}" if unit else ""
+                return f"{name} must be a whole number from {bounds.group(1)} to {bounds.group(2)}{unit_txt}.", widget
+            if "boolean" in raw:
+                return f"{name} must be turned on or off.", widget
+            return f"{name} has an invalid value.", widget
+        return f"Could not save settings: {raw}", None
+
     def _handle_save(self) -> None:
+        for spin in self._spin_controls:
+            spin.update()
         candidate = self.collect_config()
         try:
             saved_path = save_user_config(candidate)
             reloaded = load_config(user_path=saved_path)
-            self._cfg = reloaded
+            self.load_from_config(reloaded)
             self.feedback_lbl.remove_css_class("lsg-status-crit")
-            self.feedback_lbl.add_css_class("lsg-status-ok")
-            msg = f"Saved valid configuration to {saved_path} (restart lsg.service to apply daemon thresholds)."
-            self.feedback_lbl.set_text(msg)
-            self._on_saved(reloaded, f"Configuration saved to {saved_path}")
+            self.feedback_lbl.set_markup(
+                "Settings saved. Restart the background service to apply new limits: "
+                "<tt>systemctl --user restart lsg.service</tt>"
+            )
+            self.feedback_lbl.set_visible(True)
+            self._on_saved(reloaded, "Settings saved")
         except ConfigError as exc:
-            self.feedback_lbl.remove_css_class("lsg-status-ok")
+            self._has_error = True
+            msg, focus_target = self._format_config_error(exc)
             self.feedback_lbl.add_css_class("lsg-status-crit")
-            self.feedback_lbl.set_text(f"Validation error: {exc}")
+            self.feedback_lbl.set_text(msg)
+            self.feedback_lbl.set_visible(True)
+            if focus_target is not None:
+                focus_target.grab_focus()
         except OSError as exc:
-            self.feedback_lbl.remove_css_class("lsg-status-ok")
+            self._has_error = True
             self.feedback_lbl.add_css_class("lsg-status-crit")
-            self.feedback_lbl.set_text(f"Write failed: {exc}")
+            self.feedback_lbl.set_text(f"Could not save settings to {user_config_file()}: {exc.strerror or exc}")
+            self.feedback_lbl.set_visible(True)
