@@ -307,7 +307,7 @@ def walk(w):
         c = c.get_next_sibling()
 
 page = OverviewPage(load_config())
-ram = next(w for w in walk(page.root) if isinstance(w, Gtk.Label) and w.get_text().startswith('RAM%'))
+ram = next(w for w in walk(page.root) if isinstance(w, Gtk.Label) and w.get_text() == 'RAM (%)')
 leg = ram.get_parent()
 assert isinstance(leg, LegendItem)
 assert leg.role == 'series_memory' and not leg.dashed and not leg.square
@@ -898,9 +898,9 @@ ov.update({
     'deep': {'fans': {'cpu_rpm': 2100}},
 }, cfg)
 assert not ov.cpu_fan_badge.has_css_class('lsg-badge')
-assert ov.cpu_fan_badge.get_text() == 'CPU Fan 2100 RPM'
-assert ov.gpu_fan_badge.get_text() == 'GPU Fan —' and ov.gpu_fan_badge.has_css_class('lsg-status-unavailable')
-assert ov.gpu_val.get_text() == 'Sleeping'
+assert ov.cpu_fan_badge.get_text() == 'Fan 2100 RPM'
+assert ov.gpu_fan_badge.get_text() == 'Fan —' and ov.gpu_fan_badge.has_css_class('lsg-status-unavailable')
+assert ov.gpu_val.get_text() == 'Asleep'
 
 hw = HardwarePage(cfg)
 hw.update({
@@ -1187,4 +1187,144 @@ with patch('lsg.ui.inspector.GLib.idle_add'):
     ins.select_pid(10)
 assert ins._proc_buttons[10].has_css_class('active')
 test_win.destroy()
+""")
+
+
+def test_overview_page_states_tags_and_readings():
+    run_gtk("""
+import copy
+from lsg.common.config import load_config
+from lsg.ui.pages import OverviewPage, overview_alert
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_pills(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-pill') and w.get_visible()]
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+cfg = load_config()
+ov = OverviewPage(cfg)
+
+# No cards on Overview
+assert not any(w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated') for w in walk(ov.root))
+
+pts = [{'ts': f't{i}', 'value': 50.0 + i, 'status': 'OK'} for i in range(5)]
+healthy_data = {
+    'daemon_up': True, 'paused': False,
+    'readings': {
+        'cpu.temp_c': {'value': 61.0, 'status': 'OK', 'unit': '°C'},
+        'cpu.util_pct': {'value': 23.4, 'status': 'OK', 'unit': '%'},
+        'system.load_1m': {'value': 1.84, 'status': 'OK', 'unit': ''},
+        'fan.cpu_rpm': {'value': 4921, 'status': 'OK', 'unit': 'RPM'},
+        'fan.gpu_rpm': {'value': 5110, 'status': 'OK', 'unit': 'RPM'},
+        'gpu.temp_c': {'value': 54, 'status': 'OK', 'unit': '°C'},
+        'gpu.vram_used_mib': {'value': 3760, 'status': 'OK', 'unit': 'MiB'},
+        'gpu.vram_total_mib': {'value': 6144, 'status': 'OK', 'unit': 'MiB'},
+        'gpu.power_w': {'value': 31.2, 'status': 'OK', 'unit': 'W'},
+        'memory.used_pct': {'value': 48.1, 'status': 'OK', 'unit': '%'},
+        'memory.used_gib': {'value': 15.0, 'status': 'OK', 'unit': 'GiB'},
+        'memory.total_gib': {'value': 31.2, 'status': 'OK', 'unit': 'GiB'},
+        'nvme.temp_c': {'value': 44, 'status': 'OK', 'unit': '°C'},
+        'fs.root.state': {'value': {'mountpoint': '/', 'mounted': True, 'mode': 'rw', 'used_pct': 63.0}, 'status': 'OK'},
+    },
+    'deep': None,
+    'series': {k: pts for k in ('cpu.temp_c', 'cpu.util_pct', 'gpu.temp_c', 'memory.used_pct')},
+    'audit': {
+        'sysrq': {'value': 244, 'target': 244, 'target_met': True, 'reisub_ready': True},
+        'ntfs_shared': {'mounted': True, 'mode': 'rw', 'fstype': 'ntfs3', 'dirty_warning': False},
+    },
+}
+
+ov.update(healthy_data, cfg)
+assert visible_pills(ov.root) == []
+assert ov.hero_title.get_text() == 'Everything is within limits'
+assert ov.hero_dot.has_css_class('lsg-dot-ok')
+assert not ov.hero_offline_sub.get_visible()
+assert ov.hero_sub.get_text() == 'Actions are blocked by observe-only mode'
+assert not ov.hero_sysrq_warn.get_visible()
+assert not ov.hero_disk_warn.get_visible()
+assert ov.cpu_val.get_text() == '61.0°C'
+assert not any(ov.cpu_val.has_css_class(c) for c in ('lsg-status-warn', 'lsg-status-crit', 'lsg-status-unavailable', 'lsg-status-suspended'))
+assert ov.cpu_detail.get_text() == 'Load 23.4%, 1-minute average 1.84'
+assert ov.cpu_fan_badge.get_text() == 'Fan 4921 RPM'
+assert ov.gpu_detail.get_text() == 'VRAM 3760 / 6144 MiB, power 31.2 W'
+assert ov.mem_detail.get_text() == 'Used 15.0 / 31.2 GiB, root disk 63.0%, NVMe 44°C'
+assert all('·' not in t for t in visible_texts(ov.root))
+assert 'Recent history' in visible_texts(ov.root)
+for unit_lbl in ('CPU temp (°C)', 'CPU load (%)', 'GPU temp (°C)', 'RAM (%)'):
+    assert unit_lbl in visible_texts(ov.root)
+
+cfg_allow = copy.deepcopy(cfg)
+cfg_allow['protection']['observe_only'] = False
+ov.update(healthy_data, cfg_allow)
+assert ov.hero_sub.get_text() == 'Actions are allowed'
+
+# Sleeping GPU
+asleep_data = copy.deepcopy(healthy_data)
+for k in ('gpu.temp_c', 'gpu.vram_used_mib', 'gpu.vram_total_mib', 'gpu.power_w'):
+    asleep_data['readings'][k] = {'value': None, 'status': 'SUSPENDED', 'unit': ''}
+asleep_data['series'].pop('gpu.temp_c', None)
+ov.update(asleep_data, cfg)
+assert visible_pills(ov.root) == []
+assert ov.gpu_val.get_text() == 'Asleep'
+assert ov.gpu_val.has_css_class('lsg-status-suspended')
+assert ov.gpu_detail.get_text() == 'Powered down to save energy'
+assert ov.gpu_chart._empty_text == 'GPU is asleep'
+assert ov.leg_gpu_t.val_lbl.get_text() == 'Asleep'
+assert not any('D3cold' in t or 'zero-wake' in t.lower() for t in visible_texts(ov.root))
+
+# Paused monitoring
+paused_data = copy.deepcopy(healthy_data)
+paused_data['paused'] = True
+ov.update(paused_data, cfg)
+assert ov.hero_title.get_text() == 'Monitoring is paused'
+assert ov.hero_dot.has_css_class('lsg-dot-warn')
+assert not ov.hero_offline_sub.get_visible()
+
+# Service not running & empty readings
+empty_data = {
+    'daemon_up': False, 'paused': False,
+    'readings': {}, 'deep': None, 'series': {}, 'audit': {},
+}
+ov.update(empty_data, cfg)
+assert visible_pills(ov.root) == []
+assert ov.hero_title.get_text() == 'The background service is not running'
+assert ov.hero_offline_sub.get_visible() and 'last saved' in ov.hero_offline_sub.get_text()
+assert not ov.hero_sysrq_warn.get_visible()
+assert not ov.hero_disk_warn.get_visible()
+assert ov.cpu_val.get_text() == '—' and ov.cpu_val.has_css_class('lsg-status-unavailable')
+assert ov.gpu_val.get_text() == '—' and ov.gpu_val.has_css_class('lsg-status-unavailable')
+assert ov.mem_val.get_text() == '—' and ov.mem_val.has_css_class('lsg-status-unavailable')
+for ch in (ov.cpu_chart, ov.gpu_chart, ov.mem_chart, ov.history_chart):
+    assert ch._empty_text == 'No readings yet'
+
+# Problem / extreme state + long shared mountpoint does not widen page
+extreme_data = copy.deepcopy(healthy_data)
+extreme_data['readings']['cpu.temp_c'] = {'value': 85.0, 'status': 'OK', 'unit': '°C'}
+extreme_data['readings']['gpu.temp_c'] = {'value': 91, 'status': 'OK', 'unit': '°C'}
+extreme_data['readings']['memory.used_pct'] = {'value': 97.4, 'status': 'OK', 'unit': '%'}
+extreme_data['audit'] = {
+    'sysrq': {'value': 176, 'target': 244, 'target_met': False, 'reisub_ready': False},
+    'ntfs_shared': {'mounted': True, 'mode': 'ro', 'mountpoint': '/mnt/shared/' + 'long/' * 30, 'dirty_warning': True},
+}
+ov.update(extreme_data, cfg)
+expected_title, expected_st = overview_alert(extreme_data['readings'], cfg)
+assert ov.hero_title.get_text() == expected_title
+assert ov.hero_dot.has_css_class('lsg-dot-crit' if expected_st == 'CRIT' else 'lsg-dot-warn')
+assert ov.cpu_val.has_css_class('lsg-status-warn')
+assert ov.gpu_val.has_css_class('lsg-status-crit')
+assert ov.mem_val.has_css_class('lsg-status-crit')
+assert [p.get_text() for p in visible_pills(ov.root)] == ['Warning', 'Critical', 'Critical']
+assert ov.hero_sysrq_warn.get_visible() and ov.hero_sysrq_warn.has_css_class('lsg-status-warn')
+assert '176' in ov.hero_sysrq_warn.get_text() and '244' in ov.hero_sysrq_warn.get_text()
+assert ov.hero_disk_warn.get_visible() and ov.hero_disk_warn.has_css_class('lsg-status-crit')
+assert 'read-only' in ov.hero_disk_warn.get_text() and 'dirty' in ov.hero_disk_warn.get_text()
+assert ov.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
 """)

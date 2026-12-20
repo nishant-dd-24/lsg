@@ -35,6 +35,7 @@ from lsg.ui.widgets import (
     make_count_label,
     make_dot,
     make_progress_bar,
+    make_section,
     make_section_label,
     make_severity_tag,
     make_status_pill,
@@ -201,107 +202,125 @@ def overview_alert(readings: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, 
     return None
 
 
+def _tag_label_for_status(status: str) -> str:
+    if status == "CRIT":
+        return "Critical"
+    if status == "WARN":
+        return "Warning"
+    return ""
+
+
 class OverviewPage:
-    """Overview page with hero banner, 3 sparkline KPI cards, and full-width history chart."""
+    """Overview page showing system health headline, key metric columns, and recent history."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
         self.root.set_vexpand(True)
 
-        # Hero status banner
-        hero = make_card(elevated=True, spacing=6)
-        hero_top = WrapRow(10)
+        # Headline block on the page background (no box)
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         hero_status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.hero_dot = make_dot("UNAVAILABLE")
-        self.hero_title = Gtk.Label(label="Connecting to LSG daemon...")
+        self.hero_title = Gtk.Label(label="Checking system status...")
         self.hero_title.add_css_class("lsg-title")
         self.hero_title.set_xalign(0.0)
         self.hero_title.set_hexpand(True)
         self.hero_title.set_wrap(True)
         self.hero_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-
-        self.pill_mode = make_status_pill("OFFLINE", "UNAVAILABLE")
-        self.pill_sysrq = make_status_pill("SysRq —", "UNAVAILABLE")
-        self.pill_gpu = make_status_pill("dGPU —", "UNAVAILABLE")
-
         hero_status.append(self.hero_dot)
         hero_status.append(self.hero_title)
-        hero_top.append(hero_status)
-        hero_top.append(self.pill_mode)
-        hero_top.append(self.pill_sysrq)
-        hero_top.append(self.pill_gpu)
 
-        self.hero_sub = Gtk.Label(label="Loading system protection summary...")
+        self.hero_offline_sub = Gtk.Label(label="Showing the last saved readings.")
+        self.hero_offline_sub.add_css_class("lsg-muted")
+        self.hero_offline_sub.set_xalign(0.0)
+        self.hero_offline_sub.set_wrap(True)
+        self.hero_offline_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.hero_offline_sub.set_visible(False)
+
+        self.hero_sub = Gtk.Label(label="")
         self.hero_sub.add_css_class("lsg-muted")
         self.hero_sub.set_xalign(0.0)
         self.hero_sub.set_wrap(True)
+        self.hero_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
-        hero.append(hero_top)
+        self.hero_sysrq_warn = Gtk.Label(label="")
+        self.hero_sysrq_warn.set_xalign(0.0)
+        self.hero_sysrq_warn.set_wrap(True)
+        self.hero_sysrq_warn.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.hero_sysrq_warn.set_visible(False)
+
+        self.hero_disk_warn = Gtk.Label(label="")
+        self.hero_disk_warn.set_xalign(0.0)
+        self.hero_disk_warn.set_wrap(True)
+        self.hero_disk_warn.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.hero_disk_warn.set_visible(False)
+
+        hero.append(hero_status)
+        hero.append(self.hero_offline_sub)
         hero.append(self.hero_sub)
+        hero.append(self.hero_sysrq_warn)
+        hero.append(self.hero_disk_warn)
         self.root.append(hero)
 
-        # 3-Column Primary Cards
-        grid = Columns((3, 1), 17)
+        # 3-column metrics on the page background
+        grid = Columns((3, 1), 17, spacing=20)
+        grid.set_vexpand(False)
 
         cpu_t = cfg["thresholds"]["cpu"]
         gpu_t = cfg["thresholds"]["gpu"]
         mem_t = cfg["thresholds"]["memory"]
 
-        self.cpu_card, self.cpu_val, self.cpu_pill, self.cpu_detail, self.cpu_chart, self.cpu_fan_badge = self._make_kpi_card(
+        self.cpu_col, self.cpu_val, self.cpu_pill, self.cpu_detail, self.cpu_chart, self.cpu_fan_badge = self._make_kpi_column(
             "CPU",
             SparklineChart(min_val=25.0, max_val=105.0, warn_threshold=cpu_t["warn_temp_c"], crit_threshold=cpu_t["crit_temp_c"], height=78, base_color="series_cpu"),
-            fan_placeholder="CPU Fan —",
+            fan_placeholder="Fan —",
         )
-        self.gpu_card, self.gpu_val, self.gpu_pill, self.gpu_detail, self.gpu_chart, self.gpu_fan_badge = self._make_kpi_card(
-            "NVIDIA dGPU",
+        self.gpu_col, self.gpu_val, self.gpu_pill, self.gpu_detail, self.gpu_chart, self.gpu_fan_badge = self._make_kpi_column(
+            "GPU",
             SparklineChart(min_val=25.0, max_val=95.0, warn_threshold=gpu_t["warn_temp_c"], crit_threshold=gpu_t["crit_temp_c"], height=78, base_color="series_gpu"),
-            fan_placeholder="GPU Fan —",
+            fan_placeholder="Fan —",
         )
-        self.mem_card, self.mem_val, self.mem_pill, self.mem_detail, self.mem_chart, _ = self._make_kpi_card(
+        self.mem_col, self.mem_val, self.mem_pill, self.mem_detail, self.mem_chart, _ = self._make_kpi_column(
             "Memory & storage",
             SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=mem_t["warn_used_pct"], crit_threshold=mem_t["crit_used_pct"], height=78, base_color="series_memory"),
         )
-        grid.append(self.cpu_card)
-        grid.append(self.gpu_card)
-        grid.append(self.mem_card)
+        grid.append(self.cpu_col)
+        grid.append(self.gpu_col)
+        grid.append(self.mem_col)
         self.root.append(grid)
 
-        # Full-Width Combined History Card (expands to fill 1080p nicely)
-        hist_card = make_card(elevated=False, spacing=10)
-        hist_card.set_vexpand(True)
+        # Combined history section on the page background (only the chart plot area is a box)
+        hist_sec = make_section("Recent history", spacing=10)
+        hist_sec.box.set_vexpand(True)
 
-        hdr = WrapRow(12)
-        htitle = make_section_label("Thermal & utilization history (last 60 samples)")
-        htitle.set_hexpand(True)
-        htitle.set_valign(Gtk.Align.CENTER)
-        hdr.append(htitle)
-
-        self.leg_cpu_t = LegendItem("CPU", "series_cpu")
-        self.leg_cpu_u = LegendItem("Load%", "series_cpu", dashed=True)
-        self.leg_gpu_t = LegendItem("GPU", "series_gpu")
-        self.leg_ram_u = LegendItem("RAM%", "series_memory")
+        legend_row = WrapRow(12)
+        self.leg_cpu_t = LegendItem("CPU temp (°C)", "series_cpu")
+        self.leg_cpu_u = LegendItem("CPU load (%)", "series_cpu", dashed=True)
+        self.leg_gpu_t = LegendItem("GPU temp (°C)", "series_gpu")
+        self.leg_ram_u = LegendItem("RAM (%)", "series_memory")
         for leg in (self.leg_cpu_t, self.leg_cpu_u, self.leg_gpu_t, self.leg_ram_u):
-            hdr.append(leg)
-        hist_card.append(hdr)
+            legend_row.append(leg)
+        hist_sec.header.append(legend_row)
 
         self.history_chart = MultiSeriesChart(height=210, unit="")
         self.history_chart.set_vexpand(True)
-        hist_card.append(self.history_chart)
-        self.root.append(hist_card)
+        self.history_chart.set_series_list([], empty_text="No readings yet")
+        hist_sec.box.append(self.history_chart)
+        self.root.append(hist_sec.box)
 
-    def _make_kpi_card(
+    def _make_kpi_column(
         self,
         title: str,
         chart: SparklineChart,
         fan_placeholder: str | None = None,
     ) -> tuple[Gtk.Box, AnimatedNumberLabel, Gtk.Label, Gtk.Label, SparklineChart, Gtk.Label | None]:
-        card = make_card(elevated=False, spacing=8)
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        top = WrapRow(8)
         tl = make_section_label(title)
         tl.set_hexpand(True)
         tl.set_valign(Gtk.Align.CENTER)
-        pill = make_status_pill("—", "UNAVAILABLE")
+        pill = make_status_pill("", "UNAVAILABLE")
         top.append(tl)
         top.append(pill)
 
@@ -310,6 +329,7 @@ class OverviewPage:
         val.add_css_class("lsg-big")
         val.set_xalign(0.0)
         val.set_hexpand(True)
+        set_reading(val, "—", "UNAVAILABLE")
         val_row.append(val)
 
         fan_badge: Gtk.Label | None = None
@@ -325,128 +345,196 @@ class OverviewPage:
         detail.add_css_class("lsg-muted")
         detail.set_xalign(0.0)
         detail.set_wrap(True)
+        detail.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        detail.set_vexpand(True)
+        detail.set_valign(Gtk.Align.START)
 
-        card.append(top)
-        card.append(val_row)
-        card.append(detail)
-        card.append(chart)
-        return card, val, pill, detail, chart, fan_badge
+        chart.set_series([], empty_text="No readings yet")
 
-    def update(self, data: dict[str, Any], cfg: dict[str, Any]) -> None:
-        self.cfg = cfg
+        col.append(top)
+        col.append(val_row)
+        col.append(detail)
+        col.append(chart)
+        return col, val, pill, detail, chart, fan_badge
+
+    def _update_headline(self, data: dict[str, Any], cfg: dict[str, Any]) -> None:
         readings = data["readings"]
-        deep = data.get("deep")
-        series = data.get("series", {})
         audit = data["audit"]
         daemon_up = data["daemon_up"]
         paused = data["paused"]
 
         if paused:
             update_dot(self.hero_dot, "WARN")
-            self.hero_title.set_text("Monitoring paused")
-            update_status_pill(self.pill_mode, "PAUSED", "WARN")
+            self.hero_title.set_text("Monitoring is paused")
         elif daemon_up:
-            title, status = overview_alert(readings, cfg) or ("System Guard active", "OK")
+            title, status = overview_alert(readings, cfg) or ("Everything is within limits", "OK")
             update_dot(self.hero_dot, status)
             self.hero_title.set_text(title)
-            update_status_pill(self.pill_mode, "LIVE", "OK" if status == "OK" else "SUSPENDED")
         else:
             update_dot(self.hero_dot, "WARN")
-            self.hero_title.set_text("Daemon offline (cached telemetry)")
-            update_status_pill(self.pill_mode, "OFFLINE", "WARN")
+            self.hero_title.set_text("The background service is not running")
+
+        self.hero_offline_sub.set_visible(not daemon_up)
+        self.hero_sub.set_text(
+            "Actions are blocked by observe-only mode"
+            if cfg["protection"]["observe_only"]
+            else "Actions are allowed"
+        )
 
         sr = audit.get("sysrq", {})
-        ntfs = audit.get("ntfs_shared", {})
-        wb = audit.get("writeback", {})
-        obs = "On" if cfg["protection"]["observe_only"] else "Off"
-        ntfs_mode = ntfs.get("mode", "unmounted") if ntfs.get("mounted") else "unmounted"
-        self.hero_sub.set_text(
-            f"Observe-only: {obs}  ·  SysRq: {sr.get('value')}  ·  "
-            f"/mnt/shared: {ntfs_mode} ({ntfs.get('fstype', 'n/a')})  ·  "
-            f"Writeback expire: {wb.get('dirty_expire_sec', '?')}s"
-        )
-        update_status_pill(self.pill_sysrq, *sysrq_status(sr))
+        if sr.get("value") is not None and not sr.get("target_met", sr.get("reisub_ready", False)):
+            set_reading(
+                self.hero_sysrq_warn,
+                f"Emergency keys (SysRq) target is not met: current value {sr.get('value')}, wanted {sr.get('target', 244)}",
+                "WARN",
+            )
+            self.hero_sysrq_warn.set_visible(True)
+        elif "error" in sr:
+            set_reading(self.hero_sysrq_warn, "Emergency keys (SysRq) status could not be read", "WARN")
+            self.hero_sysrq_warn.set_visible(True)
+        else:
+            self.hero_sysrq_warn.set_visible(False)
 
-        # CPU KPI
+        ntfs = audit.get("ntfs_shared", {})
+        if ntfs.get("mounted"):
+            mode = str(ntfs.get("mode", ""))
+            dirty = bool(ntfs.get("dirty_warning", False))
+            mp = str(ntfs.get("mountpoint") or "/mnt/shared")
+            if mode == "ro" and dirty:
+                set_reading(self.hero_disk_warn, f"Shared disk ({mp}) is mounted read-only and marked dirty", "CRIT")
+                self.hero_disk_warn.set_visible(True)
+            elif mode == "ro":
+                set_reading(self.hero_disk_warn, f"Shared disk ({mp}) is mounted read-only", "CRIT")
+                self.hero_disk_warn.set_visible(True)
+            elif dirty:
+                set_reading(self.hero_disk_warn, f"Shared disk ({mp}) is marked dirty", "WARN")
+                self.hero_disk_warn.set_visible(True)
+            else:
+                self.hero_disk_warn.set_visible(False)
+        else:
+            self.hero_disk_warn.set_visible(False)
+
+    @staticmethod
+    def _format_gpu_detail(readings: dict[str, Any]) -> str:
+        vram_used = reading_num(readings, "gpu.vram_used_mib")
+        vram_tot = reading_num(readings, "gpu.vram_total_mib")
+        if vram_used is not None and vram_tot is not None:
+            vram_txt = f"VRAM {int(round(vram_used))} / {int(round(vram_tot))} MiB"
+        elif vram_used is not None:
+            vram_txt = f"VRAM {int(round(vram_used))} MiB"
+        else:
+            vram_txt = "VRAM —"
+        pwr = reading_num(readings, "gpu.power_w")
+        pwr_txt = f"power {pwr:.1f} W" if pwr is not None else "power —"
+        return f"{vram_txt}, {pwr_txt}"
+
+    @staticmethod
+    def _format_mem_detail(readings: dict[str, Any]) -> str:
+        mem_used = reading_num(readings, "memory.used_gib")
+        mem_tot = reading_num(readings, "memory.total_gib")
+        if mem_used is not None and mem_tot is not None:
+            mem_part = f"Used {mem_used:.1f} / {mem_tot:.1f} GiB"
+        elif mem_used is not None:
+            mem_part = f"Used {mem_used:.1f} GiB"
+        else:
+            mem_part = "Used —"
+
+        root_fs = (readings.get("fs.root.state") or {}).get("value")
+        if isinstance(root_fs, dict) and root_fs.get("mounted") and root_fs.get("used_pct") is not None:
+            ro_suffix = " (read-only)" if root_fs.get("mode") == "ro" else ""
+            root_part = f"root disk {root_fs.get('used_pct')}%{ro_suffix}"
+        else:
+            root_part = "root disk —"
+
+        nvme_txt, _ = format_reading(readings, "nvme.temp_c")
+        return f"{mem_part}, {root_part}, NVMe {nvme_txt}"
+
+    def update(self, data: dict[str, Any], cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        readings = data["readings"]
+        deep = data.get("deep")
+        series = data.get("series", {})
+
+        self._update_headline(data, cfg)
+
+        # CPU
         cpu_txt, cpu_raw_st = format_reading(readings, "cpu.temp_c")
         cpu_num = reading_num(readings, "cpu.temp_c")
         cpu_st = metric_status(cpu_num, cpu_raw_st, cfg["thresholds"]["cpu"]["warn_temp_c"], cfg["thresholds"]["cpu"]["crit_temp_c"])
-        self.cpu_val.set_animated_value(cpu_num, unit="°C", decimals=1, fallback_text=cpu_txt)
-        update_status_pill(self.cpu_pill, cpu_st, cpu_st)
+        set_reading(self.cpu_val, cpu_txt, cpu_st)
+        update_status_pill(self.cpu_pill, _tag_label_for_status(cpu_st), cpu_st)
         cpu_rpm = _extract_fan_rpm(readings, deep, "cpu")
         if self.cpu_fan_badge is not None:
             set_reading(
                 self.cpu_fan_badge,
-                f"CPU Fan {cpu_rpm} RPM" if cpu_rpm is not None else "CPU Fan —",
+                f"Fan {cpu_rpm} RPM" if cpu_rpm is not None else "Fan —",
                 "OK" if cpu_rpm is not None else "UNAVAILABLE",
             )
-        self.cpu_detail.set_text(
-            f"Util {format_reading(readings, 'cpu.util_pct')[0]}  ·  Load {format_reading(readings, 'system.load_1m')[0]}"
-        )
+        cpu_util_txt, _ = format_reading(readings, "cpu.util_pct")
+        load_1m_txt, _ = format_reading(readings, "system.load_1m")
+        self.cpu_detail.set_text(f"Load {cpu_util_txt}, 1-minute average {load_1m_txt}")
         self.cpu_chart.set_series(
             _series_values(series, "cpu.temp_c"),
+            empty_text="No readings yet",
             warn_threshold=cfg["thresholds"]["cpu"]["warn_temp_c"],
             crit_threshold=cfg["thresholds"]["cpu"]["crit_temp_c"],
         )
 
-        # GPU KPI
+        # GPU
         gpu_txt, gpu_raw_st = format_reading(readings, "gpu.temp_c")
         gpu_num = reading_num(readings, "gpu.temp_c")
         gpu_st = metric_status(gpu_num, gpu_raw_st, cfg["thresholds"]["gpu"]["warn_temp_c"], cfg["thresholds"]["gpu"]["crit_temp_c"])
-        self.gpu_val.set_animated_value(gpu_num, unit="°C", decimals=0, fallback_text=gpu_txt)
-        update_status_pill(self.gpu_pill, "SLEEPING" if gpu_raw_st == "SUSPENDED" else gpu_st, gpu_st)
+        update_status_pill(self.gpu_pill, _tag_label_for_status(gpu_st), gpu_st)
         gpu_rpm = _extract_fan_rpm(readings, deep, "gpu")
         if self.gpu_fan_badge is not None:
             set_reading(
                 self.gpu_fan_badge,
-                f"GPU Fan {gpu_rpm} RPM" if gpu_rpm is not None else "GPU Fan —",
+                f"Fan {gpu_rpm} RPM" if gpu_rpm is not None else "Fan —",
                 "OK" if gpu_rpm is not None else "UNAVAILABLE",
             )
         if gpu_raw_st == "SUSPENDED":
-            update_status_pill(self.pill_gpu, "dGPU Sleeping", "SUSPENDED")
-            self.gpu_detail.set_text("D3cold runtime-suspended · zero-wake")
-            self.gpu_chart.set_series([], empty_text="dGPU Sleeping (D3cold) · Zero-Wake")
+            set_reading(self.gpu_val, "Asleep", "SUSPENDED")
+            self.gpu_detail.set_text("Powered down to save energy")
+            self.gpu_chart.set_series([], empty_text="GPU is asleep")
         else:
-            update_status_pill(self.pill_gpu, f"dGPU {gpu_txt}", gpu_st)
-            self.gpu_detail.set_text(
-                f"VRAM {format_reading(readings, 'gpu.vram_used_mib')[0]} / {format_reading(readings, 'gpu.vram_total_mib')[0]}  ·  {format_reading(readings, 'gpu.power_w')[0]}"
-            )
+            set_reading(self.gpu_val, gpu_txt, gpu_st)
+            self.gpu_detail.set_text(self._format_gpu_detail(readings))
             self.gpu_chart.set_series(
                 _series_values(series, "gpu.temp_c"),
-                empty_text="Waiting for active GPU samples...",
+                empty_text="No readings yet",
                 warn_threshold=cfg["thresholds"]["gpu"]["warn_temp_c"],
                 crit_threshold=cfg["thresholds"]["gpu"]["crit_temp_c"],
             )
 
-        # Memory & Storage KPI
+        # Memory & storage
         mem_txt, mem_raw_st = format_reading(readings, "memory.used_pct")
         mem_num = reading_num(readings, "memory.used_pct")
         mem_st = metric_status(mem_num, mem_raw_st, cfg["thresholds"]["memory"]["warn_used_pct"], cfg["thresholds"]["memory"]["crit_used_pct"])
-        self.mem_val.set_animated_value(mem_num, unit="%", decimals=1, fallback_text=mem_txt)
-        update_status_pill(self.mem_pill, mem_st, mem_st)
-        root_fs = (readings.get("fs.root.state") or {}).get("value")
-        root_pct = f"{root_fs.get('used_pct')}%" if isinstance(root_fs, dict) else "—"
-        self.mem_detail.set_text(
-            f"{format_reading(readings, 'memory.used_gib')[0]} / {format_reading(readings, 'memory.total_gib')[0]}  ·  NVMe {format_reading(readings, 'nvme.temp_c')[0]}  ·  / {root_pct}"
-        )
+        set_reading(self.mem_val, mem_txt, mem_st)
+        update_status_pill(self.mem_pill, _tag_label_for_status(mem_st), mem_st)
+        self.mem_detail.set_text(self._format_mem_detail(readings))
         self.mem_chart.set_series(
             _series_values(series, "memory.used_pct"),
+            empty_text="No readings yet",
             warn_threshold=cfg["thresholds"]["memory"]["warn_used_pct"],
             crit_threshold=cfg["thresholds"]["memory"]["crit_used_pct"],
         )
 
-        # Combined Multi-Series History
+        # Combined history
         self.leg_cpu_t.set_value(cpu_txt)
-        self.leg_gpu_t.set_value(gpu_txt)
-        self.leg_cpu_u.set_value(format_reading(readings, "cpu.util_pct")[0])
+        self.leg_gpu_t.set_value("Asleep" if gpu_raw_st == "SUSPENDED" else gpu_txt)
+        self.leg_cpu_u.set_value(cpu_util_txt)
         self.leg_ram_u.set_value(mem_txt)
 
-        self.history_chart.set_series_list([
-            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "series_cpu", unit="°C", fill=True),
-            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "series_cpu", unit="%", fill=False, dashed=True),
-            ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "series_gpu", unit="°C", fill=False),
-            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "series_memory", unit="%", fill=False),
-        ])
+        self.history_chart.set_series_list(
+            [
+                ChartSeries("CPU temp (°C)", _series_values(series, "cpu.temp_c"), "series_cpu", unit="°C", fill=True),
+                ChartSeries("CPU load (%)", _series_values(series, "cpu.util_pct"), "series_cpu", unit="%", fill=False, dashed=True),
+                ChartSeries("GPU temp (°C)", _series_values(series, "gpu.temp_c"), "series_gpu", unit="°C", fill=False),
+                ChartSeries("RAM (%)", _series_values(series, "memory.used_pct"), "series_memory", unit="%", fill=False),
+            ],
+            empty_text="No readings yet",
+        )
 
 
 class HardwarePage:
