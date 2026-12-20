@@ -935,10 +935,10 @@ ins.update({
 assert ins.wake_pill.get_visible() is True and not ins.wake_pill.has_css_class('lsg-pill')
 assert ins.proc_count_pill.get_visible() is True and not ins.proc_count_pill.has_css_class('lsg-pill')
 proc_labels = [w for w in walk(ins.proc_list_box) if isinstance(w, Gtk.Label)]
-for st_txt in ('R', 'S', 'Z'):
+for st_txt in ('Running', 'Sleeping', 'Stuck (zombie)'):
     st_w = next(w for w in proc_labels if w.get_text() == st_txt)
     assert st_w.get_visible() is True and not st_w.has_css_class('lsg-pill')
-assert next(w for w in proc_labels if w.get_text() == 'Z').has_css_class('lsg-status-crit')
+assert next(w for w in proc_labels if w.get_text() == 'Stuck (zombie)').has_css_class('lsg-status-crit')
 
 ins.render_history_rows([
     {'boot_id': 'b', 'pid': 1, 'start_ticks': 1, 'comm': 'ok', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': '2026-12-20T09:01:00+00:00', 'exit_code': 0, 'peak_rss_kib': 1024},
@@ -2291,5 +2291,204 @@ win2.set_child(None)
 win2.destroy()
 
 assert ev.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
+""")
+
+
+def test_inspector_live_sections_columns_words_and_persistence():
+    run_gtk("""
+from unittest.mock import patch
+gi.require_version('Graphene', '1.0')
+from gi.repository import Gio, GLib, Graphene
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.inspector import InspectorPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def card_widgets(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated')]
+
+ins = InspectorPage(inspect_fn=lambda pid: {'ok': False, 'pid': pid, 'error': 'none'}, query_fn=lambda *_: {'ok': True})
+
+# Header and initial detail state
+assert ins.btn_mode_live.get_label() == 'Live'
+assert ins.btn_mode_history.get_label() == 'History (90 days)'
+assert ins.search_entry.get_placeholder_text() == 'Search by name, PID or command'
+assert ins.drawer_title.get_text() == 'Process details'
+assert ins.drawer_status.get_text() == 'Select a process to see its details'
+
+# Only detail_card is a box in live view; no inner drawer-section boxes
+assert card_widgets(ins._live_box) == [ins.detail_card]
+assert not any(w.has_css_class('lsg-drawer-section') for w in walk(ins._live_box))
+
+# Calm online state
+ins.update({'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [], 'gpu_wake_events': [], 'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'scheduler': {'procs_running': 1, 'ctxt_per_sec': 40.0}, 'cpus': [{'cpu_id': 0, 'runnable_threads': 0}], 'runnable_top': [], 'processes': []}})
+texts_calm = visible_texts(ins._live_box)
+assert 'The GPU has stayed asleep' in texts_calm
+assert not ins.wake_pill.get_visible()
+assert not ins.proc_col_hdr.get_visible()
+
+# Populated live state
+procs = [
+    {'pid': 1000 + i, 'state': 'Z' if i == 3 else ('R' if i % 5 == 0 else 'S'), 'comm': f'worker-{i}', 'threads': 1 + i, 'rss_kib': 900000 if i == 0 else 10240 * (i + 1), 'cpu_id': i % 16, 'cmdline': f'/usr/bin/worker-{i} --run'}
+    for i in range(40)
+]
+cpus = [{'cpu_id': i, 'runnable_threads': (3 if i == 3 else (1 if i == 0 else 0))} for i in range(16)]
+ev_wake = {'id': 1, 'ts': '2026-12-20T09:00:00+00:00', 'category': 'gpu_wake', 'severity': 'WARN', 'data': {'started_at': '2026-12-20T09:00:00+00:00', 'culprits': [{'pid': 4411, 'comm': 'nvidia-smi', 'cmdline': 'nvidia-smi -q'}]}}
+ev_sleep = {'id': 2, 'ts': '2026-12-20T09:00:12+00:00', 'category': 'gpu_sleep', 'data': {'started_at': '2026-12-20T09:00:00+00:00', 'active_duration_sec': 12.0}}
+data = {
+    'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'],
+    'events': [ev_sleep, ev_wake], 'gpu_wake_events': [ev_wake],
+    'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'scheduler': {'procs_running': 3, 'ctxt_per_sec': 18234.4}, 'cpus': cpus, 'runnable_top': [{'comm': 'firefox', 'tid': 4411, 'cpu_id': 3}], 'processes': procs},
+}
+ins.update(data)
+
+texts = visible_texts(ins.root)
+for expected in ('Processes', 'Running now', 'Recent GPU wake-ups', 'Running processes 3', 'Context switches 18234 per second', 'Threads waiting for a CPU 4', '40 processes', '1 wake-up', '879 MiB', 'Stuck (zombie)'):
+    assert expected in texts, expected
+
+# No procfs captions visible in Running now, GPU wake-ups, Processes, or Process details headers
+assert not any(t.startswith('/proc/') or t.startswith('/sys/') for t in texts)
+# No warning/crit pills or colours in GPU wake-ups
+assert not any(w.has_css_class('lsg-pill') and w.get_visible() for w in walk(ins._live_box))
+assert not any(w.has_css_class('lsg-status-warn') or w.has_css_class('lsg-status-crit') for w in walk(ins.wake_box))
+
+# Detail pane labels in words
+ins.render_inspect_payload({
+    'ok': True, 'pid': 1000, 'source': '/proc/1000',
+    'identity': {'pid': 1000, 'ppid': 1, 'uid': 1000, 'comm': 'firefox', 'exe': '/usr/bin/firefox', 'cmdline': '/usr/bin/firefox', 'cgroup': '0::/user.slice'},
+    'scheduler': {'state': 'R', 'wchan': '0', 'last_cpu': 3, 'num_threads': 4, 'nice': 0, 'voluntary_ctxt_switches': 12, 'nonvoluntary_ctxt_switches': 3},
+    'memory': {'rss_kib': 900000, 'pss_kib': 500000, 'swap_kib': 0, 'vsize_kib': 2048000},
+    'io': {'rchar': 1024, 'wchar': 2048, 'read_bytes': 4096, 'write_bytes': 8192},
+    'fds': {'count': 1, 'sample': [{'fd': '0', 'target': '/dev/null'}]},
+    'threads': [{'tid': 1000, 'comm': 'firefox', 'state': 'R', 'cpu_id': 3}],
+})
+assert ins.drawer_status.get_text() == 'firefox, PID 1000'
+detail_texts = visible_texts(ins.detail_card)
+for lbl in (
+    'PID, parent, user', 'Name', 'Program file', 'Command line', 'Control group',
+    'State, waiting on', 'Last CPU, threads, priority', 'Context switches (voluntary, forced)',
+    'Memory in use (RSS), fair share (PSS)', 'Swap, address space',
+    'Data read, written (all)', 'Data read, written (disk)',
+):
+    assert lbl in detail_texts, lbl
+
+# Aligned columns at 1440px and uniform two-line wrap at 437px; selection, search, scroll survive updates
+app = LsgDashboardApp()
+app._load_css()
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(10):
+        while ctx.pending():
+            ctx.iteration(False)
+
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+win.set_default_size(1440, 900)
+win.set_child(ins.root)
+win.present()
+pump()
+
+hdr_kids = []
+c = ins.proc_col_hdr.get_first_child()
+while c:
+    hdr_kids.append(c)
+    c = c.get_next_sibling()
+first_btn = ins.proc_list_box.get_first_child()
+row_top = first_btn.get_child().get_first_child()
+row_kids = []
+c = row_top.get_first_child()
+while c:
+    row_kids.append(c)
+    c = c.get_next_sibling()
+for hk, rk in zip(hdr_kids, row_kids):
+    hp = hk.compute_point(ins.proc_col_hdr, Graphene.Point().init(0, 0))[1]
+    rp = rk.compute_point(row_top, Graphene.Point().init(0, 0))[1]
+    assert abs(hp.x - rp.x) < 1.5, (hk.get_text(), hp.x, rp.x)
+    assert hp.y == 0 and rp.y == 0
+
+ins.search_entry.set_text('worker-1')
+ins._on_search_changed()
+pump()
+matched = list(ins._proc_buttons)
+assert len(matched) == 11  # worker-1 and worker-10..19
+with patch('lsg.ui.inspector.GLib.idle_add'):
+    ins.select_pid(matched[5])
+vadj = ins.proc_scroll.get_vadjustment()
+vadj.set_value(120.0)
+pump()
+saved_v = vadj.get_value()
+assert saved_v > 0.0
+
+# Update with changed metrics (same PIDs) -> keeps selection, search, scroll, and button instance
+btn_before = ins._proc_buttons[matched[5]]
+data2 = {**data, 'deep': {**data['deep'], 'processes': [
+    {**p, 'rss_kib': p['rss_kib'] + 2048} for p in procs
+]}}
+ins.update(data2)
+pump()
+assert ins.search_entry.get_text() == 'worker-1'
+assert ins._selected_pid == matched[5]
+assert ins._proc_buttons[matched[5]] is btn_before
+assert btn_before.has_css_class('active')
+assert abs(vadj.get_value() - saved_v) < 1.0
+
+# Update with a new matching process added -> keeps selection, search, and scroll
+procs3 = procs + [{'pid': 2099, 'state': 'S', 'comm': 'worker-1z', 'threads': 2, 'rss_kib': 50000, 'cpu_id': 1, 'cmdline': '/usr/bin/worker-1z'}]
+data3 = {**data, 'deep': {**data['deep'], 'processes': procs3}}
+ins.update(data3)
+pump()
+assert ins.search_entry.get_text() == 'worker-1'
+assert ins._selected_pid == matched[5]
+assert ins._proc_buttons[matched[5]].has_css_class('active')
+assert abs(vadj.get_value() - saved_v) < 1.0
+
+# Narrow 340px content area (corresponding to 437px window) switches header and rows uniformly to two lines
+win.set_child(None)
+win.destroy()
+
+win2 = Gtk.Window()
+win2.add_css_class('lsg-window')
+win2.set_default_size(340, 900)
+win2.set_child(ins.root)
+win2.present()
+pump()
+hdr_y0 = hdr_kids[0].compute_point(ins.proc_col_hdr, Graphene.Point().init(0, 0))[1].y
+hdr_y3 = hdr_kids[3].compute_point(ins.proc_col_hdr, Graphene.Point().init(0, 0))[1].y
+assert hdr_y3 > hdr_y0
+narrow_top = ins.proc_list_box.get_first_child().get_child().get_first_child()
+narrow_kids = []
+c = narrow_top.get_first_child()
+while c:
+    narrow_kids.append(c)
+    c = c.get_next_sibling()
+assert narrow_kids[3].compute_point(narrow_top, Graphene.Point().init(0, 0))[1].y > narrow_kids[0].compute_point(narrow_top, Graphene.Point().init(0, 0))[1].y
+win2.set_child(None)
+win2.destroy()
+
+# Full dashboard window minimum width stays <= 437 with populated live processes
+with (
+    patch('lsg.ui.dashboard.query_daemon', return_value=None),
+    patch('lsg.ui.inspector.query_daemon', return_value=None),
+    patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+):
+    live_app = LsgDashboardApp()
+    live_app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+    def _check_win():
+        live_app.page_inspector.update(data3)
+        live_app._select_page('inspector')
+        assert live_app.win.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
+        live_app.win.close()
+        live_app.quit()
+        return False
+    GLib.timeout_add(50, _check_win)
+    assert live_app.run([]) == 0
 """)
 

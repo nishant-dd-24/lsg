@@ -13,7 +13,7 @@ from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
 from lsg.ui.charts import ChartSeries, MultiSeriesChart
-from lsg.ui.layouts import Columns, WrapRow, sync_stack_motion
+from lsg.ui.layouts import Columns, EventRow, ProcessRow, WrapRow, sync_stack_motion
 from lsg.ui.widgets import (
     LegendItem,
     SegmentedControl,
@@ -24,6 +24,7 @@ from lsg.ui.widgets import (
     make_col_head,
     make_count_label,
     make_dot,
+    make_section,
     make_section_label,
     make_severity_tag,
     make_status_pill,
@@ -32,11 +33,23 @@ from lsg.ui.widgets import (
 )
 
 SORT_OPTIONS = (
-    ("rss", "RSS"),
+    ("rss", "Memory"),
     ("threads", "Threads"),
     ("pid", "PID"),
-    ("runnable", "Runnable First"),
+    ("runnable", "Runnable first"),
 )
+
+_PROC_STATES = {
+    "R": "Running",
+    "S": "Sleeping",
+    "I": "Idle",
+    "D": "Waiting (disk)",
+    "T": "Stopped",
+    "t": "Tracing stop",
+    "Z": "Stuck (zombie)",
+    "X": "Dead",
+    "x": "Dead",
+}
 
 TIME_FILTERS = ("1h", "24h", "7d", "30d", "90d")
 
@@ -173,6 +186,36 @@ def _fmt_kib(val: Any) -> str:
     return f"{int(round(kib))} KiB"
 
 
+def _fmt_proc_mem(val: Any) -> str:
+    if not isinstance(val, (int, float)):
+        return "—"
+    kib = float(val)
+    if kib >= 1024.0:
+        return f"{int(round(kib / 1024.0))} MiB"
+    return f"{int(round(kib))} KiB"
+
+
+def _format_proc_state(raw: Any) -> tuple[str, str]:
+    code = str(raw or "").strip()
+    if not code or code == "?":
+        return "—", "UNAVAILABLE"
+    word = _PROC_STATES.get(code, code)
+    status = "CRIT" if code == "Z" else ("OK" if code == "R" else "UNAVAILABLE")
+    return word, status
+
+
+def _fmt_wake_duration(dur: Any) -> str:
+    if not isinstance(dur, (int, float)):
+        return "Still awake"
+    sec = max(0.0, float(dur))
+    if sec >= 60.0:
+        mins, rem = divmod(int(round(sec)), 60)
+        return f"{mins}m {rem}s"
+    if abs(sec - round(sec)) < 0.05:
+        return f"{int(round(sec))} s"
+    return f"{sec:.1f} s"
+
+
 def _fmt_bytes(val: Any) -> str:
     if not isinstance(val, (int, float)):
         return "—"
@@ -227,6 +270,8 @@ class InspectorPage:
         self._mode: str = "live"
 
         # Live Kernel state
+        self._daemon_up: bool = False
+        self._has_deep: bool = False
         self._processes: list[dict[str, Any]] = []
         self._search_query: str = ""
         self._sort_mode: str = "runnable"
@@ -237,6 +282,19 @@ class InspectorPage:
         self._wake_sig: Any = None
         self._proc_sig: Any = None
         self._proc_buttons: dict[int, Gtk.Button] = {}
+        self._proc_rows: dict[
+            int,
+            tuple[
+                Gtk.Button,
+                Gtk.Label,
+                Gtk.Label,
+                Gtk.Label,
+                Gtk.Label,
+                Gtk.Label,
+                Gtk.Label,
+                Gtk.Label,
+            ],
+        ] = {}
 
         # History (90d) state
         self._procmon_connected: bool = False
@@ -254,19 +312,23 @@ class InspectorPage:
         self._selected_hist_key: tuple[str, int, int] | None = None
         self._hist_row_buttons: dict[tuple[str, int, int], Gtk.Button] = {}
 
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
         # Top Mode Header Bar
         mode_hdr = WrapRow(12)
-        mode_title = make_section_label("Kernel & process explorer")
+        mode_title = Gtk.Label(label="Processes")
+        mode_title.add_css_class("lsg-title")
+        mode_title.set_xalign(0.0)
+        mode_title.set_wrap(True)
+        mode_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         mode_title.set_hexpand(True)
         mode_title.set_valign(Gtk.Align.CENTER)
 
         self._mode_seg = SegmentedControl(
-            [("live", "Live Kernel"), ("history", "History (90d)")],
+            [("live", "Live"), ("history", "History (90 days)")],
             active_key=self._mode,
             on_change=self.set_mode,
-            accessible_name="Inspector view mode",
+            accessible_name="Processes view mode",
         )
         self._mode_seg.set_valign(Gtk.Align.CENTER)
         self.btn_mode_live: Gtk.ToggleButton = self._mode_seg.buttons["live"]
@@ -310,95 +372,74 @@ class InspectorPage:
         self.tl_chart.cancel_animation()
 
     def _build_live_view(self) -> Gtk.Box:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
-        # 1. Scheduler & Runnable Queue Header
-        sched_card = make_card(elevated=True, spacing=8)
-        sched_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        sched_title = make_section_label("Scheduler & runnable queue")
-        sched_title.set_hexpand(True)
-        sched_title.set_valign(Gtk.Align.CENTER)
-        self.tier_pill = make_status_pill("Tier 0", "UNAVAILABLE")
-        sched_hdr.append(sched_title)
-        sched_hdr.append(self.tier_pill)
+        # 1. Running now (scheduler queue)
+        sec_sched = make_section("Running now", spacing=10)
+        sec_sched.box.set_tooltip_text("/proc/stat, /proc/[pid]/task/[tid]/stat")
 
-        sched_src = Gtk.Label(label="/proc/stat · /proc/[pid]/task/[tid]/stat")
-        sched_src.add_css_class("lsg-mono-muted")
-        sched_src.set_xalign(0.0)
-        sched_src.set_ellipsize(Pango.EllipsizeMode.END)
-        sched_card.set_tooltip_text("/proc/stat + /proc/[pid]/task/[tid]/stat")
-
-        kpi_row = WrapRow(16)
-        self.lbl_procs_running = Gtk.Label(label="procs_running: —")
+        kpi_row = WrapRow(18)
+        self.lbl_procs_running = Gtk.Label(label="Running processes —")
         self.lbl_procs_running.add_css_class("lsg-num")
-        self.lbl_ctxt_sec = Gtk.Label(label="ctxt/s: —")
+        self.lbl_procs_running.set_xalign(0.0)
+        self.lbl_procs_running.set_tooltip_text("Processes currently running or ready to run (/proc/stat)")
+        self.lbl_ctxt_sec = Gtk.Label(label="Context switches —")
         self.lbl_ctxt_sec.add_css_class("lsg-num")
-        self.lbl_runnable_count = Gtk.Label(label="runnable threads: —")
+        self.lbl_ctxt_sec.set_xalign(0.0)
+        self.lbl_ctxt_sec.set_tooltip_text("CPU task switches per second (/proc/stat)")
+        self.lbl_runnable_count = Gtk.Label(label="Threads waiting for a CPU —")
         self.lbl_runnable_count.add_css_class("lsg-num")
-        self.lbl_runnable_count.add_css_class("lsg-muted")
-        self.lbl_runnable_count.set_hexpand(True)
-        self.lbl_runnable_count.set_xalign(1.0)
+        self.lbl_runnable_count.set_xalign(0.0)
+        self.lbl_runnable_count.set_tooltip_text("Threads across all logical CPUs running or queued for a CPU")
         kpi_row.append(self.lbl_procs_running)
         kpi_row.append(self.lbl_ctxt_sec)
         kpi_row.append(self.lbl_runnable_count)
 
         self.runq_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.lbl_runnable_top = Gtk.Label(label="Waiting for Tier 2 tasks telemetry...")
-        self.lbl_runnable_top.add_css_class("lsg-mono-muted")
+        self.runq_box.set_visible(False)
+        self.lbl_runnable_top = Gtk.Label(label="Waiting for the first detailed readings")
+        self.lbl_runnable_top.add_css_class("lsg-muted")
         self.lbl_runnable_top.set_xalign(0.0)
-        self.lbl_runnable_top.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_runnable_top.set_wrap(True)
+        self.lbl_runnable_top.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
-        sched_card.append(sched_hdr)
-        sched_card.append(sched_src)
-        sched_card.append(kpi_row)
-        sched_card.append(self.runq_box)
-        sched_card.append(self.lbl_runnable_top)
-        box.append(sched_card)
+        sec_sched.box.append(kpi_row)
+        sec_sched.box.append(self.runq_box)
+        sec_sched.box.append(self.lbl_runnable_top)
+        box.append(sec_sched.box)
 
-        # 2. Recent gpu_wake Attribution Strip
-        wake_card = make_card(spacing=8)
-        wake_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        wake_title = make_section_label("Recent dGPU wake attribution (gpu_wake)")
-        wake_title.set_hexpand(True)
-        wake_title.set_valign(Gtk.Align.CENTER)
-        self.wake_pill = make_count_label("D3cold Calm")
-        wake_hdr.append(wake_title)
-        wake_hdr.append(self.wake_pill)
+        # 2. Recent GPU wake-ups
+        sec_wake = make_section("Recent GPU wake-ups", count="", spacing=10)
+        assert sec_wake.count is not None
+        self.wake_pill = sec_wake.count
+        self.wake_pill.set_visible(False)
+        sec_wake.box.set_tooltip_text("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status, /proc/<pid>/fd/*")
 
-        wake_src = Gtk.Label(label="/sys/bus/pci/devices/0000:01:00.0/power/runtime_status · /proc/<pid>/fd/*")
-        wake_src.add_css_class("lsg-mono-muted")
-        wake_src.set_xalign(0.0)
-        wake_src.set_ellipsize(Pango.EllipsizeMode.END)
-        wake_card.set_tooltip_text("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status + /proc/<pid>/fd/*")
+        self._wake_col_groups = [
+            Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL),
+            Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL),
+        ]
+        self.wake_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sec_wake.box.append(self.wake_box)
+        box.append(sec_wake.box)
 
-        self.wake_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        wake_card.append(wake_hdr)
-        wake_card.append(wake_src)
-        wake_card.append(self.wake_box)
-        box.append(wake_card)
-
-        # 3 & 4. Split Grid: Live Process & Thread Table | On-Demand Kernel Process Drawer
-        split = Columns((2, 1), 25)
+        # 3 & 4. Split Grid: Processes | Process details
+        split = Columns((2, 1), 25, spacing=20)
         split.set_vexpand(True)
 
-        # 3. Live Process & Thread Table
-        proc_card = make_card(spacing=8)
-        proc_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        proc_title = make_section_label("Live process & thread table")
-        proc_title.set_hexpand(True)
-        proc_title.set_valign(Gtk.Align.CENTER)
-        self.proc_count_pill = make_count_label("0 procs")
-        proc_hdr.append(proc_title)
-        proc_hdr.append(self.proc_count_pill)
+        # 3. Processes table (no outer card)
+        sec_proc = make_section("Processes", count="", spacing=10)
+        assert sec_proc.count is not None
+        self.proc_count_pill = sec_proc.count
+        self.proc_count_pill.set_visible(False)
+        sec_proc.box.set_tooltip_text("/proc/[pid]/stat, /proc/[pid]/cmdline")
 
-        proc_src = Gtk.Label(label="/proc/[pid]/stat · /proc/[pid]/cmdline")
-        proc_src.add_css_class("lsg-mono-muted")
-        proc_src.set_xalign(0.0)
-        proc_src.set_ellipsize(Pango.EllipsizeMode.END)
-
+        controls_row = WrapRow(10)
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.add_css_class("lsg-search")
-        self.search_entry.set_placeholder_text("Filter by comm, pid, or cmdline...")
+        self.search_entry.set_hexpand(True)
+        self.search_entry.set_placeholder_text("Search by name, PID or command")
+        self.search_entry.update_property([Gtk.AccessibleProperty.LABEL], ["Search processes"])
         self.search_entry.connect("search-changed", lambda *_: self._on_search_changed())
 
         self._sort_seg = SegmentedControl(
@@ -407,124 +448,186 @@ class InspectorPage:
             on_change=self._set_sort_mode,
             accessible_name="Sort processes",
         )
-        self._sort_seg.set_halign(Gtk.Align.START)
         self.sort_buttons: dict[str, Gtk.ToggleButton] = self._sort_seg.buttons
+        controls_row.append(self.search_entry)
+        controls_row.append(self._sort_seg)
 
-        proc_scroll = Gtk.ScrolledWindow()
-        proc_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        proc_scroll.set_min_content_height(360)
-        proc_scroll.set_vexpand(True)
-        self.proc_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        proc_scroll.set_child(self.proc_list_box)
+        self.proc_col_hdr = ProcessRow(spacing=12, row_spacing=3)
+        self.proc_col_hdr.set_margin_start(9)
+        self.proc_col_hdr.set_margin_end(9)
+        self.proc_col_hdr.add_css_class("lsg-row-sep")
+        self._proc_col_heads: list[tuple[Gtk.SizeGroup, Gtk.Widget] | None] = []
+        for title, right_align, is_name in (
+            ("PID", False, False),
+            ("State", False, False),
+            ("Name", False, True),
+            ("Threads", True, False),
+            ("Memory", True, False),
+            ("CPU", True, False),
+        ):
+            lbl = make_col_head(title)
+            if right_align:
+                lbl.set_xalign(1.0)
+            if is_name:
+                lbl.set_hexpand(True)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                self._proc_col_heads.append(None)
+            else:
+                grp = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+                grp.add_widget(lbl)
+                self._proc_col_heads.append((grp, lbl))
+            self.proc_col_hdr.append(lbl)
+        self.proc_col_hdr.set_visible(False)
 
-        proc_card.append(proc_hdr)
-        proc_card.append(proc_src)
-        proc_card.append(self.search_entry)
-        proc_card.append(self._sort_seg)
-        proc_card.append(proc_scroll)
-        split.append(proc_card)
+        self.proc_scroll = Gtk.ScrolledWindow()
+        self.proc_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.proc_scroll.set_min_content_height(360)
+        self.proc_scroll.set_vexpand(True)
+        self.proc_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.proc_scroll.set_child(self.proc_list_box)
 
-        # 4. On-Demand Kernel Process Drawer
-        drawer_card = make_card(spacing=8)
-        drawer_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.drawer_title = make_section_label("On-demand kernel process drawer")
+        sec_proc.box.append(controls_row)
+        sec_proc.box.append(self.proc_col_hdr)
+        sec_proc.box.append(self.proc_scroll)
+        split.append(sec_proc.box)
+
+        # 4. Process details (the one box allowed here)
+        self.detail_card = make_card(spacing=10)
+        drawer_hdr = WrapRow(8)
+        self.drawer_title = make_section_label("Process details")
         self.drawer_title.set_hexpand(True)
         self.drawer_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.drawer_title.set_valign(Gtk.Align.CENTER)
         self.btn_inspect_refresh = Gtk.Button(label="Refresh")
         self.btn_inspect_refresh.add_css_class("lsg-btn")
         self.btn_inspect_refresh.set_sensitive(False)
+        self.btn_inspect_refresh.set_tooltip_text("Reload details for the selected process")
+        self.btn_inspect_refresh.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh process details"])
         self.btn_inspect_refresh.connect("clicked", lambda *_: self._refresh_selected_pid())
         drawer_hdr.append(self.drawer_title)
         drawer_hdr.append(self.btn_inspect_refresh)
 
-        self.drawer_status = Gtk.Label(label="Click any process row to inspect /proc/<pid> internals.")
-        self.drawer_status.add_css_class("lsg-mono-muted")
+        self.drawer_status = Gtk.Label(label="Select a process to see its details")
+        self.drawer_status.add_css_class("lsg-muted")
         self.drawer_status.set_xalign(0.0)
         self.drawer_status.set_wrap(True)
+        self.drawer_status.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
         drawer_scroll = Gtk.ScrolledWindow()
         drawer_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         drawer_scroll.set_min_content_height(390)
         drawer_scroll.set_vexpand(True)
-        drawer_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        drawer_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
 
-        # Identity Section
-        sec_id, self.id_src_lbl = self._make_drawer_section("Identity", "/proc/<pid>/stat · cmdline · exe · cgroup")
+        # Identity
+        self._sec_id = self._make_live_detail_group("Identity", "/proc/<pid>/stat, cmdline, exe, cgroup")
         self.id_rows = {
-            "pid": TelemetryRow("PID / PPID / UID"),
-            "comm": TelemetryRow("Comm"),
-            "exe": TelemetryRow("Executable", long=True),
-            "cmdline": TelemetryRow("Cmdline", long=True),
-            "cgroup": TelemetryRow("CGroup", long=True),
+            "pid": TelemetryRow("PID, parent, user"),
+            "comm": TelemetryRow("Name", mono=False),
+            "exe": TelemetryRow("Program file", long=True),
+            "cmdline": TelemetryRow("Command line", long=True),
+            "cgroup": TelemetryRow("Control group", long=True),
         }
+        self.id_rows["pid"].set_tooltip_text("Process ID, parent process ID, and owning user ID")
+        self.id_rows["exe"].set_tooltip_text("Path to the running program file on disk")
+        self.id_rows["cmdline"].set_tooltip_text("Full command and arguments used to start the process")
+        self.id_rows["cgroup"].set_tooltip_text("Linux control group (slice and service unit) owning this process")
         for r in self.id_rows.values():
-            sec_id.append(r)
+            self._sec_id.append(r)
 
-        # Scheduler Section
-        sec_sch, self.sch_src_lbl = self._make_drawer_section("Scheduler", "/proc/<pid>/stat · status · wchan")
+        # Scheduler
+        self._sec_sch = self._make_live_detail_group("Scheduler", "/proc/<pid>/stat, status, wchan")
         self.sch_rows = {
-            "state": TelemetryRow("State / Wchan"),
-            "cpu": TelemetryRow("Last CPU / Threads / Nice"),
-            "ctxt": TelemetryRow("Vol / Nonvol Ctxt"),
+            "state": TelemetryRow("State, waiting on"),
+            "cpu": TelemetryRow("Last CPU, threads, priority", long=True, mono=False),
+            "ctxt": TelemetryRow("Context switches (voluntary, forced)", long=True, mono=False),
         }
+        self.sch_rows["state"].set_tooltip_text("Current state and the kernel function the process is waiting in")
+        self.sch_rows["cpu"].set_tooltip_text("Last CPU used, thread count, and nice priority (lower means higher priority)")
+        self.sch_rows["ctxt"].set_tooltip_text(
+            "Voluntary switches happen while waiting for I/O or a lock; forced switches happen when the CPU preempts the task"
+        )
         for r in self.sch_rows.values():
-            sec_sch.append(r)
+            self._sec_sch.append(r)
 
-        # Memory Section
-        sec_mem, self.mem_src_lbl = self._make_drawer_section("Memory", "/proc/<pid>/smaps_rollup")
+        # Memory
+        self._sec_mem = self._make_live_detail_group("Memory", "/proc/<pid>/smaps_rollup")
         self.mem_rows = {
-            "rss_pss": TelemetryRow("RSS / PSS"),
-            "swap_vsize": TelemetryRow("Swap / VSize"),
+            "rss_pss": TelemetryRow("Memory in use (RSS), fair share (PSS)", long=True, mono=False),
+            "swap_vsize": TelemetryRow("Swap, address space"),
         }
+        self.mem_rows["rss_pss"].set_tooltip_text(
+            "RSS is physical RAM held by this process; PSS divides shared libraries fairly across all processes using them"
+        )
+        self.mem_rows["swap_vsize"].set_tooltip_text("Memory paged out to swap and total virtual address space reserved")
         for r in self.mem_rows.values():
-            sec_mem.append(r)
+            self._sec_mem.append(r)
 
-        # I/O Section
-        sec_io, self.io_src_lbl = self._make_drawer_section("I/O", "/proc/<pid>/io")
+        # I/O
+        self._sec_io = self._make_live_detail_group("I/O", "/proc/<pid>/io")
         self.io_rows = {
-            "chars": TelemetryRow("rchar / wchar"),
-            "bytes": TelemetryRow("read_bytes / write_bytes"),
+            "chars": TelemetryRow("Data read, written (all)"),
+            "bytes": TelemetryRow("Data read, written (disk)"),
         }
+        self.io_rows["chars"].set_tooltip_text("All bytes read and written across files, pipes, sockets, and cache")
+        self.io_rows["bytes"].set_tooltip_text("Bytes read from or written directly to storage devices")
         for r in self.io_rows.values():
-            sec_io.append(r)
+            self._sec_io.append(r)
 
-        # Open FDs Section
-        sec_fds, self.fds_src_lbl = self._make_drawer_section("Open FDs", "/proc/<pid>/fd/*")
+        # Open files
+        self._sec_fds = self._make_live_detail_group("Open files", "/proc/<pid>/fd/*")
         self.fds_summary_lbl = Gtk.Label(label="Count: —")
-        self.fds_summary_lbl.add_css_class("lsg-mono-muted")
+        self.fds_summary_lbl.add_css_class("lsg-num")
+        self.fds_summary_lbl.add_css_class("lsg-muted")
         self.fds_summary_lbl.set_xalign(0.0)
-        fds_scroll = Gtk.ScrolledWindow()
-        fds_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        fds_scroll.set_min_content_height(105)
+        self._fds_scroll = Gtk.ScrolledWindow()
+        self._fds_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._fds_scroll.set_propagate_natural_height(True)
+        self._fds_scroll.set_max_content_height(160)
+        self._fds_scroll.set_visible(False)
         self.fds_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        fds_scroll.set_child(self.fds_list_box)
-        sec_fds.append(self.fds_summary_lbl)
-        sec_fds.append(fds_scroll)
+        self._fds_scroll.set_child(self.fds_list_box)
+        self._sec_fds.append(self.fds_summary_lbl)
+        self._sec_fds.append(self._fds_scroll)
 
-        # Threads Section
-        sec_th, self.threads_src_lbl = self._make_drawer_section("Threads", "/proc/<pid>/task/*/stat")
-        self.threads_summary_lbl = Gtk.Label(label="Threads: —")
-        self.threads_summary_lbl.add_css_class("lsg-mono-muted")
+        # Threads
+        self._sec_threads = self._make_live_detail_group("Threads", "/proc/<pid>/task/*/stat")
+        self.threads_summary_lbl = Gtk.Label(label="Count: —")
+        self.threads_summary_lbl.add_css_class("lsg-num")
+        self.threads_summary_lbl.add_css_class("lsg-muted")
         self.threads_summary_lbl.set_xalign(0.0)
-        th_scroll = Gtk.ScrolledWindow()
-        th_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        th_scroll.set_min_content_height(105)
+        self._threads_scroll = Gtk.ScrolledWindow()
+        self._threads_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._threads_scroll.set_propagate_natural_height(True)
+        self._threads_scroll.set_max_content_height(160)
+        self._threads_scroll.set_visible(False)
         self.threads_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        th_scroll.set_child(self.threads_list_box)
-        sec_th.append(self.threads_summary_lbl)
-        sec_th.append(th_scroll)
+        self._threads_scroll.set_child(self.threads_list_box)
+        self._sec_threads.append(self.threads_summary_lbl)
+        self._sec_threads.append(self._threads_scroll)
 
-        for sec in (sec_id, sec_sch, sec_mem, sec_io, sec_fds, sec_th):
+        for sec in (self._sec_id, self._sec_sch, self._sec_mem, self._sec_io, self._sec_fds, self._sec_threads):
             drawer_body.append(sec)
         drawer_scroll.set_child(drawer_body)
 
-        drawer_card.append(drawer_hdr)
-        drawer_card.append(self.drawer_status)
-        drawer_card.append(drawer_scroll)
-        split.append(drawer_card)
+        self.detail_card.append(drawer_hdr)
+        self.detail_card.append(self.drawer_status)
+        self.detail_card.append(drawer_scroll)
+        split.append(self.detail_card)
 
         box.append(split)
+        return box
+
+    @staticmethod
+    def _make_live_detail_group(title: str, tooltip: str) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_tooltip_text(tooltip)
+        tl = Gtk.Label(label=title)
+        tl.add_css_class("lsg-card-title")
+        tl.set_xalign(0.0)
+        tl.set_wrap(True)
+        tl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        box.append(tl)
         return box
 
     def _build_history_view(self) -> Gtk.Box:
@@ -751,22 +854,11 @@ class InspectorPage:
             return
 
         deep = data.get("deep")
-        daemon_up = bool(data.get("daemon_up", False))
-        tier = data.get("tier")
-        scopes = data.get("scopes") or []
+        self._daemon_up = bool(data.get("daemon_up", False))
+        self._has_deep = isinstance(deep, dict)
 
-        if not daemon_up:
-            update_status_pill(self.tier_pill, "Daemon Offline", "WARN")
-        elif isinstance(deep, dict):
-            eff_tier = deep.get("tier", tier or 0)
-            eff_scopes = deep.get("scopes", scopes)
-            scope_txt = ", ".join(eff_scopes) if eff_scopes else "none"
-            update_status_pill(self.tier_pill, f"Tier {eff_tier} · {scope_txt}", "OK")
-        else:
-            update_status_pill(self.tier_pill, f"Tier {tier or 0}", "UNAVAILABLE")
-
-        self._update_scheduler_section(deep)
-        self._update_gpu_wake_section(data)
+        self._update_scheduler_section(deep, self._daemon_up)
+        self._update_gpu_wake_section(data, self._daemon_up)
         self._processes = list((deep.get("processes") or []) if isinstance(deep, dict) else [])
         self._render_process_table()
 
@@ -1198,7 +1290,7 @@ class InspectorPage:
     # ------------------------------------------------------------------
     # Live Kernel Mode Methods
     # ------------------------------------------------------------------
-    def _update_scheduler_section(self, deep: dict[str, Any] | None) -> None:
+    def _update_scheduler_section(self, deep: dict[str, Any] | None, daemon_up: bool = True) -> None:
         sched = deep.get("scheduler") if isinstance(deep, dict) else None
         cpus = (deep.get("cpus") or []) if isinstance(deep, dict) else []
         runnable_top = (deep.get("runnable_top") or []) if isinstance(deep, dict) else []
@@ -1206,65 +1298,74 @@ class InspectorPage:
         if isinstance(sched, dict):
             pr = sched.get("procs_running")
             ctxt = sched.get("ctxt_per_sec")
-            self.lbl_procs_running.set_text(f"procs_running: {pr if pr is not None else '—'}")
-            self.lbl_ctxt_sec.set_text(f"ctxt/s: {ctxt:.1f}" if isinstance(ctxt, (int, float)) else "ctxt/s: —")
+            self.lbl_procs_running.set_text(f"Running processes {pr if pr is not None else '—'}")
+            self.lbl_ctxt_sec.set_text(
+                f"Context switches {int(round(ctxt))} per second"
+                if isinstance(ctxt, (int, float))
+                else "Context switches —"
+            )
         else:
-            self.lbl_procs_running.set_text("procs_running: —")
-            self.lbl_ctxt_sec.set_text("ctxt/s: —")
+            self.lbl_procs_running.set_text("Running processes —")
+            self.lbl_ctxt_sec.set_text("Context switches —")
 
         if cpus:
             total_run = sum(int(c.get("runnable_threads") or 0) for c in cpus)
-            self.lbl_runnable_count.set_text(f"runnable threads: {total_run}")
+            self.lbl_runnable_count.set_text(f"Threads waiting for a CPU {total_run}")
         else:
-            self.lbl_runnable_count.set_text("runnable threads: —")
+            self.lbl_runnable_count.set_text("Threads waiting for a CPU —")
 
-        cpu_ids = [int(c["cpu_id"]) for c in cpus] if cpus else list(range(16))
-        sig = tuple(cpu_ids)
-        if sig != self._runq_sig:
-            clear_box(self.runq_box)
-            self._runq_widgets.clear()
-            grid = Columns((8, 4, 2), 5.5, spacing=6)
-            for cpu_id in cpu_ids:
-                cell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-                cell.add_css_class("lsg-runq-cell")
-                cell.set_tooltip_text(f"/proc/[pid]/task/[tid]/stat on cpu{cpu_id}")
-                name_lbl = Gtk.Label(label=f"cpu{cpu_id}")
-                name_lbl.add_css_class("lsg-mono-muted")
-                name_lbl.set_hexpand(True)
-                name_lbl.set_xalign(0.0)
-                cnt_lbl = Gtk.Label(label="0")
-                cnt_lbl.add_css_class("lsg-num")
-                cnt_lbl.set_xalign(1.0)
-                cell.append(name_lbl)
-                cell.append(cnt_lbl)
-                grid.append(cell)
-                self._runq_widgets[cpu_id] = (cell, cnt_lbl)
-            self.runq_box.append(grid)
-            self._runq_sig = sig
+        if not cpus:
+            if self._runq_sig != ():
+                clear_box(self.runq_box)
+                self._runq_widgets.clear()
+                self.runq_box.set_visible(False)
+                self._runq_sig = ()
+        else:
+            cpu_ids = [int(c["cpu_id"]) for c in cpus]
+            sig = tuple(cpu_ids)
+            if sig != self._runq_sig:
+                clear_box(self.runq_box)
+                self._runq_widgets.clear()
+                grid = Columns((8, 4, 2), 4.8, spacing=16)
+                for cpu_id in cpu_ids:
+                    cell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    cell.set_tooltip_text(f"Threads waiting on cpu{cpu_id} (/proc/[pid]/task/[tid]/stat)")
+                    name_lbl = Gtk.Label(label=f"cpu{cpu_id}")
+                    name_lbl.add_css_class("lsg-num")
+                    name_lbl.add_css_class("lsg-muted")
+                    name_lbl.set_width_chars(5)
+                    name_lbl.set_xalign(0.0)
+                    cnt_lbl = Gtk.Label(label="0")
+                    cnt_lbl.add_css_class("lsg-num")
+                    cnt_lbl.set_width_chars(2)
+                    cnt_lbl.set_xalign(1.0)
+                    cell.append(name_lbl)
+                    cell.append(cnt_lbl)
+                    grid.append(cell)
+                    self._runq_widgets[cpu_id] = (cell, cnt_lbl)
+                self.runq_box.append(grid)
+                self.runq_box.set_visible(True)
+                self._runq_sig = sig
 
-        by_cpu = {int(c["cpu_id"]): int(c.get("runnable_threads") or 0) for c in cpus}
-        for cpu_id, (cell, cnt_lbl) in self._runq_widgets.items():
-            cnt = by_cpu.get(cpu_id, 0)
-            cnt_lbl.set_text(str(cnt) if cpus else "—")
-            cell.remove_css_class("lsg-runq-busy")
-            cell.remove_css_class("lsg-runq-contended")
-            if cnt > 1:
-                cell.add_css_class("lsg-runq-contended")
-            elif cnt == 1:
-                cell.add_css_class("lsg-runq-busy")
+            by_cpu = {int(c["cpu_id"]): int(c.get("runnable_threads") or 0) for c in cpus}
+            for cpu_id, (_, cnt_lbl) in self._runq_widgets.items():
+                cnt = by_cpu.get(cpu_id, 0)
+                set_reading(cnt_lbl, str(cnt), "CRIT" if cnt > 1 else "OK")
 
         if runnable_top:
-            top_txt = " · ".join(
-                f"{t.get('comm', '?')}({t.get('tid', '?')})@cpu{t.get('cpu_id', '?')}"
+            top_txt = ", ".join(
+                f"{t.get('comm', '?')} ({t.get('tid', '?')}, cpu{t.get('cpu_id', '?')})"
                 for t in runnable_top[:6]
             )
-            self.lbl_runnable_top.set_text(f"Runnable: {top_txt}")
+            self.lbl_runnable_top.set_text(f"Active threads: {top_txt}")
         elif isinstance(deep, dict) and "runnable_top" in deep:
-            self.lbl_runnable_top.set_text("No user-space runnable threads sampled in current window.")
+            self.lbl_runnable_top.set_text("No user threads waiting for a CPU in this sample")
+        elif not daemon_up:
+            self.lbl_runnable_top.set_text("No queue readings yet. The background service is not running.")
         else:
-            self.lbl_runnable_top.set_text("Waiting for Tier 2 tasks telemetry...")
+            self.lbl_runnable_top.set_text("Waiting for the first detailed readings")
 
-    def _update_gpu_wake_section(self, data: dict[str, Any]) -> None:
+    def _update_gpu_wake_section(self, data: dict[str, Any], daemon_up: bool = True) -> None:
         all_events = data.get("events") or []
         wake_events = (
             data["gpu_wake_events"]
@@ -1278,68 +1379,96 @@ class InspectorPage:
                 if st_at:
                     sleep_dur_by_start[str(st_at)] = ev["data"].get("active_duration_sec")
 
-        sig = tuple(
-            (
-                ev.get("id"),
-                ev.get("ts"),
-                sleep_dur_by_start.get(str((ev.get("data") or {}).get("started_at", ""))),
-            )
-            for ev in wake_events[:5]
+        visible_wakes = wake_events[:5]
+        sig = (
+            daemon_up,
+            len(wake_events),
+            tuple(
+                (
+                    ev.get("id"),
+                    ev.get("ts"),
+                    sleep_dur_by_start.get(str((ev.get("data") or {}).get("started_at", ""))),
+                )
+                for ev in visible_wakes
+            ),
         )
         if sig == self._wake_sig:
             return
         self._wake_sig = sig
 
+        for grp in self._wake_col_groups:
+            for widget in grp.get_widgets():
+                grp.remove_widget(widget)
         clear_box(self.wake_box)
+
         if not wake_events:
-            self.wake_pill.set_text("D3cold Calm")
-            lbl = Gtk.Label(label="dGPU has stayed in D3cold — no recent D3cold → active wake events.")
+            self.wake_pill.set_text("")
+            self.wake_pill.set_visible(False)
+            msg = (
+                "The GPU has stayed asleep"
+                if daemon_up
+                else "No GPU wake-ups recorded yet. The background service is not running."
+            )
+            lbl = Gtk.Label(label=msg)
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
             lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.wake_box.append(lbl)
             return
 
-        self.wake_pill.set_text(f"{len(wake_events)} wake(s)")
-        for ev in wake_events[:5]:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            row.add_css_class("lsg-wake-row")
+        n = len(wake_events)
+        self.wake_pill.set_text("1 wake-up" if n == 1 else f"{n} wake-ups")
+        self.wake_pill.set_visible(True)
+        for idx, ev in enumerate(visible_wakes):
+            row = EventRow(spacing=12, row_spacing=4)
+            if idx < len(visible_wakes) - 1:
+                row.add_css_class("lsg-row-sep")
 
             ts_lbl = Gtk.Label(label=format_local_time(str(ev.get("ts", ""))))
-            ts_lbl.add_css_class("lsg-mono-muted")
+            ts_lbl.add_css_class("lsg-num")
+            ts_lbl.add_css_class("lsg-muted")
             ts_lbl.set_xalign(0.0)
+            ts_lbl.set_valign(Gtk.Align.CENTER)
 
             ev_data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
             started_at = str(ev_data.get("started_at", ""))
             dur = sleep_dur_by_start.get(started_at)
-            dur_txt = f"{dur}s" if isinstance(dur, (int, float)) else "active / open"
-            dur_lbl = Gtk.Label()
+            dur_lbl = Gtk.Label(label=_fmt_wake_duration(dur))
             dur_lbl.add_css_class("lsg-num")
+            if dur is None:
+                dur_lbl.add_css_class("lsg-muted")
+            dur_lbl.set_xalign(0.0)
             dur_lbl.set_valign(Gtk.Align.CENTER)
-            set_reading(dur_lbl, dur_txt, "OK" if isinstance(dur, (int, float)) else "UNAVAILABLE")
 
             culprits = ev_data.get("culprits") if isinstance(ev_data.get("culprits"), list) else []
             if culprits:
                 parts = []
+                tip_parts = []
                 for c in culprits[:3]:
-                    comm = c.get("comm") or c.get("name") or "unknown"
-                    pid = c.get("pid", "?")
-                    cmd = c.get("cmdline") or ""
-                    part = f"{comm} (PID {pid})"
-                    if cmd:
-                        part += f" — {cmd}"
+                    comm = c.get("comm") or c.get("name") or "Unknown"
+                    pid = c.get("pid")
+                    cmd = str(c.get("cmdline") or "").strip()
+                    part = f"{comm} (PID {pid})" if pid is not None else str(comm)
                     parts.append(part)
-                culprit_txt = " | ".join(parts)
+                    tip_parts.append(f"{part}: {cmd}" if cmd else part)
+                culprit_txt = ", ".join(parts)
+                tip_txt = "\n".join(tip_parts)
             else:
-                culprit_txt = str(ev.get("message") or "No culprit fd/process captured")
+                culprit_txt = str(ev.get("message") or "Unknown program")
+                tip_txt = culprit_txt
 
             culprit_lbl = Gtk.Label(label=culprit_txt)
-            culprit_lbl.add_css_class("lsg-mono")
             culprit_lbl.set_xalign(0.0)
+            culprit_lbl.set_valign(Gtk.Align.START)
             culprit_lbl.set_hexpand(True)
-            culprit_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            culprit_lbl.set_tooltip_text(culprit_txt)
+            culprit_lbl.set_wrap(True)
+            culprit_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            culprit_lbl.set_max_width_chars(36)
+            culprit_lbl.set_tooltip_text(tip_txt)
 
+            self._wake_col_groups[0].add_widget(ts_lbl)
+            self._wake_col_groups[1].add_widget(dur_lbl)
             row.append(ts_lbl)
             row.append(dur_lbl)
             row.append(culprit_lbl)
@@ -1347,20 +1476,48 @@ class InspectorPage:
 
     def _on_search_changed(self) -> None:
         self._search_query = self.search_entry.get_text() or ""
+        self.proc_scroll.get_vadjustment().set_value(0.0)
         self._render_process_table()
 
     def _set_sort_mode(self, mode: str) -> None:
         self._sort_mode = mode
         self._sort_seg.set_selected(mode)
+        self.proc_scroll.get_vadjustment().set_value(0.0)
         self._render_process_table()
+
+    def _clear_proc_col_groups(self) -> None:
+        for entry in self._proc_col_heads:
+            if entry is None:
+                continue
+            group, head = entry
+            for widget in group.get_widgets():
+                if widget is not head:
+                    group.remove_widget(widget)
 
     def _render_process_table(self) -> None:
         rows = filter_and_sort_processes(self._processes, self._search_query, self._sort_mode)
-        self.proc_count_pill.set_text(f"{len(rows)} procs")
+        if not self._processes and (not self._daemon_up or not self._has_deep):
+            self.proc_count_pill.set_text("")
+            self.proc_count_pill.set_visible(False)
+        else:
+            n = len(rows)
+            self.proc_count_pill.set_text("1 process" if n == 1 else f"{n} processes")
+            self.proc_count_pill.set_visible(True)
+
         sig = (
-            self._selected_pid,
+            self._daemon_up,
+            self._has_deep,
+            bool(self._processes),
             tuple(
-                (p.get("pid"), p.get("state"), p.get("threads"), p.get("rss_kib"), p.get("cpu_id"), p.get("comm"))
+                (
+                    p.get("pid"),
+                    p.get("state"),
+                    p.get("threads"),
+                    p.get("rss_kib"),
+                    p.get("cpu_id"),
+                    p.get("comm"),
+                    p.get("cmdline"),
+                )
                 for p in rows
             ),
         )
@@ -1368,84 +1525,164 @@ class InspectorPage:
             return
         self._proc_sig = sig
 
-        clear_box(self.proc_list_box)
-        self._proc_buttons.clear()
         if not rows:
-            empty_msg = (
-                "No processes match current filter."
-                if self._processes
-                else "Waiting for Tier 2 tasks process snapshot..."
-            )
+            self._clear_proc_col_groups()
+            clear_box(self.proc_list_box)
+            self._proc_buttons.clear()
+            self._proc_rows.clear()
+            self.proc_col_hdr.set_visible(False)
+            if self._processes:
+                empty_msg = "No processes match your search"
+            elif not self._daemon_up:
+                empty_msg = "No process list yet. The background service is not running."
+            elif not self._has_deep:
+                empty_msg = "Waiting for the first detailed readings"
+            else:
+                empty_msg = "No processes reported"
             lbl = Gtk.Label(label=empty_msg)
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
             lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.proc_list_box.append(lbl)
             return
 
-        for proc in rows:
+        self.proc_col_hdr.set_visible(True)
+        pid_order = tuple(int(p["pid"]) for p in rows)
+        if pid_order == tuple(self._proc_rows):
+            for proc in rows:
+                pid = int(proc["pid"])
+                btn, _pid_l, st_l, comm_l, th_l, rss_l, cpu_l, cmd_l = self._proc_rows[pid]
+                st_text, st_status = _format_proc_state(proc.get("state"))
+                comm = str(proc.get("comm") or "?")
+                threads = int(proc.get("threads") or 1)
+                rss_txt = _fmt_proc_mem(proc.get("rss_kib"))
+                cpu_id = proc.get("cpu_id")
+                cpu_txt = str(cpu_id) if cpu_id is not None else "—"
+                cmdline = str(proc.get("cmdline") or "")
+
+                set_reading(st_l, st_text, st_status)
+                if comm_l.get_text() != comm:
+                    comm_l.set_text(comm)
+                    comm_l.set_tooltip_text(comm)
+                th_str = str(threads)
+                if th_l.get_text() != th_str:
+                    th_l.set_text(th_str)
+                if rss_l.get_text() != rss_txt:
+                    rss_l.set_text(rss_txt)
+                if cpu_l.get_text() != cpu_txt:
+                    cpu_l.set_text(cpu_txt)
+                if cmdline:
+                    if cmd_l.get_text() != cmdline:
+                        cmd_l.set_text(cmdline)
+                        cmd_l.set_tooltip_text(cmdline)
+                    cmd_l.set_visible(True)
+                else:
+                    cmd_l.set_visible(False)
+                btn.update_property([Gtk.AccessibleProperty.LABEL], [f"PID {pid}, {comm}, {st_text}, {rss_txt}"])
+                if self._selected_pid == pid:
+                    btn.add_css_class("active")
+                else:
+                    btn.remove_css_class("active")
+            return
+
+        vadj = self.proc_scroll.get_vadjustment()
+        saved_scroll = float(vadj.get_value())
+        focused_pid: int | None = None
+        for fpid, fbtn in self._proc_buttons.items():
+            if fbtn.has_focus():
+                focused_pid = fpid
+                break
+
+        self._clear_proc_col_groups()
+        clear_box(self.proc_list_box)
+        self._proc_buttons.clear()
+        self._proc_rows.clear()
+
+        for idx, proc in enumerate(rows):
             pid = int(proc["pid"])
-            state = str(proc.get("state") or "?")
+            st_text, st_status = _format_proc_state(proc.get("state"))
             comm = str(proc.get("comm") or "?")
             threads = int(proc.get("threads") or 1)
-            rss_txt = _fmt_kib(proc.get("rss_kib"))
+            rss_txt = _fmt_proc_mem(proc.get("rss_kib"))
             cpu_id = proc.get("cpu_id")
+            cpu_txt = str(cpu_id) if cpu_id is not None else "—"
             cmdline = str(proc.get("cmdline") or "")
 
             btn = Gtk.Button()
             btn.add_css_class("lsg-proc-row")
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [f"PID {pid}, {comm}, {st_text}, {rss_txt}"])
             if self._selected_pid == pid:
                 btn.add_css_class("active")
 
             outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            top = ProcessRow(spacing=12, row_spacing=3)
 
             pid_lbl = Gtk.Label(label=str(pid))
-            pid_lbl.add_css_class("lsg-mono-muted")
-            pid_lbl.set_width_chars(7)
+            pid_lbl.add_css_class("lsg-num")
+            pid_lbl.add_css_class("lsg-muted")
             pid_lbl.set_xalign(0.0)
+            pid_lbl.set_valign(Gtk.Align.CENTER)
 
             st_lbl = Gtk.Label()
-            st_lbl.add_css_class("lsg-mono")
-            st_lbl.set_width_chars(2)
-            st_lbl.set_xalign(0.5)
+            st_lbl.set_xalign(0.0)
             st_lbl.set_valign(Gtk.Align.CENTER)
-            set_reading(st_lbl, state, "OK" if state == "R" else ("CRIT" if state == "Z" else "UNAVAILABLE"))
+            set_reading(st_lbl, st_text, st_status)
 
             comm_lbl = Gtk.Label(label=comm)
-            comm_lbl.add_css_class("lsg-mono")
             comm_lbl.set_xalign(0.0)
+            comm_lbl.set_valign(Gtk.Align.CENTER)
             comm_lbl.set_hexpand(True)
             comm_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            comm_lbl.set_tooltip_text(comm)
 
-            th_lbl = Gtk.Label(label=f"{threads}T")
-            th_lbl.add_css_class("lsg-mono-muted")
+            th_lbl = Gtk.Label(label=str(threads))
+            th_lbl.add_css_class("lsg-num")
+            th_lbl.add_css_class("lsg-muted")
+            th_lbl.set_xalign(1.0)
+            th_lbl.set_valign(Gtk.Align.CENTER)
 
             rss_lbl = Gtk.Label(label=rss_txt)
-            rss_lbl.add_css_class("lsg-mono")
+            rss_lbl.add_css_class("lsg-num")
+            rss_lbl.set_xalign(1.0)
+            rss_lbl.set_valign(Gtk.Align.CENTER)
 
-            cpu_lbl = Gtk.Label(label=f"c{cpu_id}" if cpu_id is not None else "c—")
-            cpu_lbl.add_css_class("lsg-mono-muted")
+            cpu_lbl = Gtk.Label(label=cpu_txt)
+            cpu_lbl.add_css_class("lsg-num")
+            cpu_lbl.add_css_class("lsg-muted")
+            cpu_lbl.set_xalign(1.0)
+            cpu_lbl.set_valign(Gtk.Align.CENTER)
 
-            top.append(pid_lbl)
-            top.append(st_lbl)
-            top.append(comm_lbl)
-            top.append(th_lbl)
-            top.append(rss_lbl)
-            top.append(cpu_lbl)
+            cols = (pid_lbl, st_lbl, comm_lbl, th_lbl, rss_lbl, cpu_lbl)
+            for col_entry, widget in zip(self._proc_col_heads, cols):
+                if col_entry is not None:
+                    col_entry[0].add_widget(widget)
+                top.append(widget)
             outer.append(top)
 
+            cmd_lbl = Gtk.Label(label=cmdline)
+            cmd_lbl.add_css_class("lsg-mono-muted")
+            cmd_lbl.set_xalign(0.0)
+            cmd_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            cmd_lbl.set_max_width_chars(40)
             if cmdline:
-                cmd_lbl = Gtk.Label(label=cmdline)
-                cmd_lbl.add_css_class("lsg-mono-muted")
-                cmd_lbl.set_xalign(0.0)
-                cmd_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-                outer.append(cmd_lbl)
+                cmd_lbl.set_tooltip_text(cmdline)
+            else:
+                cmd_lbl.set_visible(False)
+            outer.append(cmd_lbl)
 
             btn.set_child(outer)
             btn.connect("clicked", lambda _, target_pid=pid: self.select_pid(target_pid))
             self._proc_buttons[pid] = btn
+            self._proc_rows[pid] = (btn, pid_lbl, st_lbl, comm_lbl, th_lbl, rss_lbl, cpu_lbl, cmd_lbl)
             self.proc_list_box.append(btn)
+            if idx < len(rows) - 1:
+                self.proc_list_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        if saved_scroll > 0.0:
+            vadj.set_value(saved_scroll)
+        if focused_pid is not None and focused_pid in self._proc_buttons:
+            self._proc_buttons[focused_pid].grab_focus()
 
     def select_pid(self, pid: int) -> None:
         self._selected_pid = int(pid)
@@ -1463,8 +1700,11 @@ class InspectorPage:
         pid = self._selected_pid
         self._inspect_seq += 1
         seq = self._inspect_seq
-        self.drawer_title.set_text(f"On-demand kernel drawer · PID {pid}")
-        self.drawer_status.set_text(f"Inspecting /proc/{pid}...")
+        self.drawer_title.set_text("Process details")
+        self.drawer_status.remove_css_class("lsg-card-title")
+        self.drawer_status.add_css_class("lsg-muted")
+        self.drawer_status.set_text(f"Loading details for PID {pid}...")
+        self.drawer_status.set_tooltip_text(f"/proc/{pid}")
 
         def worker() -> None:
             try:
@@ -1479,7 +1719,7 @@ class InspectorPage:
         if seq != self._inspect_seq:
             return False
         if not resp:
-            self.render_inspect_payload({"ok": False, "pid": pid, "error": "Daemon offline or unreachable"})
+            self.render_inspect_payload({"ok": False, "pid": pid, "error": "Background service not running or unreachable"})
         else:
             self.render_inspect_payload(resp)
         return False
@@ -1487,17 +1727,22 @@ class InspectorPage:
     def render_inspect_payload(self, resp: dict[str, Any]) -> None:
         """Render an inspect_pid response (including exited PIDs or permission-restricted fields)."""
         pid = resp.get("pid", self._selected_pid or "?")
+        self.drawer_title.set_text("Process details")
         if not resp.get("ok"):
             err = str(resp.get("error") or "process unavailable")
-            self.drawer_title.set_text(f"On-demand kernel drawer · PID {pid}")
+            self.drawer_status.remove_css_class("lsg-card-title")
+            self.drawer_status.add_css_class("lsg-muted")
             self.drawer_status.set_text(f"PID {pid}: {err}")
+            self.drawer_status.set_tooltip_text(None)
             for group in (self.id_rows, self.sch_rows, self.mem_rows, self.io_rows):
                 for row in group.values():
                     row.update("—", "UNAVAILABLE")
             self.fds_summary_lbl.set_text("Count: —")
             clear_box(self.fds_list_box)
-            self.threads_summary_lbl.set_text("Threads: —")
+            self._fds_scroll.set_visible(False)
+            self.threads_summary_lbl.set_text("Count: —")
             clear_box(self.threads_list_box)
+            self._threads_scroll.set_visible(False)
             return
 
         ident = resp.get("identity") or {}
@@ -1508,13 +1753,15 @@ class InspectorPage:
         threads = resp.get("threads") or []
 
         comm = _fmt_val(ident.get("comm"))
-        self.drawer_title.set_text(f"On-demand kernel drawer · PID {pid} ({comm})")
-        self.drawer_status.set_text(f"Live kernel snapshot from {resp.get('source', f'/proc/{pid}')}")
+        self.drawer_status.remove_css_class("lsg-muted")
+        self.drawer_status.add_css_class("lsg-card-title")
+        self.drawer_status.set_text(f"{comm}, PID {pid}")
+        self.drawer_status.set_tooltip_text(f"Live kernel details from {resp.get('source', f'/proc/{pid}')}")
 
         # Identity
-        self.id_src_lbl.set_text(f"{ident.get('source', f'/proc/{pid}/stat')} · cmdline · exe · cgroup")
+        self._sec_id.set_tooltip_text(f"{ident.get('source', f'/proc/{pid}/stat')}, cmdline, exe, cgroup")
         self.id_rows["pid"].update(
-            f"{_fmt_val(ident.get('pid'))} / {_fmt_val(ident.get('ppid'))} / {_fmt_val(ident.get('uid'))}",
+            f"{_fmt_val(ident.get('pid'))}, {_fmt_val(ident.get('ppid'))}, {_fmt_val(ident.get('uid'))}",
             "OK",
         )
         self.id_rows["comm"].update(comm, "OK")
@@ -1522,35 +1769,48 @@ class InspectorPage:
         if exe_val:
             self.id_rows["exe"].update(str(exe_val), "OK")
         else:
-            self.id_rows["exe"].update(_fmt_val(ident.get("exe_reason")), "WARN" if ident.get("exe_reason") else "UNAVAILABLE")
+            self.id_rows["exe"].update(_fmt_val(ident.get("exe_reason")), "UNAVAILABLE")
         self.id_rows["cmdline"].update(_fmt_val(ident.get("cmdline")), "OK" if ident.get("cmdline") else "UNAVAILABLE")
         self.id_rows["cgroup"].update(_fmt_val(ident.get("cgroup")), "OK" if ident.get("cgroup") else "UNAVAILABLE")
 
         # Scheduler
-        self.sch_src_lbl.set_text(str(sched.get("source") or f"/proc/{pid}/stat"))
-        st_code = _fmt_val(sched.get("state"))
-        wchan = _fmt_val(sched.get("wchan"))
-        self.sch_rows["state"].update(f"{st_code} · {wchan}", "OK" if sched.get("state") else "UNAVAILABLE")
+        self._sec_sch.set_tooltip_text(f"{sched.get('source') or f'/proc/{pid}/stat'}, status, wchan")
+        st_word, st_status = _format_proc_state(sched.get("state"))
+        raw_wchan = sched.get("wchan")
+        if raw_wchan is None or str(raw_wchan).strip() == "":
+            wchan_txt = "—"
+        elif str(raw_wchan).strip() == "0":
+            wchan_txt = "not waiting"
+        else:
+            wchan_txt = str(raw_wchan).strip()
+        self.sch_rows["state"].update(
+            f"{st_word}, {wchan_txt}" if st_word != "—" else "—",
+            st_status if st_word == "—" or st_status == "CRIT" else "OK",
+        )
+        cpu_val = _fmt_val(sched.get("last_cpu"))
+        cpu_txt = f"cpu{cpu_val}" if cpu_val != "—" else "—"
         self.sch_rows["cpu"].update(
-            f"cpu{_fmt_val(sched.get('last_cpu'))} · {_fmt_val(sched.get('num_threads'))}T · nice {_fmt_val(sched.get('nice'))}",
+            f"{cpu_txt}, {_fmt_val(sched.get('num_threads'))} threads, nice {_fmt_val(sched.get('nice'))}",
             "OK",
         )
+        vol_ctxt = sched.get("voluntary_ctxt_switches")
+        nonvol_ctxt = sched.get("nonvoluntary_ctxt_switches")
         self.sch_rows["ctxt"].update(
-            f"{_fmt_val(sched.get('voluntary_ctxt_switches'))} / {_fmt_val(sched.get('nonvoluntary_ctxt_switches'))}",
-            "OK" if sched.get("voluntary_ctxt_switches") is not None else "UNAVAILABLE",
+            f"{_fmt_val(vol_ctxt)}, {_fmt_val(nonvol_ctxt)}",
+            "OK" if vol_ctxt is not None or nonvol_ctxt is not None else "UNAVAILABLE",
         )
 
         # Memory
         mem_src = str(mem.get("source") or f"/proc/{pid}/smaps_rollup")
         if mem.get("reason"):
             mem_src = f"{mem_src} ({mem['reason']})"
-        self.mem_src_lbl.set_text(mem_src)
+        self._sec_mem.set_tooltip_text(mem_src)
         self.mem_rows["rss_pss"].update(
-            f"{_fmt_kib(mem.get('rss_kib'))} / {_fmt_kib(mem.get('pss_kib'))}",
+            f"{_fmt_kib(mem.get('rss_kib'))}, {_fmt_kib(mem.get('pss_kib'))}",
             "OK" if mem.get("rss_kib") is not None else "UNAVAILABLE",
         )
         self.mem_rows["swap_vsize"].update(
-            f"{_fmt_kib(mem.get('swap_kib'))} / {_fmt_kib(mem.get('vsize_kib'))}",
+            f"{_fmt_kib(mem.get('swap_kib'))}, {_fmt_kib(mem.get('vsize_kib'))}",
             "OK" if mem.get("vsize_kib") is not None else "UNAVAILABLE",
         )
 
@@ -1558,57 +1818,70 @@ class InspectorPage:
         io_src = str(io_data.get("source") or f"/proc/{pid}/io")
         if io_data.get("reason"):
             io_src = f"{io_src} ({io_data['reason']})"
-        self.io_src_lbl.set_text(io_src)
+        self._sec_io.set_tooltip_text(io_src)
         io_ok = io_data.get("rchar") is not None or io_data.get("read_bytes") is not None
-        io_st = "OK" if io_ok else ("WARN" if io_data.get("reason") else "UNAVAILABLE")
-        self.io_rows["chars"].update(
-            f"{_fmt_bytes(io_data.get('rchar'))} / {_fmt_bytes(io_data.get('wchar'))}",
-            io_st,
-        )
-        self.io_rows["bytes"].update(
-            f"{_fmt_bytes(io_data.get('read_bytes'))} / {_fmt_bytes(io_data.get('write_bytes'))}",
-            io_st,
-        )
+        if io_ok:
+            self.io_rows["chars"].update(
+                f"{_fmt_bytes(io_data.get('rchar'))}, {_fmt_bytes(io_data.get('wchar'))}",
+                "OK",
+            )
+            self.io_rows["bytes"].update(
+                f"{_fmt_bytes(io_data.get('read_bytes'))}, {_fmt_bytes(io_data.get('write_bytes'))}",
+                "OK",
+            )
+        else:
+            io_fallback = str(io_data.get("reason") or "—")
+            self.io_rows["chars"].update(io_fallback, "UNAVAILABLE")
+            self.io_rows["bytes"].update(io_fallback, "UNAVAILABLE")
 
-        # Open FDs
-        self.fds_src_lbl.set_text(str(fds.get("source") or f"/proc/{pid}/fd"))
+        # Open files
+        self._sec_fds.set_tooltip_text(str(fds.get("source") or f"/proc/{pid}/fd/*"))
         clear_box(self.fds_list_box)
         fd_count = fds.get("count")
         fd_reason = fds.get("reason")
         if fd_reason and fd_count is None:
             self.fds_summary_lbl.set_text(f"Count: — ({fd_reason})")
+            self._fds_scroll.set_visible(False)
         else:
             sample = fds.get("sample") or []
             suffix = f" (showing {len(sample)})" if isinstance(fd_count, int) and fd_count > len(sample) else ""
             self.fds_summary_lbl.set_text(f"Count: {_fmt_val(fd_count)}{suffix}")
             for entry in sample:
-                lbl = Gtk.Label(label=f"fd {entry.get('fd', '?')} -> {entry.get('target', '?')}")
+                fd_txt = f"fd {entry.get('fd', '?')}: {entry.get('target', '?')}"
+                lbl = Gtk.Label(label=fd_txt)
                 lbl.add_css_class("lsg-mono-muted")
                 lbl.set_xalign(0.0)
                 lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_tooltip_text(fd_txt)
                 self.fds_list_box.append(lbl)
             if not sample:
-                lbl = Gtk.Label(label="No open file descriptors visible.")
+                lbl = Gtk.Label(label="No open file descriptors visible")
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
                 lbl.set_wrap(True)
                 self.fds_list_box.append(lbl)
+            self._fds_scroll.set_visible(True)
 
         # Threads
-        self.threads_src_lbl.set_text(f"/proc/{pid}/task/*/stat")
+        self._sec_threads.set_tooltip_text(f"/proc/{pid}/task/*/stat")
         clear_box(self.threads_list_box)
-        self.threads_summary_lbl.set_text(f"Threads: {len(threads)}")
+        self.threads_summary_lbl.set_text(f"Count: {len(threads)}")
         for th in threads[:64]:
-            lbl = Gtk.Label(
-                label=f"tid {th.get('tid', '?')} · {th.get('comm', '?')} · state {th.get('state', '?')} · cpu{th.get('cpu_id', '?')}"
-            )
-            lbl.add_css_class("lsg-mono-muted")
+            t_state, _ = _format_proc_state(th.get("state"))
+            t_cpu = th.get("cpu_id")
+            t_cpu_txt = f"cpu{t_cpu}" if t_cpu is not None else "—"
+            th_txt = f"Thread {th.get('tid', '?')}, {th.get('comm', '?')}, {t_state}, {t_cpu_txt}"
+            lbl = Gtk.Label(label=th_txt)
+            lbl.add_css_class("lsg-muted")
+            lbl.add_css_class("lsg-num")
             lbl.set_xalign(0.0)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_tooltip_text(th_txt)
             self.threads_list_box.append(lbl)
         if not threads:
-            lbl = Gtk.Label(label="No thread entries visible.")
+            lbl = Gtk.Label(label="No thread entries visible")
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
             lbl.set_wrap(True)
             self.threads_list_box.append(lbl)
+        self._threads_scroll.set_visible(True)

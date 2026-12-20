@@ -340,6 +340,97 @@ class EventRow(Gtk.Box):
         self.set_layout_manager(_EventRowLayout(spacing, row_spacing, min_tail_rem))
 
 
+class _ProcessRowLayout(Gtk.LayoutManager):
+    """Keep process header and rows aligned on one line, or stacked uniformly when narrow."""
+
+    def __init__(self, spacing: int, row_spacing: int, min_name_rem: float) -> None:
+        super().__init__()
+        self._spacing = spacing
+        self._row_spacing = row_spacing
+        self._min_name_rem = min_name_rem
+
+    def _arrange(
+        self,
+        widget: Gtk.Widget,
+        kids: list[Gtk.Widget],
+        available: int,
+    ) -> tuple[bool, list[int], int]:
+        widths = [kid.measure(_H, -1)[1] for kid in kids]
+        name_low = kids[2].measure(_H, -1)[0]
+        fixed = widths[0] + widths[1] + widths[3] + widths[4] + widths[5] + 5 * self._spacing
+        min_name = max(name_low, round(self._min_name_rem * text_px(widget)))
+        if fixed + min_name <= available:
+            return True, widths, max(name_low, available - fixed)
+        line1_fixed = widths[0] + widths[1] + 2 * self._spacing
+        return False, widths, max(name_low, available - line1_fixed)
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if len(kids) != 6:
+            return 0, 0, -1, -1
+        sizes = [k.measure(_H, -1) for k in kids]
+        nat_w = sum(s[1] for s in sizes) + self._spacing * 5
+        if orientation == _H:
+            line1_min = sizes[0][1] + sizes[1][1] + sizes[2][0] + self._spacing * 2
+            line2_min = sizes[3][1] + sizes[4][1] + sizes[5][1] + self._spacing * 2
+            return max(line1_min, line2_min), nat_w, -1, -1
+
+        avail = for_size if for_size >= 0 else nat_w
+        inline, widths, name_w = self._arrange(widget, kids, avail)
+        col_ws = [widths[0], widths[1], name_w, widths[3], widths[4], widths[5]]
+        if inline:
+            low = max(k.measure(_V, w)[0] for k, w in zip(kids, col_ws))
+            nat = max(k.measure(_V, w)[1] for k, w in zip(kids, col_ws))
+            return low, nat, -1, -1
+
+        line1 = list(zip(kids[:3], col_ws[:3]))
+        line2 = list(zip(kids[3:], col_ws[3:]))
+        h1_low = max(k.measure(_V, w)[0] for k, w in line1)
+        h1_nat = max(k.measure(_V, w)[1] for k, w in line1)
+        h2_low = max(k.measure(_V, w)[0] for k, w in line2)
+        h2_nat = max(k.measure(_V, w)[1] for k, w in line2)
+        return h1_low + self._row_spacing + h2_low, h1_nat + self._row_spacing + h2_nat, -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        kids = _children(widget)
+        if len(kids) != 6:
+            return
+        inline, widths, name_w = self._arrange(widget, kids, width)
+        col_ws = [widths[0], widths[1], name_w, widths[3], widths[4], widths[5]]
+        if inline:
+            x = 0
+            for kid, col_w in zip(kids, col_ws):
+                _place(widget, kid, x, 0, col_w, height)
+                x += col_w + self._spacing
+            return
+
+        h1 = max(k.measure(_V, w)[1] for k, w in zip(kids[:3], col_ws[:3]))
+        h2 = max(k.measure(_V, w)[1] for k, w in zip(kids[3:], col_ws[3:]))
+        x = 0
+        for kid, col_w in zip(kids[:3], col_ws[:3]):
+            _place(widget, kid, x, 0, col_w, h1)
+            x += col_w + self._spacing
+
+        line2_w = col_ws[3] + col_ws[4] + col_ws[5] + self._spacing * 2
+        indent = widths[0] + self._spacing
+        x = indent if indent + line2_w <= width else max(0, width - line2_w)
+        y = h1 + self._row_spacing
+        for kid, col_w in zip(kids[3:], col_ws[3:]):
+            _place(widget, kid, x, y, col_w, max(h2, height - y))
+            x += col_w + self._spacing
+
+
+class ProcessRow(Gtk.Box):
+    """Six-column process row that stays aligned inline or wraps uniformly when narrow."""
+
+    def __init__(self, spacing: int = 10, row_spacing: int = 3, min_name_rem: float = 8.0) -> None:
+        super().__init__()
+        self.set_layout_manager(_ProcessRowLayout(spacing, row_spacing, min_name_rem))
+
+
 class SidebarShell(Gtk.Box):
     """Window body that swaps the full sidebar for icons when the window is narrow."""
 
