@@ -28,8 +28,11 @@ from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
 from lsg.ui.inspector import InspectorPage
 from lsg.ui.layouts import SidebarShell, WrapRow, sync_stack_motion
+from lsg.ui.palette import Palette
 from lsg.ui.palette import active as active_palette
+from lsg.ui.palette import choose_palette
 from lsg.ui.palette import css as palette_css
+from lsg.ui.palette import set_active as set_active_palette
 from lsg.ui.pages import (
     EventsPage,
     HardwarePage,
@@ -259,6 +262,30 @@ def subscription_for_page(page_key: str | None, inspector_mode: str = "live") ->
     return 1, []
 
 
+def _open_a11y_settings() -> Gio.Settings | None:
+    source = Gio.SettingsSchemaSource.get_default()
+    if source is None:
+        return None
+    schema = source.lookup("org.gnome.desktop.a11y.interface", True)
+    if schema is None or not schema.has_key("high-contrast"):
+        return None
+    return Gio.Settings.new_full(schema, None, None)
+
+
+def _redraw_drawing_areas(root: Gtk.Widget | None) -> None:
+    if root is None:
+        return
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        if isinstance(widget, Gtk.DrawingArea):
+            widget.queue_draw()
+        child = widget.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+
+
 class LsgDashboardApp(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id="dev.nishant.LSG")
@@ -301,6 +328,11 @@ class LsgDashboardApp(Gtk.Application):
         self._heartbeat_id: int | None = None
         self._toast_until: float = 0.0
         self._palette_provider: Gtk.CssProvider | None = None
+        self._css_provider: Gtk.CssProvider | None = None
+        self._gtk_settings: Gtk.Settings | None = None
+        self._gtk_theme_handler_id: int | None = None
+        self._a11y_settings: Gio.Settings | None = None
+        self._a11y_contrast_handler_id: int | None = None
 
         self.page_overview: OverviewPage | None = None
         self.page_hardware: HardwarePage | None = None
@@ -591,6 +623,61 @@ class LsgDashboardApp(Gtk.Application):
         self._heartbeat_id = None
         return False
 
+    def _ensure_contrast_watchers(self, display: Gdk.Display) -> None:
+        if self._gtk_settings is None:
+            settings = Gtk.Settings.get_for_display(display)
+            if settings is None:
+                settings = Gtk.Settings.get_default()
+            if settings is not None:
+                self._gtk_settings = settings
+                self._gtk_theme_handler_id = settings.connect(
+                    "notify::gtk-theme-name",
+                    self._on_contrast_setting_changed,
+                )
+        if self._a11y_settings is None:
+            a11y = _open_a11y_settings()
+            if a11y is not None:
+                self._a11y_settings = a11y
+                a11y.get_boolean("high-contrast")
+                self._a11y_contrast_handler_id = a11y.connect(
+                    "changed::high-contrast",
+                    self._on_contrast_setting_changed,
+                )
+
+    def _disconnect_contrast_watchers(self) -> None:
+        if self._gtk_settings is not None and self._gtk_theme_handler_id is not None:
+            self._gtk_settings.disconnect(self._gtk_theme_handler_id)
+        self._gtk_settings = None
+        self._gtk_theme_handler_id = None
+        if self._a11y_settings is not None and self._a11y_contrast_handler_id is not None:
+            self._a11y_settings.disconnect(self._a11y_contrast_handler_id)
+        self._a11y_settings = None
+        self._a11y_contrast_handler_id = None
+
+    def _desired_palette(self) -> Palette:
+        high_contrast = False
+        if self._a11y_settings is not None:
+            high_contrast = bool(self._a11y_settings.get_boolean("high-contrast"))
+        theme_name: str | None = None
+        if self._gtk_settings is not None:
+            theme_name = self._gtk_settings.get_property("gtk-theme-name")
+        return choose_palette(high_contrast=high_contrast, theme_name=theme_name)
+
+    def _apply_palette(self, palette: Palette, *, force_reload: bool = False) -> None:
+        changed = palette != active_palette()
+        set_active_palette(palette)
+        if self._palette_provider is not None and (changed or force_reload):
+            pal_css = palette_css(palette)
+            if hasattr(self._palette_provider, "load_from_string"):
+                self._palette_provider.load_from_string(pal_css)
+            else:
+                self._palette_provider.load_from_data(pal_css.encode("utf-8"))
+        if changed:
+            _redraw_drawing_areas(self.win)
+
+    def _on_contrast_setting_changed(self, *_args: Any) -> None:
+        self._apply_palette(self._desired_palette(), force_reload=False)
+
     def _load_css(self) -> None:
         display = Gdk.Display.get_default()
         if display is None:
@@ -600,26 +687,25 @@ class LsgDashboardApp(Gtk.Application):
         if not theme.has_icon("lsg") and repo_icons.is_dir():
             theme.add_search_path(str(repo_icons))
 
+        self._ensure_contrast_watchers(display)
+
         if self._palette_provider is None:
             self._palette_provider = Gtk.CssProvider()
             Gtk.StyleContext.add_provider_for_display(
-                display, self._palette_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+                display, self._palette_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1
             )
-        pal_css = palette_css(active_palette())
-        if hasattr(self._palette_provider, "load_from_string"):
-            self._palette_provider.load_from_string(pal_css)
-        else:
-            self._palette_provider.load_from_data(pal_css.encode("utf-8"))
+        self._apply_palette(self._desired_palette(), force_reload=True)
 
         css_path = user_css_file()
         if not css_path.is_file():
             css_path = Path(__file__).with_name("default.css")
         if css_path.is_file():
-            provider = Gtk.CssProvider()
-            provider.load_from_path(str(css_path))
-            Gtk.StyleContext.add_provider_for_display(
-                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
-            )
+            if self._css_provider is None:
+                self._css_provider = Gtk.CssProvider()
+                Gtk.StyleContext.add_provider_for_display(
+                    display, self._css_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+                )
+            self._css_provider.load_from_path(str(css_path))
 
     def _build_brand_icon(self) -> Gtk.Widget:
         display = Gdk.Display.get_default()
@@ -1035,6 +1121,17 @@ class LsgDashboardApp(Gtk.Application):
             self.page_workloads.cleanup_menus()
         self.win = None
         return False
+
+    def do_shutdown(self) -> None:
+        self._disconnect_contrast_watchers()
+        display = Gdk.Display.get_default()
+        if display is not None:
+            for provider in (self._css_provider, self._palette_provider):
+                if provider is not None:
+                    Gtk.StyleContext.remove_provider_for_display(display, provider)
+        self._css_provider = None
+        self._palette_provider = None
+        Gtk.Application.do_shutdown(self)
 
     def _on_visibility_changed(self, win: Any, _pspec: Any = None) -> None:
         if self._is_window_visible(win):

@@ -337,19 +337,36 @@ def test_palette_api_and_no_gtk_dependency():
     from lsg.ui import palette
 
     assert palette.active() is palette.DARK
-    for field in fields(palette.DARK):
-        val = getattr(palette.DARK, field.name)
-        assert re.fullmatch(r"#[0-9A-Fa-f]{6}", val), (field.name, val)
+    for pal in (palette.DARK, palette.HIGH_CONTRAST):
+        for field in fields(pal):
+            val = getattr(pal, field.name)
+            assert re.fullmatch(r"#[0-9A-Fa-f]{6}", val), (pal, field.name, val)
 
     with pytest.raises(FrozenInstanceError):
         palette.DARK.accent = "#000000"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        palette.HIGH_CONTRAST.accent = "#000000"  # type: ignore[misc]
 
     with pytest.raises(KeyError):
         palette.rgb("nonexistent_role")
 
-    css_text = palette.css(palette.DARK)
-    for field in fields(palette.DARK):
-        assert f"@define-color lsg_{field.name} {getattr(palette.DARK, field.name)};" in css_text
+    for pal in (palette.DARK, palette.HIGH_CONTRAST):
+        css_text = palette.css(pal)
+        for field in fields(pal):
+            assert f"@define-color lsg_{field.name} {getattr(pal, field.name)};" in css_text
+
+    assert palette.is_high_contrast_theme("HighContrast") is True
+    assert palette.is_high_contrast_theme("HighContrastInverse") is True
+    assert palette.is_high_contrast_theme("Adwaita") is False
+    assert palette.is_high_contrast_theme(None) is False
+
+    assert palette.choose_palette() is palette.DARK
+    assert palette.choose_palette(high_contrast=False, theme_name="Adwaita") is palette.DARK
+    assert palette.choose_palette(high_contrast=False, theme_name="Adwaita:light") is palette.DARK
+    assert palette.choose_palette(high_contrast=True, theme_name="Adwaita") is palette.HIGH_CONTRAST
+    assert palette.choose_palette(high_contrast=False, theme_name="HighContrast") is palette.HIGH_CONTRAST
+    assert palette.choose_palette(high_contrast=False, theme_name="HighContrastInverse") is palette.HIGH_CONTRAST
+    assert palette.choose_palette(high_contrast=True, theme_name=None) is palette.HIGH_CONTRAST
 
     alt = replace(palette.DARK, accent="#102030")
     try:
@@ -504,20 +521,70 @@ def _wcag_contrast(fg: str, bg: str) -> float:
 
 
 def test_palette_wcag_contrast():
-    from lsg.ui.palette import DARK
+    from lsg.ui.palette import DARK, HIGH_CONTRAST
 
     for bg in ("window", "surface", "raised"):
         for fg in ("text", "text_muted", "ok", "warn", "crit", "focus"):
             ratio = _wcag_contrast(getattr(DARK, fg), getattr(DARK, bg))
-            assert ratio >= 4.5, f"{fg} on {bg}: {ratio:.2f} < 4.5"
+            assert ratio >= 4.5, f"DARK {fg} on {bg}: {ratio:.2f} < 4.5"
 
     for fg, bg in (("ok", "ok_bg"), ("warn", "warn_bg"), ("crit", "crit_bg"), ("text", "accent")):
         ratio = _wcag_contrast(getattr(DARK, fg), getattr(DARK, bg))
-        assert ratio >= 4.5, f"{fg} on {bg}: {ratio:.2f} < 4.5"
+        assert ratio >= 4.5, f"DARK {fg} on {bg}: {ratio:.2f} < 4.5"
 
     for fg in ("series_cpu", "series_gpu", "series_memory", "bar", "accent_line", "focus", "idle_0", "idle_1", "idle_2", "idle_3"):
         ratio = _wcag_contrast(getattr(DARK, fg), DARK.surface)
-        assert ratio >= 3.0, f"{fg} on surface: {ratio:.2f} < 3.0"
+        assert ratio >= 3.0, f"DARK {fg} on surface: {ratio:.2f} < 3.0"
+
+    for role in ("window", "surface", "card", "raised"):
+        assert _wcag_luminance(getattr(HIGH_CONTRAST, role)) <= 0.02, role
+    assert _wcag_luminance(HIGH_CONTRAST.text) >= 0.90
+
+    for bg in ("window", "surface", "card", "raised"):
+        for fg in ("text", "text_muted", "ok", "warn", "crit", "focus", "secondary"):
+            ratio = _wcag_contrast(getattr(HIGH_CONTRAST, fg), getattr(HIGH_CONTRAST, bg))
+            assert ratio >= 7.0, f"HIGH_CONTRAST {fg} on {bg}: {ratio:.2f} < 7.0"
+
+    for fg, bg in (
+        ("ok", "ok_bg"),
+        ("warn", "warn_bg"),
+        ("warn", "notice_bg"),
+        ("crit", "crit_bg"),
+        ("text", "accent"),
+        ("text_muted", "notice_bg"),
+        ("text_muted", "crit_bg"),
+    ):
+        ratio = _wcag_contrast(getattr(HIGH_CONTRAST, fg), getattr(HIGH_CONTRAST, bg))
+        assert ratio >= 7.0, f"HIGH_CONTRAST {fg} on {bg}: {ratio:.2f} < 7.0"
+
+    for fg, bg in (
+        ("border", "window"),
+        ("border", "surface"),
+        ("border", "card"),
+        ("border", "raised"),
+        ("border", "raised_hover"),
+        ("accent_border", "surface"),
+        ("accent_border", "raised"),
+        ("accent_border", "window"),
+        ("accent_line", "surface"),
+        ("accent_line", "raised"),
+        ("accent_line", "window"),
+        ("ok_border", "ok_bg"),
+        ("ok_border", "surface"),
+        ("warn_border", "warn_bg"),
+        ("warn_border", "notice_bg"),
+        ("warn_border", "surface"),
+        ("crit_border", "crit_bg"),
+        ("crit_border", "surface"),
+        ("secondary_border", "secondary_bg"),
+        ("secondary_border", "surface"),
+    ):
+        ratio = _wcag_contrast(getattr(HIGH_CONTRAST, fg), getattr(HIGH_CONTRAST, bg))
+        assert ratio >= 3.0, f"HIGH_CONTRAST {fg} on {bg}: {ratio:.2f} < 3.0"
+
+    for fg in ("series_cpu", "series_gpu", "series_memory", "bar", "accent_line", "focus", "idle_0", "idle_1", "idle_2", "idle_3"):
+        ratio = _wcag_contrast(getattr(HIGH_CONTRAST, fg), HIGH_CONTRAST.surface)
+        assert ratio >= 4.5, f"HIGH_CONTRAST {fg} on surface: {ratio:.2f} < 4.5"
 
 
 def test_charts_and_legends_use_subject_roles_not_status_roles():
@@ -3887,4 +3954,168 @@ with tempfile.TemporaryDirectory() as tmp_dir:
         else:
             os.environ['XDG_STATE_HOME'] = old_state
 """)
+
+
+def test_high_contrast_live_switch_redraws_charts_and_preserves_user_css(tmp_path):
+    user_css = tmp_path / "lsg" / "lsg.css"
+    user_css.parent.mkdir()
+    user_css.write_text(
+        "@define-color lsg_accent #112233;\n"
+        "label.test-hc-text { color: @lsg_text; }\n"
+        "label.test-hc-muted { color: @lsg_text_muted; }\n"
+        "label.test-hc-accent { color: @lsg_accent; }\n"
+    )
+    run_gtk(f"""
+import os
+from unittest.mock import patch
+import cairo
+from gi.repository import Gio, GLib
+from lsg.ui.charts import ChartSeries
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.palette import DARK, HIGH_CONTRAST, active, set_active
+
+def pump(rounds=10):
+    ctx = GLib.MainContext.default()
+    for _ in range(rounds):
+        while ctx.pending():
+            ctx.iteration(False)
+
+def label_rgb(lbl):
+    c = lbl.get_color()
+    return (round(c.red * 255), round(c.green * 255), round(c.blue * 255))
+
+def draw_pixel(draw_fn, w, h, x, y):
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surf)
+    draw_fn(cr, w, h)
+    surf.flush()
+    data = bytes(surf.get_data())
+    off = (y * surf.get_stride()) + (x * 4)
+    b, g, r, _a = data[off:off + 4]
+    return (r, g, b)
+
+def hex_rgb(hex_str):
+    h = hex_str.lstrip('#')
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+# 1. Missing Gio schema source must not abort or raise
+with patch('lsg.ui.dashboard.Gio.SettingsSchemaSource.get_default', return_value=None):
+    safe_app = LsgDashboardApp()
+    safe_app._load_css()
+    assert active() is DARK
+    safe_app.do_shutdown()
+
+# 2. Live switching via Gtk.Settings (plus light-mode stays dark) and chart redraws
+st = Gtk.Settings.get_default()
+orig_theme = st.get_property('gtk-theme-name')
+orig_dark = st.get_property('gtk-application-prefer-dark-theme')
+old_cfg = os.environ.get('XDG_CONFIG_HOME')
+
+try:
+    st.set_property('gtk-theme-name', 'Adwaita')
+    st.set_property('gtk-application-prefer-dark-theme', False)
+
+    with (
+        patch('lsg.ui.dashboard.query_daemon', return_value=None),
+        patch('lsg.ui.inspector.query_daemon', return_value=None),
+        patch('lsg.ui.dashboard.LsgDashboardApp.trigger_refresh'),
+    ):
+        app = LsgDashboardApp()
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+
+        def verify_live():
+            assert active() is DARK
+            ov = app.page_overview
+            hw = app.page_hardware
+            ov.history_chart.set_series_list([ChartSeries('CPU', [50.0, 50.0], 'series_cpu')])
+            ov.history_chart.cancel_animation(snap=True)
+            hw.cstate_bar.set_buckets({{'C0 Active': 100.0, 'C1': 0.0, 'C6': 0.0, 'C8/C10': 0.0}})
+
+            redraws = []
+            orig_hist_qd = ov.history_chart.queue_draw
+            orig_bar_qd = hw.cstate_bar.queue_draw
+            ov.history_chart.queue_draw = lambda: (redraws.append('hist'), orig_hist_qd())[-1]
+            hw.cstate_bar.queue_draw = lambda: (redraws.append('bar'), orig_bar_qd())[-1]
+
+            dark_line = draw_pixel(lambda cr, w, h: ov.history_chart._on_draw(ov.history_chart, cr, w, h), 120, 60, 70, 30)
+            dark_bar = draw_pixel(lambda cr, w, h: hw.cstate_bar._on_draw(hw.cstate_bar, cr, w, h), 80, 16, 40, 8)
+            dark_muted = label_rgb(app.status_bar)
+            assert dark_line == hex_rgb(DARK.series_cpu), dark_line
+            assert dark_bar == hex_rgb(DARK.idle_0), dark_bar
+            assert dark_muted == hex_rgb(DARK.text_muted), dark_muted
+
+            st.set_property('gtk-theme-name', 'HighContrast')
+            pump(10)
+            assert active() is HIGH_CONTRAST
+            assert 'hist' in redraws and 'bar' in redraws, redraws
+
+            hc_line = draw_pixel(lambda cr, w, h: ov.history_chart._on_draw(ov.history_chart, cr, w, h), 120, 60, 70, 30)
+            hc_bar = draw_pixel(lambda cr, w, h: hw.cstate_bar._on_draw(hw.cstate_bar, cr, w, h), 80, 16, 40, 8)
+            hc_muted = label_rgb(app.status_bar)
+            assert hc_line == hex_rgb(HIGH_CONTRAST.series_cpu) and hc_line != dark_line, hc_line
+            assert hc_bar == hex_rgb(HIGH_CONTRAST.idle_0) and hc_bar != dark_bar, hc_bar
+            assert hc_muted == hex_rgb(HIGH_CONTRAST.text_muted) and hc_muted != dark_muted, hc_muted
+
+            st.set_property('gtk-theme-name', 'Adwaita')
+            pump(10)
+            assert active() is DARK
+            assert label_rgb(app.status_bar) == dark_muted
+
+            # 3. GNOME a11y high-contrast key switches live when schema exists
+            src = Gio.SettingsSchemaSource.get_default()
+            schema = src.lookup('org.gnome.desktop.a11y.interface', True) if src else None
+            if schema is not None and schema.has_key('high-contrast'):
+                a11y = Gio.Settings.new_full(schema, None, None)
+                a11y.set_boolean('high-contrast', True)
+                pump(10)
+                assert active() is HIGH_CONTRAST
+                assert label_rgb(app.status_bar) == hc_muted
+                a11y.set_boolean('high-contrast', False)
+                pump(10)
+                assert active() is DARK
+
+            app.win.close()
+            app.quit()
+            return False
+
+        GLib.timeout_add(50, verify_live)
+        assert app.run([]) == 0
+
+    # 4. User lsg.css still wins before and after switching to HighContrast
+    os.environ['XDG_CONFIG_HOME'] = {repr(str(tmp_path))}
+    st.set_property('gtk-theme-name', 'Adwaita')
+    user_app = LsgDashboardApp()
+    user_app._load_css()
+    win = Gtk.Window()
+    box = Gtk.Box()
+    lbl_text = Gtk.Label(label='t'); lbl_text.add_css_class('test-hc-text')
+    lbl_muted = Gtk.Label(label='m'); lbl_muted.add_css_class('test-hc-muted')
+    lbl_accent = Gtk.Label(label='a'); lbl_accent.add_css_class('test-hc-accent')
+    box.append(lbl_text); box.append(lbl_muted); box.append(lbl_accent)
+    win.set_child(box)
+    win.present()
+    pump(10)
+
+    assert label_rgb(lbl_text) == hex_rgb(DARK.text)
+    assert label_rgb(lbl_muted) == hex_rgb(DARK.text_muted)
+    assert label_rgb(lbl_accent) == (0x11, 0x22, 0x33)
+
+    st.set_property('gtk-theme-name', 'HighContrast')
+    pump(10)
+    assert active() is HIGH_CONTRAST
+    assert label_rgb(lbl_text) == hex_rgb(HIGH_CONTRAST.text)
+    assert label_rgb(lbl_muted) == hex_rgb(HIGH_CONTRAST.text_muted)
+    assert label_rgb(lbl_accent) == (0x11, 0x22, 0x33)
+    win.destroy()
+    user_app.do_shutdown()
+finally:
+    if old_cfg is None:
+        os.environ.pop('XDG_CONFIG_HOME', None)
+    else:
+        os.environ['XDG_CONFIG_HOME'] = old_cfg
+    st.set_property('gtk-theme-name', orig_theme)
+    st.set_property('gtk-application-prefer-dark-theme', orig_dark)
+    set_active(DARK)
+""")
+
 

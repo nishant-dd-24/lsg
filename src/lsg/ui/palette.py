@@ -97,8 +97,68 @@ DARK = Palette(
     secondary_border="#23425E",
 )
 
+HIGH_CONTRAST = Palette(
+    window="#040507",
+    surface="#090B0F",
+    card="#0E1117",
+    raised="#131720",
+    raised_hover="#1D2330",
+    border="#737E94",
+    text="#FFFFFF",
+    text_muted="#B8C1D1",
+    unavailable="#8D96A8",
+    unavailable_bg="#0B0D12",
+    unavailable_dot="#8D96A8",
+    accent="#A31B33",
+    accent_hover="#BC223D",
+    accent_border="#EB6B81",
+    accent_dim="#701424",
+    accent_bg="#21090F",
+    accent_line="#F2748A",
+    focus="#FF94A6",
+    selection_bg="#261018",
+    bar="#95A2BA",
+    series_cpu="#58A6FF",
+    series_gpu="#D2A3FF",
+    series_memory="#2AD4B3",
+    idle_0="#E3EEFF",
+    idle_1="#A8CCFF",
+    idle_2="#74ACFF",
+    idle_3="#4485EB",
+    ok="#62EB9F",
+    ok_bg="#0A1E15",
+    ok_border="#3CB87A",
+    warn="#FFC15E",
+    warn_bg="#221809",
+    warn_border="#C98D32",
+    notice_bg="#18130B",
+    warn_tile_bg="#1A140B",
+    crit="#FF8C99",
+    crit_bg="#260B11",
+    crit_border="#DB5364",
+    crit_tile_bg="#1F0A0F",
+    secondary="#85C5FF",
+    secondary_bg="#0A1A29",
+    secondary_border="#4D8FCC",
+)
+
 _ROLE_NAMES = frozenset(f.name for f in fields(Palette))
 _active: Palette = DARK
+
+
+def is_high_contrast_theme(theme_name: str | None) -> bool:
+    """Return True if a GTK theme name requests high contrast."""
+    return bool(theme_name and theme_name.strip().startswith("HighContrast"))
+
+
+def choose_palette(
+    high_contrast: bool = False,
+    theme_name: str | None = None,
+) -> Palette:
+    """Select the dashboard palette from desktop high-contrast settings."""
+    if high_contrast or is_high_contrast_theme(theme_name):
+        return HIGH_CONTRAST
+    return DARK
 
 
 def active() -> Palette:
