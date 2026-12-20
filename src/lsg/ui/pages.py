@@ -13,6 +13,7 @@ from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.config import ConfigError, load_config, save_user_config
 from lsg.common.paths import user_config_file, user_css_file
+from lsg.protection.audit import REISUB_MASK, decode_sysrq_mask
 from lsg.recovery.tracker import read_boot_id
 from lsg.ui.charts import (
     ChartSeries,
@@ -1224,129 +1225,374 @@ class HardwarePage:
         self.cstate_bar.set_tooltip_text(f"Kernel states: {raw_str}\n/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
 
 
+_SYSRQ_FLAG_WORDS = {
+    "keyboard(r)": "take the keyboard back (R)",
+    "keyboard": "take the keyboard back (R)",
+    "sync(s)": "save disks (S)",
+    "sync": "save disks (S)",
+    "remount-ro(u)": "make disks read-only (U)",
+    "remount-ro": "make disks read-only (U)",
+    "signal(e/i)": "ask or force programs to quit (E, I)",
+    "signal": "ask or force programs to quit (E, I)",
+    "reboot(b/o)": "restart or power off (B, O)",
+    "reboot": "restart or power off (B, O)",
+    "all-enabled": "all emergency keys",
+    "disabled": "none (all disabled)",
+}
+
+
+def _format_sysrq_actions(sr: dict[str, Any]) -> str:
+    val = sr.get("value")
+    raw_flags = sr.get("flags")
+    flags = [str(f).strip() for f in raw_flags if str(f).strip()] if isinstance(raw_flags, list) else []
+    if not flags and isinstance(val, int) and not isinstance(val, bool):
+        flags = decode_sysrq_mask(val)
+    if not flags:
+        if val is None:
+            return "—"
+        return "None of the emergency restart actions"
+    words: list[str] = []
+    for flag in flags:
+        mapped = _SYSRQ_FLAG_WORDS.get(flag.lower()) or flag.replace("-", " ").replace("_", " ")
+        if mapped not in words:
+            words.append(mapped)
+    joined = ", ".join(words)
+    return f"{joined[0].upper()}{joined[1:]}" if joined else "—"
+
+
+def _format_seconds(val: Any) -> str | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return f"{int(val)} s" if float(val).is_integer() else f"{float(val):.1f} s"
+    return None
+
+
+def _service_sort_key(item: tuple[str, str]) -> tuple[int, str, str]:
+    name, state = item
+    is_problem = state.strip().lower() in ("failed", "error")
+    return (0 if is_problem else 1, name.lower(), name)
+
+
 class ProtectionPage:
-    """Kernel protection status and non-stretched wrapped local service pills."""
+    """Emergency key, disk write safety, and monitored service status."""
 
     def __init__(self) -> None:
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
-        self.root.append(make_section_label("Kernel & filesystem protection"))
-        top_grid = Columns((2, 1), 22)
+        top_grid = Columns((2, 1), 22, spacing=20)
 
-        # SysRq Card
-        c_sysrq = make_card(spacing=8)
-        h_sr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        t_sr = Gtk.Label(label="Magic SysRq guard")
-        t_sr.add_css_class("lsg-card-title")
-        t_sr.set_xalign(0.0)
-        t_sr.set_wrap(True)
-        t_sr.set_hexpand(True)
-        self.sr_pill = make_status_pill("—", "UNAVAILABLE")
-        h_sr.append(t_sr)
-        h_sr.append(self.sr_pill)
-        self.sr_val = TelemetryRow("Active Bitmask")
-        self.sr_src = TelemetryRow("Config Source", mono=True)
-        self.sr_flags = Gtk.Label(label="—")
-        self.sr_flags.add_css_class("lsg-mono-muted")
-        self.sr_flags.set_xalign(0.0)
-        self.sr_flags.set_wrap(True)
-        c_sysrq.append(h_sr)
-        c_sysrq.append(self.sr_val)
-        c_sysrq.append(self.sr_src)
-        c_sysrq.append(self.sr_flags)
-        top_grid.append(c_sysrq)
+        # Emergency keys (SysRq)
+        sec_sysrq = make_section("Emergency keys (SysRq)", spacing=10)
+        self.sr_pill = make_status_pill("", "OK")
+        sec_sysrq.header.append(self.sr_pill)
 
-        # Writeback & NTFS Card
-        c_fs = make_card(spacing=8)
-        h_fs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        t_fs = Gtk.Label(label="Dirty writeback & NTFS3 safety")
-        t_fs.add_css_class("lsg-card-title")
-        t_fs.set_xalign(0.0)
-        t_fs.set_wrap(True)
-        t_fs.set_hexpand(True)
-        self.ntfs_pill = make_status_pill("—", "UNAVAILABLE")
-        h_fs.append(t_fs)
-        h_fs.append(self.ntfs_pill)
-        self.wb_exp = TelemetryRow("Dirty Expire")
-        self.wb_fl = TelemetryRow("Flusher Wake")
-        self.ntfs_mode = TelemetryRow("/mnt/shared Mode")
-        self.ntfs_dirty = TelemetryRow("Kernel Dirty Log")
-        c_fs.append(h_fs)
-        c_fs.append(self.wb_exp)
-        c_fs.append(self.wb_fl)
-        c_fs.append(self.ntfs_mode)
-        c_fs.append(self.ntfs_dirty)
-        top_grid.append(c_fs)
+        self.sr_result_lbl = Gtk.Label(label="—")
+        self.sr_result_lbl.set_xalign(0.0)
+        self.sr_result_lbl.set_wrap(True)
+        self.sr_result_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        sec_sysrq.box.append(self.sr_result_lbl)
 
+        sr_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.sr_val = TelemetryRow("Current value")
+        self.sr_val.set_tooltip_text("/proc/sys/kernel/sysrq")
+        self.sr_val.add_css_class("lsg-row-sep")
+        self.sr_src = TelemetryRow("Set by", long=True)
+        self.sr_src.set_tooltip_text("sysctl.d configuration providing kernel.sysrq")
+        self.sr_src.add_css_class("lsg-row-sep")
+        self.sr_actions = TelemetryRow("Allowed actions", long=True, mono=False)
+        sr_rows.append(self.sr_val)
+        sr_rows.append(self.sr_src)
+        sr_rows.append(self.sr_actions)
+        sec_sysrq.box.append(sr_rows)
+
+        self.sr_fix_lbl = Gtk.Label(label="")
+        self.sr_fix_lbl.add_css_class("lsg-muted")
+        self.sr_fix_lbl.set_xalign(0.0)
+        self.sr_fix_lbl.set_wrap(True)
+        self.sr_fix_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.sr_fix_lbl.set_visible(False)
+        sec_sysrq.box.append(self.sr_fix_lbl)
+
+        top_grid.append(sec_sysrq.box)
+
+        # Disk write safety
+        sec_fs = make_section("Disk write safety", spacing=10)
+        self.ntfs_pill = make_status_pill("", "OK")
+        sec_fs.header.append(self.ntfs_pill)
+
+        fs_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.wb_exp = TelemetryRow("Unsaved data is written after")
+        self.wb_exp.set_tooltip_text("/proc/sys/vm/dirty_expire_centisecs")
+        self.wb_exp.add_css_class("lsg-row-sep")
+        self.wb_fl = TelemetryRow("Checked every")
+        self.wb_fl.set_tooltip_text("/proc/sys/vm/dirty_writeback_centisecs")
+        self.wb_fl.add_css_class("lsg-row-sep")
+        self.ntfs_disk = TelemetryRow("Shared disk", mono=True)
+        self.ntfs_disk.set_tooltip_text("/proc/self/mountinfo")
+        self.ntfs_disk.add_css_class("lsg-row-sep")
+        self.ntfs_state = TelemetryRow("Shared disk state")
+        self.ntfs_state.set_tooltip_text("Mount access mode and kernel NTFS dirty-volume check")
+
+        fs_rows.append(self.wb_exp)
+        fs_rows.append(self.wb_fl)
+        fs_rows.append(self.ntfs_disk)
+        fs_rows.append(self.ntfs_state)
+        sec_fs.box.append(fs_rows)
+
+        self.ntfs_warn_lbl = Gtk.Label(label="")
+        self.ntfs_warn_lbl.set_xalign(0.0)
+        self.ntfs_warn_lbl.set_wrap(True)
+        self.ntfs_warn_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.ntfs_warn_lbl.set_visible(False)
+        sec_fs.box.append(self.ntfs_warn_lbl)
+
+        top_grid.append(sec_fs.box)
         self.root.append(top_grid)
 
-        # Services FlowBox (compact, non-stretched wrap layout)
-        self.root.append(make_section_label("Detected local services"))
-        svc_card = make_card(spacing=8)
-        self.svc_flow = Gtk.FlowBox()
-        self.svc_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.svc_flow.set_homogeneous(False)
-        self.svc_flow.set_column_spacing(8)
-        self.svc_flow.set_row_spacing(8)
-        self.svc_flow.set_min_children_per_line(1)
-        self.svc_flow.set_max_children_per_line(8)
-        self.svc_flow.set_halign(Gtk.Align.FILL)
-        svc_card.append(self.svc_flow)
-        self._svc_sig: tuple[tuple[str, str], ...] = ()
-        self.root.append(svc_card)
+        # Services
+        sec_svc = make_section("Services", count="", spacing=10)
+        assert sec_svc.count is not None
+        self.svc_count = sec_svc.count
+        self.svc_count.set_visible(False)
+        self.svc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sec_svc.box.append(self.svc_box)
+        self._svc_sig: Any = None
+        self._svc_widgets: dict[str, tuple[Gtk.Box, Gtk.Label, Gtk.Box, Gtk.Label]] = {}
+        self.root.append(sec_svc.box)
 
-    def update(self, data: dict[str, Any]) -> None:
-        audit = data["audit"]
-        readings = data["readings"]
-        sr = audit.get("sysrq", {})
-        wb = audit.get("writeback", {})
-        ntfs = audit.get("ntfs_shared", {})
+    def _update_sysrq(self, sr: dict[str, Any]) -> None:
+        val = sr.get("value")
+        target = sr.get("target", REISUB_MASK)
+        if "target_met" in sr:
+            target_met = bool(sr["target_met"])
+        elif "reisub_ready" in sr:
+            target_met = bool(sr["reisub_ready"])
+        elif isinstance(val, int) and not isinstance(val, bool):
+            target_met = val == 1 or (val & int(target)) == int(target) if int(target) not in (0, 1) else val == int(target)
+        else:
+            target_met = False
 
-        sr_text, sr_st = sysrq_status(sr)
-        update_status_pill(self.sr_pill, sr_text, sr_st)
-        self.sr_val.update(str(sr.get("value", "—")), sr_st)
-        self.sr_src.update(str(sr.get("persistent_source", "kernel default")), sr_st)
-        self.sr_flags.set_text(f"Enabled flags: {', '.join(sr.get('flags', [])) or 'none'}")
+        reisub_ready = bool(sr.get("reisub_ready", False))
+        if val is None:
+            if "error" in sr:
+                update_status_pill(self.sr_pill, "Unavailable", "WARN")
+                self.sr_result_lbl.set_text("Emergency key status could not be read")
+                self.sr_result_lbl.remove_css_class("lsg-muted")
+                self.sr_val.update("—", "WARN")
+                self.sr_val.set_tooltip_text(str(sr.get("error") or "/proc/sys/kernel/sysrq"))
+            else:
+                update_status_pill(self.sr_pill, "", "OK")
+                self.sr_result_lbl.set_text("Emergency key status is not available yet")
+                self.sr_result_lbl.add_css_class("lsg-muted")
+                self.sr_val.update("—", "UNAVAILABLE")
+                self.sr_val.set_tooltip_text("/proc/sys/kernel/sysrq")
+            self.sr_src.update("—", "UNAVAILABLE")
+            self.sr_actions.update("—", "UNAVAILABLE")
+            self.sr_fix_lbl.set_visible(False)
+            return
 
-        self.wb_exp.update(f"{wb.get('dirty_expire_sec', '?')}s", "OK")
-        self.wb_fl.update(f"{wb.get('dirty_writeback_sec', '?')}s", "OK")
+        raw_src = sr.get("persistent_source")
+        src_text = str(raw_src).strip() if raw_src is not None else ""
+        if not src_text or src_text.lower() == "kernel default":
+            src_text = "Kernel default"
+
+        if target_met:
+            update_status_pill(self.sr_pill, "", "OK")
+            if reisub_ready or val == 1 or (isinstance(val, int) and (val & REISUB_MASK) == REISUB_MASK):
+                self.sr_result_lbl.set_text("Alt+PrtSc emergency keys are fully enabled")
+            elif val == 0:
+                self.sr_result_lbl.set_text(f"Alt+PrtSc emergency keys are disabled as configured (target {target})")
+            else:
+                self.sr_result_lbl.set_text(f"Alt+PrtSc emergency keys match the configured target ({target})")
+            self.sr_result_lbl.remove_css_class("lsg-muted")
+            self.sr_val.update(str(val), "OK")
+            self.sr_val.set_tooltip_text(f"/proc/sys/kernel/sysrq (target {target})")
+            self.sr_src.update(src_text, "OK")
+            self.sr_actions.update(_format_sysrq_actions(sr), "OK")
+            self.sr_fix_lbl.set_visible(False)
+            return
+
+        update_status_pill(self.sr_pill, "Target not met", "WARN")
+        if val == 0:
+            self.sr_result_lbl.set_text(f"Emergency keys are turned off: current value 0, wanted {target}")
+        else:
+            self.sr_result_lbl.set_text(f"Some emergency keys are turned off: current value {val}, wanted {target}")
+        self.sr_result_lbl.remove_css_class("lsg-muted")
+        self.sr_val.update(str(val), "WARN")
+        self.sr_val.set_tooltip_text(f"/proc/sys/kernel/sysrq (wanted {target})")
+        self.sr_src.update(src_text, "OK")
+        self.sr_actions.update(_format_sysrq_actions(sr), "OK")
+        self.sr_fix_lbl.set_text(
+            f"LSG never changes kernel settings. Set kernel.sysrq = {target} in sysctl.d, "
+            f"or change target_sysrq in {user_config_file()}."
+        )
+        self.sr_fix_lbl.set_visible(True)
+
+    def _update_writeback_and_disk(self, wb: dict[str, Any], ntfs: dict[str, Any]) -> None:
+        exp_txt = _format_seconds(wb.get("dirty_expire_sec"))
+        if exp_txt is not None:
+            self.wb_exp.update(exp_txt, "OK")
+        else:
+            self.wb_exp.update("—", "UNAVAILABLE")
+
+        fl_txt = _format_seconds(wb.get("dirty_writeback_sec"))
+        if fl_txt is not None:
+            self.wb_fl.update(fl_txt, "OK")
+        else:
+            self.wb_fl.update("—", "UNAVAILABLE")
+
+        if not ntfs:
+            update_status_pill(self.ntfs_pill, "", "OK")
+            self.ntfs_disk.update("—", "UNAVAILABLE")
+            self.ntfs_state.update("—", "UNAVAILABLE")
+            self.ntfs_warn_lbl.set_visible(False)
+            return
 
         if not ntfs.get("mounted"):
-            update_status_pill(self.ntfs_pill, "Unmounted", "UNAVAILABLE")
-            self.ntfs_mode.update("unmounted", "UNAVAILABLE")
-            self.ntfs_dirty.update("n/a", "UNAVAILABLE")
+            mp = str(ntfs.get("mountpoint") or "").strip()
+            update_status_pill(self.ntfs_pill, "", "OK")
+            self.ntfs_disk.update(mp or "—", "OK" if mp else "UNAVAILABLE")
+            self.ntfs_state.update("Not mounted", "UNAVAILABLE")
+            self.ntfs_warn_lbl.set_visible(False)
+            return
+
+        mp = str(ntfs.get("mountpoint") or "/mnt/shared")
+        fstype = str(ntfs.get("fstype") or "").strip()
+        disk_text = f"{mp} ({fstype})" if fstype and fstype != "?" else mp
+        self.ntfs_disk.update(disk_text, "OK")
+
+        mode = str(ntfs.get("mode") or "").strip()
+        dirty = bool(ntfs.get("dirty_warning", False))
+        if mode == "ro" and dirty:
+            update_status_pill(self.ntfs_pill, "Read-only", "CRIT")
+            self.ntfs_state.update("Read-only, dirty", "CRIT")
+            set_reading(
+                self.ntfs_warn_lbl,
+                "The shared disk is mounted read-only and marked dirty, so programs cannot save files to it. "
+                "Check the NTFS filesystem for errors before using it for writing.",
+                "CRIT",
+            )
+            self.ntfs_warn_lbl.set_visible(True)
+        elif mode == "ro":
+            update_status_pill(self.ntfs_pill, "Read-only", "CRIT")
+            self.ntfs_state.update("Read-only", "CRIT")
+            set_reading(
+                self.ntfs_warn_lbl,
+                "The shared disk is mounted read-only, so programs cannot save files to it.",
+                "CRIT",
+            )
+            self.ntfs_warn_lbl.set_visible(True)
+        elif dirty:
+            update_status_pill(self.ntfs_pill, "Dirty volume", "WARN")
+            self.ntfs_state.update("Read-write, dirty" if mode == "rw" else "Dirty", "WARN")
+            set_reading(
+                self.ntfs_warn_lbl,
+                "The kernel logged an NTFS dirty-volume warning, which usually means the disk was not unmounted cleanly. "
+                "Check the filesystem for errors.",
+                "WARN",
+            )
+            self.ntfs_warn_lbl.set_visible(True)
+        elif mode == "rw":
+            update_status_pill(self.ntfs_pill, "", "OK")
+            self.ntfs_state.update("Read-write, clean", "OK")
+            self.ntfs_warn_lbl.set_visible(False)
+        elif mode in ("", "?", "unknown"):
+            update_status_pill(self.ntfs_pill, "", "OK")
+            self.ntfs_state.update("—", "UNAVAILABLE")
+            self.ntfs_warn_lbl.set_visible(False)
         else:
-            mode = str(ntfs.get("mode", "?"))
-            dirty = bool(ntfs.get("dirty_warning", False))
-            pill_st = "CRIT" if (dirty or mode == "ro") else "OK"
-            update_status_pill(self.ntfs_pill, f"{ntfs.get('fstype', 'ntfs3')} · {mode}", pill_st)
-            self.ntfs_mode.update(mode, "CRIT" if mode == "ro" else "OK")
-            self.ntfs_dirty.update("dirty warning" if dirty else "clean", "WARN" if dirty else "OK")
+            update_status_pill(self.ntfs_pill, "", "OK")
+            self.ntfs_state.update(mode, "OK")
+            self.ntfs_warn_lbl.set_visible(False)
 
-        svcs = (readings.get("services.summary") or {}).get("value") or {}
-        sig = tuple(sorted((str(k), str(v)) for k, v in svcs.items()))
+    def _update_services(self, readings: dict[str, Any], daemon_up: bool) -> None:
+        svc_reading = readings.get("services.summary")
+        svcs = svc_reading.get("value") if isinstance(svc_reading, dict) and isinstance(svc_reading.get("value"), dict) else {}
+
+        if not svcs:
+            self.svc_count.set_text("")
+            self.svc_count.set_visible(False)
+            if isinstance(svc_reading, dict) and svc_reading.get("status") == "ERROR":
+                reason = str(svc_reading.get("reason") or "").strip()
+                msg = f"No services reported yet ({reason})." if reason else "No services reported yet. Could not query systemd."
+            elif not daemon_up:
+                msg = "No services reported yet. The background service is not running."
+            else:
+                msg = "No services reported yet"
+            empty_sig = ("empty", msg)
+            if self._svc_sig != empty_sig:
+                clear_box(self.svc_box)
+                self._svc_widgets.clear()
+                lbl = Gtk.Label(label=msg)
+                lbl.add_css_class("lsg-muted")
+                lbl.set_xalign(0.0)
+                lbl.set_wrap(True)
+                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                self.svc_box.append(lbl)
+                self._svc_sig = empty_sig
+            return
+
+        ordered = sorted(((str(k), str(v)) for k, v in svcs.items()), key=_service_sort_key)
+        sig = tuple(name for name, _ in ordered)
         if sig != self._svc_sig:
-            self._svc_sig = sig
-            while (child := self.svc_flow.get_first_child()) is not None:
-                self.svc_flow.remove(child)
-            for name, state in sig:
-                pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
-                pill.add_css_class("lsg-service-pill")
-                pill.set_halign(Gtk.Align.START)
-                pill.set_hexpand(False)
+            clear_box(self.svc_box)
+            self._svc_widgets.clear()
+            grid = Columns((3, 2, 1), 18, spacing=16)
+            for name, _ in ordered:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row.add_css_class("lsg-row-sep")
+                row.set_tooltip_text(name)
 
-                st = "OK" if state == "active" else "UNAVAILABLE"
-                pill.append(make_dot(st))
-                n_lbl = Gtk.Label(label=name)
-                n_lbl.add_css_class("lsg-mono")
-                n_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-                n_lbl.set_max_width_chars(36)
-                n_lbl.set_tooltip_text(name)
-                s_lbl = Gtk.Label(label=state)
-                s_lbl.add_css_class("lsg-mono-muted")
-                pill.append(n_lbl)
-                pill.append(s_lbl)
-                self.svc_flow.append(pill)
+                name_lbl = Gtk.Label(label=name)
+                name_lbl.set_xalign(0.0)
+                name_lbl.set_hexpand(True)
+                name_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                name_lbl.set_tooltip_text(name)
+
+                state_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                state_box.set_valign(Gtk.Align.CENTER)
+                dot = make_dot("UNAVAILABLE")
+                dot.set_visible(False)
+                state_lbl = Gtk.Label(label="")
+                state_lbl.set_xalign(1.0)
+                state_box.append(dot)
+                state_box.append(state_lbl)
+
+                row.append(name_lbl)
+                row.append(state_box)
+                grid.append(row)
+                self._svc_widgets[name] = (row, name_lbl, dot, state_lbl)
+            self.svc_box.append(grid)
+            self._svc_sig = sig
+
+        self.svc_count.set_text("1 service" if len(ordered) == 1 else f"{len(ordered)} services")
+        self.svc_count.set_visible(True)
+        for name, raw_state in ordered:
+            _, name_lbl, dot, state_lbl = self._svc_widgets[name]
+            state_text = str(raw_state or "unknown").strip() or "unknown"
+            low = state_text.lower()
+            name_lbl.remove_css_class("lsg-muted")
+            state_lbl.remove_css_class("lsg-muted")
+            state_lbl.remove_css_class("lsg-status-crit")
+            if low in ("failed", "error"):
+                state_lbl.set_text(state_text)
+                state_lbl.add_css_class("lsg-status-crit")
+                update_dot(dot, "CRIT")
+                dot.set_visible(True)
+            elif low == "active":
+                state_lbl.set_text(state_text)
+                dot.set_visible(False)
+            else:
+                name_lbl.add_css_class("lsg-muted")
+                state_lbl.set_text(state_text)
+                state_lbl.add_css_class("lsg-muted")
+                dot.set_visible(False)
+
+    def update(self, data: dict[str, Any]) -> None:
+        audit = data.get("audit") or {}
+        readings = data.get("readings") or {}
+        self._update_sysrq(audit.get("sysrq") or {})
+        self._update_writeback_and_disk(audit.get("writeback") or {}, audit.get("ntfs_shared") or {})
+        self._update_services(readings, daemon_up=data.get("daemon_up") is not False)
 
 
 class WorkloadsPage:

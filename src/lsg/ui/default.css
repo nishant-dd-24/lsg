@@ -299,13 +299,6 @@ button.lsg-nav-btn.active {
     border-color: @lsg_crit_border;
 }
 
-.lsg-service-pill {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 6px;
-    padding: 4px 11px;
-}
-
 .lsg-badge {
     background-color: @lsg_raised;
     color: @lsg_text_muted;

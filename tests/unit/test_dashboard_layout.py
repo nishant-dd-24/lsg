@@ -1667,3 +1667,206 @@ assert 'Kernel states:' in (hw.cstate_summary_lbl.get_tooltip_text() or '')
 
 assert hw.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
 """)
+
+
+def test_protection_page_sysrq_writeback_disk_and_services():
+    css = resources.files("lsg.ui").joinpath("default.css").read_text()
+    assert ".lsg-service-pill" not in css
+
+    run_gtk("""
+from lsg.ui.pages import ProtectionPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_pills(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-pill') and w.get_visible()]
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+pr = ProtectionPage()
+
+# No cards or service pills anywhere on Protection
+assert not any(
+    w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated') or w.has_css_class('lsg-service-pill')
+    for w in walk(pr.root)
+)
+init_texts = visible_texts(pr.root)
+assert 'Kernel & filesystem protection' not in init_texts
+assert 'Emergency keys (SysRq)' in init_texts
+assert 'Disk write safety' in init_texts
+assert 'Services' in init_texts
+
+# 1. Target met, healthy writeback & shared disk, normal & inactive services
+pr.update({
+    'daemon_up': True,
+    'audit': {
+        'sysrq': {
+            'value': 244,
+            'target': 244,
+            'target_met': True,
+            'reisub_ready': True,
+            'flags': ['keyboard(R)', 'sync(S)', 'remount-ro(U)', 'signal(E/I)', 'reboot(B/O)'],
+            'persistent_source': '/etc/sysctl.d/99-lsg-sysrq.conf (kernel.sysrq = 244)',
+        },
+        'writeback': {'dirty_expire_sec': 15.0, 'dirty_writeback_sec': 5.0},
+        'ntfs_shared': {'mountpoint': '/mnt/shared', 'mounted': True, 'fstype': 'ntfs3', 'mode': 'rw', 'dirty_warning': False},
+    },
+    'readings': {
+        'services.summary': {
+            'status': 'OK',
+            'value': {'ollama': 'inactive', 'docker': 'active', 'apache2': 'active'},
+        },
+    },
+})
+
+assert visible_pills(pr.root) == []
+assert pr.sr_result_lbl.get_text() == 'Alt+PrtSc emergency keys are fully enabled'
+assert pr.sr_val.val_lbl.get_text() == '244' and not pr.sr_val.dot.get_visible()
+assert pr.sr_src.val_lbl.get_text() == '/etc/sysctl.d/99-lsg-sysrq.conf (kernel.sysrq = 244)'
+assert pr.sr_src.val_lbl.has_css_class('lsg-mono') and not pr.sr_src.dot.get_visible()
+actions_txt = pr.sr_actions.val_lbl.get_text()
+assert 'Take the keyboard back (R)' in actions_txt and 'save disks (S)' in actions_txt and 'restart or power off (B, O)' in actions_txt
+assert not pr.sr_actions.val_lbl.has_css_class('lsg-mono')
+assert not pr.sr_fix_lbl.get_visible()
+
+assert pr.wb_exp.val_lbl.get_text() == '15 s' and not pr.wb_exp.dot.get_visible()
+assert pr.wb_fl.val_lbl.get_text() == '5 s' and not pr.wb_fl.dot.get_visible()
+assert pr.ntfs_disk.val_lbl.get_text() == '/mnt/shared (ntfs3)' and not pr.ntfs_disk.dot.get_visible()
+assert pr.ntfs_state.val_lbl.get_text() == 'Read-write, clean' and not pr.ntfs_state.dot.get_visible()
+assert not pr.ntfs_warn_lbl.get_visible()
+
+assert pr.svc_count.get_visible() and pr.svc_count.get_text() == '3 services'
+assert list(pr._svc_widgets) == ['apache2', 'docker', 'ollama']
+_, ap_name, ap_dot, ap_st = pr._svc_widgets['apache2']
+assert ap_st.get_text() == 'active' and not ap_dot.get_visible()
+assert not ap_name.has_css_class('lsg-muted') and not ap_st.has_css_class('lsg-muted')
+assert not ap_st.has_css_class('lsg-status-ok') and not ap_st.has_css_class('lsg-pill')
+_, ol_name, ol_dot, ol_st = pr._svc_widgets['ollama']
+assert ol_st.get_text() == 'inactive' and not ol_dot.get_visible()
+assert ol_name.has_css_class('lsg-muted') and ol_st.has_css_class('lsg-muted')
+
+# In-place update when order does not change
+row_docker_before = pr._svc_widgets['docker'][0]
+pr.update({
+    'daemon_up': True,
+    'audit': {
+        'sysrq': {'value': 176, 'target': 176, 'target_met': True, 'reisub_ready': False, 'flags': [], 'persistent_source': 'kernel default'},
+        'writeback': {'dirty_expire_sec': 30, 'dirty_writeback_sec': 5},
+        'ntfs_shared': {'mountpoint': '/mnt/shared', 'mounted': False},
+    },
+    'readings': {
+        'services.summary': {
+            'status': 'OK',
+            'value': {'ollama': 'inactive', 'docker': 'inactive', 'apache2': 'active'},
+        },
+    },
+})
+assert pr._svc_widgets['docker'][0] is row_docker_before
+assert pr._svc_widgets['docker'][3].get_text() == 'inactive'
+assert pr.sr_result_lbl.get_text() == 'Alt+PrtSc emergency keys match the configured target (176)'
+assert not pr.sr_pill.get_visible() and not pr.sr_fix_lbl.get_visible()
+assert pr.sr_src.val_lbl.get_text() == 'Kernel default'
+assert 'Save disks (S)' in pr.sr_actions.val_lbl.get_text()
+assert pr.ntfs_disk.val_lbl.get_text() == '/mnt/shared'
+assert pr.ntfs_state.val_lbl.get_text() == 'Not mounted' and pr.ntfs_state.val_lbl.has_css_class('lsg-status-unavailable')
+
+# 2. Target not met, unknown writeback values, dirty/read-only NTFS, failed service sorted first
+long_svc = 'systemd-networkd-wait-online@' + 'a' * 40 + '.service'
+pr.update({
+    'daemon_up': True,
+    'audit': {
+        'sysrq': {
+            'value': 176,
+            'target': 244,
+            'target_met': False,
+            'reisub_ready': False,
+            'flags': ['sync(S)', 'remount-ro(U)', 'reboot(B/O)'],
+            'persistent_source': 'kernel default',
+        },
+        'writeback': {'dirty_expire_sec': None, 'dirty_writeback_sec': '?'},
+        'ntfs_shared': {
+            'mountpoint': '/mnt/shared/' + 'long/' * 20,
+            'mounted': True,
+            'fstype': 'ntfs3',
+            'mode': 'rw',
+            'dirty_warning': True,
+        },
+    },
+    'readings': {
+        'services.summary': {
+            'status': 'OK',
+            'value': {'docker': 'active', 'nginx': 'failed', 'ollama': 'inactive', long_svc: 'active'},
+        },
+    },
+})
+
+assert pr.sr_pill.get_visible() and pr.sr_pill.has_css_class('lsg-pill-warn')
+assert pr.sr_result_lbl.get_text() == 'Some emergency keys are turned off: current value 176, wanted 244'
+assert pr.sr_val.val_lbl.get_text() == '176' and pr.sr_val.dot.get_visible() and pr.sr_val.dot.has_css_class('lsg-dot-warn')
+assert pr.sr_val.val_lbl.has_css_class('lsg-status-warn')
+assert pr.sr_fix_lbl.get_visible() and 'kernel.sysrq = 244' in pr.sr_fix_lbl.get_text() and 'sysctl.d' in pr.sr_fix_lbl.get_text()
+
+assert pr.wb_exp.val_lbl.get_text() == '—' and pr.wb_exp.val_lbl.has_css_class('lsg-status-unavailable') and not pr.wb_exp.dot.get_visible()
+assert pr.wb_fl.val_lbl.get_text() == '—' and pr.wb_fl.val_lbl.has_css_class('lsg-status-unavailable') and not pr.wb_fl.dot.get_visible()
+
+assert pr.ntfs_pill.get_visible() and pr.ntfs_pill.has_css_class('lsg-pill-warn')
+assert pr.ntfs_state.dot.get_visible() and pr.ntfs_state.dot.has_css_class('lsg-dot-warn')
+assert pr.ntfs_warn_lbl.get_visible() and pr.ntfs_warn_lbl.has_css_class('lsg-status-warn')
+assert 'dirty' in pr.ntfs_warn_lbl.get_text().lower()
+
+assert list(pr._svc_widgets) == ['nginx', 'docker', 'ollama', long_svc]
+ng_row, ng_name, ng_dot, ng_st = pr._svc_widgets['nginx']
+assert ng_st.get_text() == 'failed' and ng_st.has_css_class('lsg-status-crit')
+assert ng_dot.get_visible() and ng_dot.has_css_class('lsg-dot-crit')
+assert not ng_name.has_css_class('lsg-muted')
+assert pr._svc_widgets[long_svc][1].get_tooltip_text() == long_svc
+assert pr.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
+
+# Transitioning docker -> failed reorders problems first
+pr.update({
+    'daemon_up': True,
+    'audit': {'sysrq': {'value': 244, 'target': 244, 'target_met': True, 'reisub_ready': True}, 'writeback': {}, 'ntfs_shared': {}},
+    'readings': {'services.summary': {'status': 'OK', 'value': {'docker': 'failed', 'nginx': 'active', 'ollama': 'inactive'}}},
+})
+assert list(pr._svc_widgets) == ['docker', 'nginx', 'ollama']
+assert pr._svc_widgets['docker'][3].get_text() == 'failed' and pr._svc_widgets['docker'][2].get_visible()
+
+# Read-only NTFS -> CRIT
+pr.update({
+    'daemon_up': True,
+    'audit': {
+        'sysrq': {'value': 0, 'target': 244, 'target_met': False, 'flags': ['disabled']},
+        'writeback': {},
+        'ntfs_shared': {'mountpoint': '/mnt/shared', 'mounted': True, 'fstype': 'ntfs3', 'mode': 'ro', 'dirty_warning': False},
+    },
+    'readings': {'services.summary': {'status': 'OK', 'value': {'docker': 'active'}}},
+})
+assert pr.sr_actions.val_lbl.get_text() == 'None (all disabled)'
+assert pr.ntfs_pill.get_visible() and pr.ntfs_pill.has_css_class('lsg-pill-crit')
+assert pr.ntfs_state.val_lbl.get_text() == 'Read-only' and pr.ntfs_state.dot.has_css_class('lsg-dot-crit')
+assert pr.ntfs_warn_lbl.get_visible() and pr.ntfs_warn_lbl.has_css_class('lsg-status-crit')
+assert 'read-only' in pr.ntfs_warn_lbl.get_text().lower()
+
+# 3. Empty service list (online, offline, and error)
+pr.update({'daemon_up': True, 'audit': {}, 'readings': {'services.summary': {'status': 'OK', 'value': {}}}})
+assert not pr.svc_count.get_visible()
+assert visible_texts(pr.svc_box) == ['No services reported yet']
+assert visible_pills(pr.root) == []
+
+pr.update({'daemon_up': False, 'audit': {}, 'readings': {}})
+assert not pr.svc_count.get_visible()
+offline_svc = visible_texts(pr.svc_box)[0]
+assert 'No services reported yet' in offline_svc and 'not running' in offline_svc
+assert visible_pills(pr.root) == []
+
+pr.update({'daemon_up': True, 'audit': {'sysrq': {'value': None, 'error': 'denied'}}, 'readings': {'services.summary': {'status': 'ERROR', 'value': {}, 'reason': 'systemctl failed'}}})
+assert 'systemctl failed' in visible_texts(pr.svc_box)[0]
+assert pr.sr_pill.get_visible() and pr.sr_pill.has_css_class('lsg-pill-warn')
+""")
+
