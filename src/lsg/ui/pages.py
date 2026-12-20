@@ -8,7 +8,8 @@ from typing import Any, Callable
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk, Pango
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.config import ConfigError, load_config, save_user_config
 from lsg.common.paths import user_config_file, user_css_file
@@ -23,6 +24,7 @@ from lsg.ui.charts import (
     MultiSeriesChart,
     SparklineChart,
 )
+from lsg.ui.layouts import Columns, WrapRow
 from lsg.ui.widgets import (
     AnimatedNumberLabel,
     LegendItem,
@@ -171,6 +173,33 @@ def sysrq_status(sr: dict[str, Any]) -> tuple[str, str]:
     return f"SysRq {sr.get('value')} (target met)", "OK"
 
 
+def overview_alert(readings: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, str] | None:
+    """Headline and severity naming what is past its limit, or None when nothing is."""
+    thr = cfg["thresholds"]
+    found: list[tuple[str, str]] = []
+    for name, key, section, warn, crit in (
+        ("CPU", "cpu.temp_c", "cpu", "warn_temp_c", "crit_temp_c"),
+        ("GPU", "gpu.temp_c", "gpu", "warn_temp_c", "crit_temp_c"),
+        ("VRAM", "gpu.vram_pct", "gpu", "warn_vram_pct", "crit_vram_pct"),
+        ("RAM", "memory.used_pct", "memory", "warn_used_pct", "crit_used_pct"),
+    ):
+        found.append((name, metric_status(reading_num(readings, key), "OK", thr[section][warn], thr[section][crit])))
+    for key, reading in sorted(readings.items()):
+        fs = reading.get("value")
+        if not key.startswith("fs.") or not isinstance(fs, dict) or not fs.get("mounted", False):
+            continue
+        used = float(fs.get("used_pct", 0.0) or 0.0)
+        st = metric_status(used, "OK", thr["filesystem"]["warn_used_pct"], thr["filesystem"]["crit_used_pct"])
+        found.append((f"disk {fs.get('mountpoint', key)}", "CRIT" if fs.get("mode") == "ro" else st))
+
+    for status, word in (("CRIT", "critical"), ("WARN", "high")):
+        names = [name for name, st in found if st == status]
+        if names:
+            text = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+            return f"{text[0].upper()}{text[1:]} {word}", status
+    return None
+
+
 class OverviewPage:
     """Overview page with hero banner, 3 sparkline KPI cards, and full-width history chart."""
 
@@ -181,19 +210,23 @@ class OverviewPage:
 
         # Hero status banner
         hero = make_card(elevated=True, spacing=6)
-        hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hero_top = WrapRow(10)
+        hero_status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.hero_dot = make_dot("UNAVAILABLE")
         self.hero_title = Gtk.Label(label="Connecting to LSG daemon...")
         self.hero_title.add_css_class("lsg-title")
         self.hero_title.set_xalign(0.0)
         self.hero_title.set_hexpand(True)
+        self.hero_title.set_wrap(True)
+        self.hero_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
         self.pill_mode = make_status_pill("OFFLINE", "UNAVAILABLE")
         self.pill_sysrq = make_status_pill("SysRq —", "UNAVAILABLE")
         self.pill_gpu = make_status_pill("dGPU —", "UNAVAILABLE")
 
-        hero_top.append(self.hero_dot)
-        hero_top.append(self.hero_title)
+        hero_status.append(self.hero_dot)
+        hero_status.append(self.hero_title)
+        hero_top.append(hero_status)
         hero_top.append(self.pill_mode)
         hero_top.append(self.pill_sysrq)
         hero_top.append(self.pill_gpu)
@@ -208,8 +241,7 @@ class OverviewPage:
         self.root.append(hero)
 
         # 3-Column Primary Cards
-        grid = Gtk.Grid(column_spacing=14, row_spacing=14)
-        grid.set_column_homogeneous(True)
+        grid = Columns((3, 1), 17)
 
         cpu_t = cfg["thresholds"]["cpu"]
         gpu_t = cfg["thresholds"]["gpu"]
@@ -229,16 +261,16 @@ class OverviewPage:
             "Memory & Storage",
             SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=mem_t["warn_used_pct"], crit_threshold=mem_t["crit_used_pct"], height=78),
         )
-        grid.attach(self.cpu_card, 0, 0, 1, 1)
-        grid.attach(self.gpu_card, 1, 0, 1, 1)
-        grid.attach(self.mem_card, 2, 0, 1, 1)
+        grid.append(self.cpu_card)
+        grid.append(self.gpu_card)
+        grid.append(self.mem_card)
         self.root.append(grid)
 
         # Full-Width Combined History Card (expands to fill 1080p nicely)
         hist_card = make_card(elevated=False, spacing=10)
         hist_card.set_vexpand(True)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr = WrapRow(8)
         htitle = make_section_label("Thermal & Utilization History (Last 60 Samples)")
         htitle.set_hexpand(True)
         htitle.set_valign(Gtk.Align.CENTER)
@@ -247,7 +279,7 @@ class OverviewPage:
         self.leg_cpu_t = LegendItem("CPU", "lsg-dot-crimson")
         self.leg_gpu_t = LegendItem("GPU", "lsg-dot-warn")
         self.leg_cpu_u = LegendItem("Load%", "lsg-dot-ok")
-        self.leg_ram_u = LegendItem("RAM%", "lsg-dot-suspended")
+        self.leg_ram_u = LegendItem("RAM%", "lsg-dot-steel")
         for leg in (self.leg_cpu_t, self.leg_gpu_t, self.leg_cpu_u, self.leg_ram_u):
             hdr.append(leg)
         hist_card.append(hdr)
@@ -272,7 +304,7 @@ class OverviewPage:
         top.append(tl)
         top.append(pill)
 
-        val_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        val_row = WrapRow(8)
         val = AnimatedNumberLabel("—")
         val.add_css_class("lsg-big")
         val.set_xalign(0.0)
@@ -291,7 +323,7 @@ class OverviewPage:
         detail = Gtk.Label(label="—")
         detail.add_css_class("lsg-muted")
         detail.set_xalign(0.0)
-        detail.set_ellipsize(Pango.EllipsizeMode.END)
+        detail.set_wrap(True)
 
         card.append(top)
         card.append(val_row)
@@ -313,9 +345,10 @@ class OverviewPage:
             self.hero_title.set_text("Monitoring Paused")
             update_status_pill(self.pill_mode, "PAUSED", "WARN")
         elif daemon_up:
-            update_dot(self.hero_dot, "OK")
-            self.hero_title.set_text("System Guard Active")
-            update_status_pill(self.pill_mode, "LIVE", "OK")
+            title, status = overview_alert(readings, cfg) or ("System Guard Active", "OK")
+            update_dot(self.hero_dot, status)
+            self.hero_title.set_text(title)
+            update_status_pill(self.pill_mode, "LIVE", "OK" if status == "OK" else "SUSPENDED")
         else:
             update_dot(self.hero_dot, "WARN")
             self.hero_title.set_text("Daemon Offline (Cached Telemetry)")
@@ -415,12 +448,11 @@ class HardwarePage:
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
         # Top Charts
-        charts_grid = Gtk.Grid(column_spacing=14, row_spacing=14)
-        charts_grid.set_column_homogeneous(True)
+        charts_grid = Columns((2, 1), 24)
 
         # Card 1: CPU
         c_cpu = make_card(spacing=8)
-        h_cpu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        h_cpu = WrapRow(8)
         l_cpu = make_section_label("CPU Thermal & Utilization")
         l_cpu.set_hexpand(True)
         self.leg_cpu_t = LegendItem("Temp", "lsg-dot-crimson")
@@ -431,11 +463,11 @@ class HardwarePage:
         self.chart_cpu = MultiSeriesChart(height=155, unit="")
         c_cpu.append(h_cpu)
         c_cpu.append(self.chart_cpu)
-        charts_grid.attach(c_cpu, 0, 0, 1, 1)
+        charts_grid.append(c_cpu)
 
         # Card 2: GPU
         c_gpu = make_card(spacing=8)
-        h_gpu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        h_gpu = WrapRow(8)
         l_gpu = make_section_label("NVIDIA dGPU Telemetry")
         l_gpu.set_hexpand(True)
         self.leg_gpu_t = LegendItem("Temp", "lsg-dot-warn")
@@ -448,12 +480,12 @@ class HardwarePage:
         self.chart_gpu = MultiSeriesChart(height=155, unit="")
         c_gpu.append(h_gpu)
         c_gpu.append(self.chart_gpu)
-        charts_grid.attach(c_gpu, 1, 0, 1, 1)
+        charts_grid.append(c_gpu)
         self.root.append(charts_grid)
 
         # Card 3: Memory & Swap full-width chart
         c_mem = make_card(spacing=8)
-        h_mem = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        h_mem = WrapRow(8)
         l_mem = make_section_label("Memory & Swap Utilization")
         l_mem.set_hexpand(True)
         self.leg_mem_u = LegendItem("RAM", "lsg-dot-crimson")
@@ -518,7 +550,7 @@ class HardwarePage:
 
         # Matrix Card 3: C-State Residency (cpuidle)
         cstate_card = make_card(spacing=8)
-        cstate_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cstate_hdr = WrapRow(8)
         cstate_title = make_section_label("C-State Residency (cpuidle)")
         cstate_title.set_hexpand(True)
         cstate_title.set_valign(Gtk.Align.CENTER)
@@ -530,11 +562,12 @@ class HardwarePage:
         cstate_src = Gtk.Label(label="/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
         cstate_src.add_css_class("lsg-mono-muted")
         cstate_src.set_xalign(0.0)
+        cstate_src.set_ellipsize(Pango.EllipsizeMode.END)
         self.cstate_bar = _CStateResidencyBar()
         self.cstate_bar.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
         cstate_card.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
 
-        leg_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        leg_row = WrapRow(8)
         self.leg_c0 = LegendItem("C0 Active", "lsg-dot-crimson")
         self.leg_c1 = LegendItem("C1", "lsg-dot-warn")
         self.leg_c6 = LegendItem("C6", "lsg-dot-steel")
@@ -555,8 +588,7 @@ class HardwarePage:
         self.root.append(cstate_card)
 
         # Bottom 2-column grid: Sensors & Filesystems
-        bottom = Gtk.Grid(column_spacing=14, row_spacing=14)
-        bottom.set_column_homogeneous(True)
+        bottom = Columns((2, 1), 21)
 
         sensor_card = make_card(spacing=8)
         sensor_card.append(make_section_label("Live Hardware Sensors"))
@@ -582,14 +614,14 @@ class HardwarePage:
             row = TelemetryRow(lbl)
             self.sensor_rows[key] = row
             sensor_card.append(row)
-        bottom.attach(sensor_card, 0, 0, 1, 1)
+        bottom.append(sensor_card)
 
         fs_card = make_card(spacing=10)
         fs_card.append(make_section_label("Filesystem Capacity"))
         self.fs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         fs_card.append(self.fs_box)
         self._fs_widgets: dict[str, tuple[Gtk.Label, Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = {}
-        bottom.attach(fs_card, 1, 0, 1, 1)
+        bottom.append(fs_card)
 
         self.root.append(bottom)
 
@@ -670,6 +702,7 @@ class HardwarePage:
                 mp_lbl = Gtk.Label(label=k)
                 mp_lbl.add_css_class("lsg-mono")
                 mp_lbl.set_xalign(0.0)
+                mp_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
                 mp_lbl.set_hexpand(True)
                 mode_pill = make_status_pill("—", "UNAVAILABLE")
                 top.append(mp_lbl)
@@ -679,6 +712,7 @@ class HardwarePage:
                 sub = Gtk.Label(label="—")
                 sub.add_css_class("lsg-muted")
                 sub.set_xalign(0.0)
+                sub.set_wrap(True)
 
                 block.append(top)
                 block.append(bar)
@@ -691,7 +725,9 @@ class HardwarePage:
         for k in fs_keys:
             v = readings[k]["value"]
             mp_lbl, mode_pill, bar, sub = self._fs_widgets[k]
-            mp_lbl.set_text(f"{v.get('mountpoint', k)}  ({v.get('fstype', '?')})")
+            mp_text = f"{v.get('mountpoint', k)}  ({v.get('fstype', '?')})"
+            mp_lbl.set_text(mp_text)
+            mp_lbl.set_tooltip_text(mp_text)
             mounted = bool(v.get("mounted", False))
             if not mounted:
                 update_status_pill(mode_pill, "unmounted", "UNAVAILABLE")
@@ -726,6 +762,7 @@ class HardwarePage:
                 lbl = Gtk.Label(label=msg)
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
+                lbl.set_wrap(True)
                 self.cores_box.append(lbl)
                 self._cores_sig = empty_sig
             update_status_pill(self.cores_pill, "Awaiting Tier 2" if deep_missing else "0 cores", "UNAVAILABLE")
@@ -740,8 +777,7 @@ class HardwarePage:
             for group_name, group_cores in _group_cores_by_kind(cores):
                 grp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
                 grp_box.append(make_section_label(f"{group_name} ({len(group_cores)})"))
-                grid = Gtk.Grid(column_spacing=8, row_spacing=8)
-                grid.set_column_homogeneous(True)
+                grid = Columns((4, 2, 1), 11, spacing=8)
                 for idx, core in enumerate(group_cores):
                     kind = str(core.get("kind", "unknown")).upper()
                     lbl_text = str(core.get("label") or f"Core {core.get('core_id', idx)}")
@@ -768,7 +804,7 @@ class HardwarePage:
 
                     tile.append(top)
                     tile.append(bar)
-                    grid.attach(tile, idx % 4, idx // 4, 1, 1)
+                    grid.append(tile)
                     self._core_widgets[(core.get("core_id"), lbl_text)] = (tile, pill, bar)
                 grp_box.append(grid)
                 self._core_group_boxes[group_name] = grp_box
@@ -811,6 +847,7 @@ class HardwarePage:
                 lbl = Gtk.Label(label=msg)
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
+                lbl.set_wrap(True)
                 self.cpus_box.append(lbl)
                 self._cpus_sig = empty_sig
             update_status_pill(self.cpus_pill, "Awaiting Tier 2" if deep_missing else "0 CPUs", "UNAVAILABLE")
@@ -820,9 +857,8 @@ class HardwarePage:
         if sig != self._cpus_sig:
             clear_box(self.cpus_box)
             self._cpu_widgets.clear()
-            grid = Gtk.Grid(column_spacing=8, row_spacing=8)
-            grid.set_column_homogeneous(True)
-            for idx, cpu in enumerate(cpus):
+            grid = Columns((4, 2, 1), 11, spacing=8)
+            for cpu in cpus:
                 cpu_id = int(cpu["cpu_id"])
                 kind = str(cpu.get("kind", "unknown")).upper()
                 cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -860,7 +896,7 @@ class HardwarePage:
 
                 cell.append(top)
                 cell.append(bot)
-                grid.attach(cell, idx % 4, idx // 4, 1, 1)
+                grid.append(cell)
                 self._cpu_widgets[cpu_id] = (cell, freq_lbl, bar, pct_lbl)
             self.cpus_box.append(grid)
             self._cpus_sig = sig
@@ -911,8 +947,7 @@ class ProtectionPage:
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
         self.root.append(make_section_label("Kernel & Filesystem Protection"))
-        top_grid = Gtk.Grid(column_spacing=14, row_spacing=14)
-        top_grid.set_column_homogeneous(True)
+        top_grid = Columns((2, 1), 22)
 
         # SysRq Card
         c_sysrq = make_card(spacing=8)
@@ -920,6 +955,7 @@ class ProtectionPage:
         t_sr = Gtk.Label(label="Magic SysRq Guard")
         t_sr.add_css_class("lsg-card-title")
         t_sr.set_xalign(0.0)
+        t_sr.set_wrap(True)
         t_sr.set_hexpand(True)
         self.sr_pill = make_status_pill("—", "UNAVAILABLE")
         h_sr.append(t_sr)
@@ -934,7 +970,7 @@ class ProtectionPage:
         c_sysrq.append(self.sr_val)
         c_sysrq.append(self.sr_src)
         c_sysrq.append(self.sr_flags)
-        top_grid.attach(c_sysrq, 0, 0, 1, 1)
+        top_grid.append(c_sysrq)
 
         # Writeback & NTFS Card
         c_fs = make_card(spacing=8)
@@ -942,6 +978,7 @@ class ProtectionPage:
         t_fs = Gtk.Label(label="Dirty Writeback & NTFS3 Safety")
         t_fs.add_css_class("lsg-card-title")
         t_fs.set_xalign(0.0)
+        t_fs.set_wrap(True)
         t_fs.set_hexpand(True)
         self.ntfs_pill = make_status_pill("—", "UNAVAILABLE")
         h_fs.append(t_fs)
@@ -955,7 +992,7 @@ class ProtectionPage:
         c_fs.append(self.wb_fl)
         c_fs.append(self.ntfs_mode)
         c_fs.append(self.ntfs_dirty)
-        top_grid.attach(c_fs, 1, 0, 1, 1)
+        top_grid.append(c_fs)
 
         self.root.append(top_grid)
 
@@ -1018,6 +1055,9 @@ class ProtectionPage:
                 pill.append(make_dot(st))
                 n_lbl = Gtk.Label(label=name)
                 n_lbl.add_css_class("lsg-mono")
+                n_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                n_lbl.set_max_width_chars(36)
+                n_lbl.set_tooltip_text(name)
                 s_lbl = Gtk.Label(label=state)
                 s_lbl.add_css_class("lsg-mono-muted")
                 pill.append(n_lbl)
@@ -1028,12 +1068,39 @@ class ProtectionPage:
 class WorkloadsPage:
     """Ollama LLM models, GPU process table with VRAM bars, Docker containers, and VMs."""
 
-    def __init__(self, run_action: Callable[[Callable[[], tuple[bool, str]], str], None], on_unload: Callable[[str], tuple[bool, str]], on_signal: Callable[[int, bool], tuple[bool, str]]) -> None:
+    def __init__(self, run_action: Callable[[Callable[[], tuple[bool, str]], str], None], on_unload: Callable[[str], tuple[bool, str]], on_signal: Callable[[int, bool], tuple[bool, str]], on_open_settings: Callable[[], None] | None = None, confirm_kill: Callable[[int, str, Callable[[], None]], None] | None = None) -> None:
         self._run_action = run_action
         self._on_unload = on_unload
         self._on_signal = on_signal
+        self._confirm_kill = confirm_kill or self._ask_before_kill
+        self._proc_names: dict[int, str] = {}
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        # Shown only while the config forbids some action on this page
+        self.notice = make_card(elevated=True, spacing=6)
+        notice_row = WrapRow(10)
+        notice_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        notice_txt.set_hexpand(True)
+        self.notice_title = Gtk.Label(label="")
+        self.notice_title.add_css_class("lsg-card-title")
+        self.notice_why = Gtk.Label(label="")
+        self.notice_why.add_css_class("lsg-muted")
+        for lbl in (self.notice_title, self.notice_why):
+            lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
+            lbl.set_max_width_chars(44)
+            notice_txt.append(lbl)
+        notice_row.append(notice_txt)
+        if on_open_settings is not None:
+            btn_settings = Gtk.Button(label="Open Settings")
+            btn_settings.add_css_class("lsg-btn")
+            btn_settings.set_valign(Gtk.Align.CENTER)
+            btn_settings.connect("clicked", lambda *_: on_open_settings())
+            notice_row.append(btn_settings)
+        self.notice.append(notice_row)
+        self.notice.set_visible(False)
+        self.root.append(self.notice)
 
         self.root.append(make_section_label("Loaded Local LLM Models (Ollama)"))
         self.ollama_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -1044,15 +1111,63 @@ class WorkloadsPage:
         self.root.append(self.gpu_box)
 
         self.root.append(make_section_label("Containers & Virtual Machines"))
-        self.infra_grid = Gtk.Grid(column_spacing=14, row_spacing=14)
-        self.infra_grid.set_column_homogeneous(True)
+        self.infra_grid = Columns((2, 1), 21)
         self.docker_card = make_card(spacing=8)
         self.vm_card = make_card(spacing=8)
-        self.infra_grid.attach(self.docker_card, 0, 0, 1, 1)
-        self.infra_grid.attach(self.vm_card, 1, 0, 1, 1)
+        self.infra_grid.append(self.docker_card)
+        self.infra_grid.append(self.vm_card)
         self.root.append(self.infra_grid)
 
         self._last_sig: Any = None
+
+    def _ask_before_kill(self, pid: int, name: str, proceed: Callable[[], None]) -> None:
+        dialog = Gtk.AlertDialog()
+        dialog.set_message(f"Kill PID {pid}?")
+        dialog.set_detail(f"{name if len(name) <= 80 else name[:79] + '…'}\n\nIt ends at once and unsaved work in it is lost. Stop lets it close by itself.")
+        dialog.set_buttons(["Cancel", "Kill process"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+
+        def answered(dlg: Gtk.AlertDialog, result: Any) -> None:
+            try:
+                choice = dlg.choose_finish(result)
+            except GLib.Error:
+                return
+            if choice == 1:
+                proceed()
+
+        parent = self.root.get_root()
+        dialog.choose(parent if isinstance(parent, Gtk.Window) else None, None, answered)
+
+    def _kill(self, pid: int, name: str) -> None:
+        def proceed() -> None:
+            # The list keeps refreshing behind the dialog and the kernel can reuse a PID
+            if self._proc_names.get(pid) != name:
+                self._run_action(lambda: (False, f"PID {pid} already ended; nothing was killed"), f"Checking PID {pid}...")
+                return
+            self._run_action(lambda: self._on_signal(pid, True), f"Killing PID {pid}...")
+
+        self._confirm_kill(pid, name, proceed)
+
+    def _show_refusals(self, refusals: dict[str, str | None]) -> None:
+        signal_why, unload_why = refusals.get("signal"), refusals.get("unload")
+        if signal_why:
+            self.notice_title.set_text("Stop, Kill and Unload are turned off")
+        elif unload_why:
+            self.notice_title.set_text("Unload is turned off")
+        self.notice_why.set_text(signal_why or unload_why or "")
+        self.notice.set_visible(bool(signal_why or unload_why))
+
+    @staticmethod
+    def _apply_refusal(button: Gtk.Button, reason: str | None) -> None:
+        button.set_valign(Gtk.Align.CENTER)
+        button.set_sensitive(not reason)
+        if reason:
+            # Set here, not only in CSS, because a user's lsg.css replaces the bundled theme
+            button.remove_css_class("lsg-btn-danger")
+            button.add_css_class("lsg-btn")
+            button.set_opacity(0.5)
+        button.set_tooltip_text(reason)
 
     def update(self, data: dict[str, Any], classify_fn: Callable[[int, str, str], dict[str, Any]]) -> None:
         workloads = data["workloads"]
@@ -1062,6 +1177,8 @@ class WorkloadsPage:
         dk = workloads.get("docker", {})
         vms = workloads.get("vms", {})
         total_vram = reading_num(readings, "gpu.vram_total_mib") or 6144.0
+        refusals = data.get("action_refusals") or {}
+        self._proc_names = {int(p["pid"]): str(p["name"]) for p in procs}
 
         sig = (
             tuple((m.get("name"), m.get("vram_mib")) for m in models),
@@ -1071,10 +1188,13 @@ class WorkloadsPage:
             bool(vms.get("available")),
             tuple(vms.get("vms", [])),
             total_vram,
+            refusals.get("signal"),
+            refusals.get("unload"),
         )
         if sig == self._last_sig:
             return
         self._last_sig = sig
+        self._show_refusals(refusals)
 
         # Ollama models
         clear_box(self.ollama_box)
@@ -1083,14 +1203,18 @@ class WorkloadsPage:
             lbl = Gtk.Label(label="No Ollama models currently loaded in VRAM.")
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
             c.append(lbl)
             self.ollama_box.append(c)
         else:
             for item in models:
                 card = make_card(spacing=8)
-                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                top = WrapRow(10)
                 name_lbl = Gtk.Label(label=item["name"])
                 name_lbl.add_css_class("lsg-card-title")
+                name_lbl.set_tooltip_text(item["name"])
+                name_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                name_lbl.set_max_width_chars(32)
                 name_lbl.set_xalign(0.0)
                 name_lbl.set_hexpand(True)
 
@@ -1102,6 +1226,7 @@ class WorkloadsPage:
                 btn.add_css_class("lsg-btn-danger")
                 mname = str(item["name"])
                 btn.connect("clicked", lambda _, mn=mname: self._run_action(lambda: self._on_unload(mn), f"Unloading {mn}..."))
+                self._apply_refusal(btn, refusals.get("unload"))
 
                 top.append(name_lbl)
                 top.append(vram_lbl)
@@ -1120,16 +1245,20 @@ class WorkloadsPage:
             lbl = Gtk.Label(label="No active GPU processes (or dGPU is sleeping).")
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
             c.append(lbl)
             self.gpu_box.append(c)
         else:
             for p in procs:
                 meta = classify_fn(p["pid"], p["name"], p.get("type", "?"))
                 card = make_card(spacing=8)
-                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                top = WrapRow(10)
 
                 title_lbl = Gtk.Label(label=f"{p['name']}  ·  PID {p['pid']}")
                 title_lbl.add_css_class("lsg-mono")
+                title_lbl.set_tooltip_text(title_lbl.get_text())
+                title_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                title_lbl.set_max_width_chars(32)
                 title_lbl.set_xalign(0.0)
                 title_lbl.set_hexpand(True)
 
@@ -1139,8 +1268,7 @@ class WorkloadsPage:
 
                 badge = Gtk.Label(label=meta["tag"])
                 badge.add_css_class("lsg-badge")
-                if meta["tag"] == "LLM":
-                    badge.add_css_class("lsg-badge-llm")
+                badge.set_valign(Gtk.Align.CENTER)
 
                 top.append(title_lbl)
                 top.append(mem_lbl)
@@ -1156,9 +1284,14 @@ class WorkloadsPage:
                     b_stop.connect("clicked", lambda _, pid=pid: self._run_action(lambda: self._on_signal(pid, False), f"Stopping PID {pid}..."))
                     b_kill = Gtk.Button(label="Kill")
                     b_kill.add_css_class("lsg-btn-danger")
-                    b_kill.connect("clicked", lambda _, pid=pid: self._run_action(lambda: self._on_signal(pid, True), f"Killing PID {pid}..."))
-                    top.append(b_stop)
-                    top.append(b_kill)
+                    b_kill.connect("clicked", lambda _, pid=pid, name=str(p["name"]): self._kill(pid, name))
+                    for btn in (b_stop, b_kill):
+                        self._apply_refusal(btn, refusals.get("signal"))
+                    # One group, so a narrow row never splits Kill from Stop
+                    actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    actions.append(b_stop)
+                    actions.append(b_kill)
+                    top.append(actions)
 
                 bar = make_progress_bar("crimson")
                 update_progress_bar(bar, mib / max(1.0, total_vram), "crimson")
@@ -1172,6 +1305,7 @@ class WorkloadsPage:
         d_title = Gtk.Label(label="Docker Containers")
         d_title.add_css_class("lsg-card-title")
         d_title.set_xalign(0.0)
+        d_title.set_wrap(True)
         d_title.set_hexpand(True)
         d_hdr.append(d_title)
         if not dk.get("available"):
@@ -1180,6 +1314,7 @@ class WorkloadsPage:
             dl = Gtk.Label(label="Docker daemon inactive or unavailable.")
             dl.add_css_class("lsg-muted")
             dl.set_xalign(0.0)
+            dl.set_wrap(True)
             self.docker_card.append(dl)
         else:
             containers = dk.get("containers", [])
@@ -1189,15 +1324,17 @@ class WorkloadsPage:
                 dl = Gtk.Label(label="Docker active · 0 running containers.")
                 dl.add_css_class("lsg-muted")
                 dl.set_xalign(0.0)
+                dl.set_wrap(True)
                 self.docker_card.append(dl)
             else:
                 for c in containers:
-                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    row = WrapRow(8)
                     nl = Gtk.Label(label=f"{c['name']}  ({c['image']})")
                     nl.add_css_class("lsg-mono")
                     nl.set_xalign(0.0)
                     nl.set_hexpand(True)
                     nl.set_ellipsize(Pango.EllipsizeMode.END)
+                    nl.set_tooltip_text(nl.get_text())
                     row.append(nl)
                     row.append(make_status_pill(c["status"], "OK"))
                     self.docker_card.append(row)
@@ -1208,6 +1345,7 @@ class WorkloadsPage:
         v_title = Gtk.Label(label="Libvirt VMs")
         v_title.add_css_class("lsg-card-title")
         v_title.set_xalign(0.0)
+        v_title.set_wrap(True)
         v_title.set_hexpand(True)
         v_hdr.append(v_title)
         if not vms.get("available"):
@@ -1216,6 +1354,7 @@ class WorkloadsPage:
             vl = Gtk.Label(label="libvirt / virsh not active on this host.")
             vl.add_css_class("lsg-muted")
             vl.set_xalign(0.0)
+            vl.set_wrap(True)
             self.vm_card.append(vl)
         else:
             vm_list = vms.get("vms", [])
@@ -1225,12 +1364,15 @@ class WorkloadsPage:
                 vl = Gtk.Label(label="No virtual machines defined.")
                 vl.add_css_class("lsg-muted")
                 vl.set_xalign(0.0)
+                vl.set_wrap(True)
                 self.vm_card.append(vl)
             else:
                 for vm in vm_list:
                     vl = Gtk.Label(label=vm)
                     vl.add_css_class("lsg-mono")
                     vl.set_xalign(0.0)
+                    vl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                    vl.set_tooltip_text(str(vm))
                     self.vm_card.append(vl)
 
 
@@ -1250,6 +1392,7 @@ class RecoveryPage:
         self.rec_title = Gtk.Label(label="Boot Session Status")
         self.rec_title.add_css_class("lsg-card-title")
         self.rec_title.set_xalign(0.0)
+        self.rec_title.set_wrap(True)
         self.rec_title.set_hexpand(True)
         self.rec_pill = make_status_pill("Clean", "OK")
         top.append(self.rec_title)
@@ -1262,7 +1405,7 @@ class RecoveryPage:
         self.prev_svcs_lbl.set_xalign(0.0)
         self.prev_svcs_lbl.set_wrap(True)
 
-        action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        action_row = WrapRow(8)
         action_spacer = Gtk.Box()
         action_spacer.set_hexpand(True)
         self.btn_inspect_prev_boot = Gtk.Button(label="Inspect Previous Boot →")
@@ -1307,7 +1450,7 @@ class RecoveryPage:
         rh.append(self.reisub_pill)
         rc.append(rh)
 
-        keys_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        keys_row = WrapRow(8)
         for ch, desc in (
             ("R", "Unraw Kbd"),
             ("E", "SIGTERM"),
@@ -1369,7 +1512,7 @@ class EventsPage:
         self._events: list[dict[str, Any]] = []
         self._rendered_sig: Any = None
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr = WrapRow(8)
         self.hdr_lbl = make_section_label("Event History (0)")
         self.hdr_lbl.set_hexpand(True)
         self.hdr_lbl.set_valign(Gtk.Align.CENTER)
@@ -1392,15 +1535,17 @@ class EventsPage:
         self.root.append(hdr)
 
         self.table_card = make_card(spacing=8)
-        col_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        col_hdr = WrapRow(12)
         col_hdr.add_css_class("lsg-row-sep")
-        for title, width in (("LOCAL TIME", 165), ("SEVERITY", 95), ("CATEGORY", 110), ("MESSAGE", -1)):
+        # One size group per fixed column keeps the header and every row aligned at any text size
+        self._col_heads: list[tuple[Gtk.SizeGroup, Gtk.Widget]] = []
+        for title in ("LOCAL TIME", "SEVERITY", "CATEGORY"):
             lbl = make_section_label(title)
-            if width > 0:
-                lbl.set_size_request(width, -1)
-            else:
-                lbl.set_hexpand(True)
+            group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+            group.add_widget(lbl)
+            self._col_heads.append((group, lbl))
             col_hdr.append(lbl)
+        col_hdr.append(make_section_label("MESSAGE"))
         self.table_card.append(col_hdr)
 
         self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1431,40 +1576,49 @@ class EventsPage:
             return
         self._rendered_sig = sig
 
+        for group, head in self._col_heads:
+            for widget in group.get_widgets():
+                if widget is not head:
+                    group.remove_widget(widget)
         clear_box(self.rows_box)
         if not filtered:
             e = Gtk.Label(label="No matching events recorded.")
             e.add_css_class("lsg-muted")
             e.set_xalign(0.0)
+            e.set_wrap(True)
             self.rows_box.append(e)
             return
 
         for ev in filtered[:60]:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row = WrapRow(12)
             row.add_css_class("lsg-row-sep")
 
             ts_lbl = Gtk.Label(label=format_local_time(str(ev.get("ts", ""))))
             ts_lbl.add_css_class("lsg-mono-muted")
             ts_lbl.set_xalign(0.0)
-            ts_lbl.set_size_request(165, -1)
 
             sev = str(ev.get("severity", "INFO")).upper()
             sev_box = Gtk.Box()
-            sev_box.set_size_request(95, -1)
             sev_box.set_halign(Gtk.Align.START)
             sev_box.append(make_status_pill(sev, sev))
 
             cat_lbl = Gtk.Label(label=str(ev.get("category", "")))
             cat_lbl.add_css_class("lsg-mono")
             cat_lbl.set_xalign(0.0)
-            cat_lbl.set_size_request(110, -1)
+            cat_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            cat_lbl.set_max_width_chars(16)
+            cat_lbl.set_tooltip_text(cat_lbl.get_text())
 
             msg_lbl = Gtk.Label(label=str(ev.get("message", "")))
             msg_lbl.add_css_class("lsg-mono")
             msg_lbl.set_xalign(0.0)
             msg_lbl.set_hexpand(True)
             msg_lbl.set_wrap(True)
+            msg_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            msg_lbl.set_max_width_chars(36)
 
+            for (group, _), cell in zip(self._col_heads, (ts_lbl, sev_box, cat_lbl)):
+                group.add_widget(cell)
             row.append(ts_lbl)
             row.append(sev_box)
             row.append(cat_lbl)
@@ -1510,14 +1664,17 @@ class SettingsPage:
         paths_lbl.add_css_class("lsg-mono-muted")
         paths_lbl.set_xalign(0.0)
         paths_lbl.set_wrap(True)
+        paths_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         footer.append(paths_lbl)
 
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_row = WrapRow(10)
         self.feedback_lbl = Gtk.Label(label="Changes are validated via validate_config() before atomic write.")
         self.feedback_lbl.add_css_class("lsg-muted")
         self.feedback_lbl.set_xalign(0.0)
         self.feedback_lbl.set_hexpand(True)
         self.feedback_lbl.set_wrap(True)
+        self.feedback_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.feedback_lbl.set_max_width_chars(40)
 
         btn_reset = Gtk.Button(label="Reset")
         btn_reset.add_css_class("lsg-btn")
@@ -1541,9 +1698,11 @@ class SettingsPage:
         left.set_hexpand(True)
         t = Gtk.Label(label=title)
         t.set_xalign(0.0)
+        t.set_wrap(True)
         s = Gtk.Label(label=subtitle)
         s.add_css_class("lsg-muted")
         s.set_xalign(0.0)
+        s.set_wrap(True)
         left.append(t)
         left.append(s)
 
@@ -1560,6 +1719,7 @@ class SettingsPage:
         lbl = Gtk.Label(label=title)
         lbl.set_xalign(0.0)
         lbl.set_hexpand(True)
+        lbl.set_wrap(True)
         adj = Gtk.Adjustment(value=lo, lower=lo, upper=hi, step_increment=step, page_increment=step * 5)
         spin = Gtk.SpinButton(adjustment=adj, climb_rate=1.0, digits=0)
         spin.add_css_class("lsg-spin")

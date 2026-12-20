@@ -4,7 +4,7 @@ window.lsg-window {
     background-color: #0E1015;
     color: #ECEEF2;
     font-family: "Inter", sans-serif;
-    font-size: 13px;
+    font-size: 1rem;
 }
 
 headerbar.lsg-header {
@@ -36,7 +36,7 @@ headerbar.lsg-header {
     background-color: #8C2434;
     color: #ECEEF2;
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 12px;
+    font-size: 0.92rem;
     font-weight: 800;
     letter-spacing: 0.8px;
     border-radius: 6px;
@@ -45,14 +45,14 @@ headerbar.lsg-header {
 
 .lsg-brand-title {
     color: #ECEEF2;
-    font-size: 13px;
+    font-size: 1rem;
     font-weight: 700;
     letter-spacing: 0.3px;
 }
 
 .lsg-brand-sub {
     color: #8B92A3;
-    font-size: 10px;
+    font-size: 0.77rem;
     font-weight: 600;
     letter-spacing: 0.8px;
 }
@@ -75,6 +75,13 @@ button.lsg-nav-btn:hover {
     color: #ECEEF2;
     border-color: #252834;
     border-left-color: #5A1A26;
+}
+
+/* Icon-only sidebar for narrow windows */
+.lsg-rail {
+    background-color: #12141A;
+    border-right: 1px solid #252834;
+    padding: 12px 6px;
 }
 
 button.lsg-nav-btn.active {
@@ -124,45 +131,45 @@ button.lsg-nav-btn.active {
 
 .lsg-section {
     color: #8B92A3;
-    font-size: 11px;
+    font-size: 0.85rem;
     font-weight: 700;
     letter-spacing: 1px;
 }
 
 .lsg-title {
-    font-size: 16px;
+    font-size: 1.23rem;
     font-weight: 700;
     color: #ECEEF2;
 }
 
 .lsg-card-title {
-    font-size: 13px;
+    font-size: 1rem;
     font-weight: 600;
     color: #ECEEF2;
 }
 
 .lsg-big {
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 26px;
+    font-size: 2rem;
     font-weight: 700;
     color: #ECEEF2;
 }
 
 .lsg-mono {
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 12px;
+    font-size: 0.92rem;
     color: #ECEEF2;
 }
 
 .lsg-mono-muted {
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 11px;
+    font-size: 0.85rem;
     color: #8B92A3;
 }
 
 .lsg-muted {
     color: #8B92A3;
-    font-size: 12px;
+    font-size: 0.92rem;
 }
 
 /* Status Dots & Semantic Pills */
@@ -187,7 +194,7 @@ button.lsg-nav-btn.active {
     border: 1px solid #252834;
     border-radius: 999px;
     padding: 2px 9px;
-    font-size: 11px;
+    font-size: 0.85rem;
     font-weight: 600;
 }
 
@@ -240,14 +247,8 @@ button.lsg-nav-btn.active {
     border: 1px solid #252834;
     border-radius: 6px;
     padding: 2px 8px;
-    font-size: 11px;
+    font-size: 0.85rem;
     font-weight: 600;
-}
-
-.lsg-badge-llm {
-    background-color: #5A1A26;
-    color: #ECEEF2;
-    border-color: #8C2434;
 }
 
 .lsg-keycap {
@@ -258,7 +259,7 @@ button.lsg-nav-btn.active {
     border-radius: 6px;
     padding: 4px 9px;
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 12px;
+    font-size: 0.92rem;
     font-weight: 700;
 }
 
@@ -326,7 +327,7 @@ button.lsg-filter-btn {
     border: 1px solid #252834;
     border-radius: 999px;
     padding: 4px 12px;
-    font-size: 11px;
+    font-size: 0.85rem;
     font-weight: 600;
     box-shadow: none;
     transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
@@ -487,7 +488,7 @@ switch.lsg-switch slider {
     border: 1px solid #252834;
     border-radius: 7px;
     padding: 4px 10px;
-    font-size: 12px;
+    font-size: 0.92rem;
 }
 
 button.lsg-proc-row {
@@ -534,7 +535,7 @@ button.lsg-mode-btn {
     border: 1px solid transparent;
     border-radius: 6px;
     padding: 5px 14px;
-    font-size: 12px;
+    font-size: 0.92rem;
     font-weight: 600;
     box-shadow: none;
     transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
@@ -567,7 +568,7 @@ dropdown.lsg-dropdown button {
     border-radius: 7px;
     padding: 5px 10px;
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 11px;
+    font-size: 0.85rem;
     box-shadow: none;
 }
 
@@ -605,7 +606,7 @@ button.lsg-lineage-pill {
     border-radius: 999px;
     padding: 3px 10px;
     font-family: "JetBrainsMono Nerd Font", monospace;
-    font-size: 11px;
+    font-size: 0.85rem;
     font-weight: 600;
     box-shadow: none;
     transition: background-color 120ms ease-out, border-color 120ms ease-out;

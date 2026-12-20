@@ -11,6 +11,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk
 
+from lsg.ui.layouts import text_px
+
 # Crimson Nocturne palette (normalized RGB tuples)
 RGB_BG = (0x12 / 255.0, 0x14 / 255.0, 0x1A / 255.0)
 RGB_BORDER = (0x25 / 255.0, 0x28 / 255.0, 0x34 / 255.0)
@@ -23,6 +25,7 @@ RGB_CRIT = (0xE0 / 255.0, 0x4F / 255.0, 0x5F / 255.0)
 RGB_STEEL = (0x6E / 255.0, 0xA8 / 255.0, 0xE0 / 255.0)
 
 _CHART_ANIM_US = 350_000  # ~350ms VSync eased transition
+_BASE_TEXT_PX = 13.0  # chart font sizes and label gaps below are drawn for this text size
 
 
 @dataclass
@@ -158,6 +161,7 @@ def _draw_surface_and_grid(
     max_val: float,
     show_labels: bool,
     unit: str,
+    scale: float = 1.0,
 ) -> tuple[float, float, float, float]:
     _rounded_rect(cr, 0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0), 8.0)
     cr.set_source_rgb(*RGB_BG)
@@ -172,7 +176,7 @@ def _draw_surface_and_grid(
     plot_h = max(10.0, h - top_pad - bottom_pad)
 
     cr.select_font_face("JetBrainsMono Nerd Font", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-    cr.set_font_size(10.0)
+    cr.set_font_size(10.0 * scale)
 
     for frac in (0.25, 0.5, 0.75):
         gy = round(plot_y + plot_h * frac) + 0.5
@@ -186,17 +190,30 @@ def _draw_surface_and_grid(
             val = max_val - (max_val - min_val) * frac
             txt = f"{int(round(val))}{unit}"
             cr.set_source_rgba(*RGB_MUTED, 0.65)
-            cr.move_to(8.0, gy + 3.5)
+            cr.move_to(8.0, gy + 3.5 * scale)
             cr.show_text(txt)
 
     if show_labels:
         cr.set_source_rgba(*RGB_MUTED, 0.65)
-        cr.move_to(8.0, plot_y + 9.0)
+        cr.move_to(8.0, plot_y + 9.0 * scale)
         cr.show_text(f"{int(round(max_val))}{unit}")
         cr.move_to(8.0, plot_y + plot_h)
         cr.show_text(f"{int(round(min_val))}{unit}")
 
     return plot_x, plot_y, plot_w, plot_h
+
+
+def _draw_empty_text(cr: cairo.Context, text: str, size: float, px: float, pw: float, y: float) -> None:
+    """Centre a message in the plot, shrinking it when the plot is narrower than the text."""
+    cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(size)
+    width = cr.text_extents(text).width
+    if width > pw:
+        cr.set_font_size(size * pw / width)
+        width = pw
+    cr.set_source_rgba(*RGB_MUTED, 0.85)
+    cr.move_to(px + (pw - width) / 2.0, y)
+    cr.show_text(text)
 
 
 class SparklineChart(Gtk.DrawingArea):
@@ -236,7 +253,6 @@ class SparklineChart(Gtk.DrawingArea):
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
         self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
-        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
 
     def cancel_animation(self, snap: bool = True) -> None:
         """Stop VSync tick callback and optionally snap to target values (0% idle CPU)."""
@@ -337,7 +353,8 @@ class SparklineChart(Gtk.DrawingArea):
         return self.base_color
 
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
-        left_pad = 42.0 if self.show_labels else 8.0
+        scale = text_px(self) / _BASE_TEXT_PX
+        left_pad = 8.0 + 34.0 * scale if self.show_labels else 8.0
         right_pad = 8.0
         top_pad = 8.0
         bottom_pad = 8.0
@@ -353,7 +370,7 @@ class SparklineChart(Gtk.DrawingArea):
                 hi = vmax * 1.1
 
         px, py, pw, ph = _draw_surface_and_grid(
-            cr, w, h, left_pad, right_pad, top_pad, bottom_pad, lo, hi, self.show_labels, self.unit
+            cr, w, h, left_pad, right_pad, top_pad, bottom_pad, lo, hi, self.show_labels, self.unit, scale
         )
 
         for thr, col in ((self.warn_threshold, RGB_WARN), (self.crit_threshold, RGB_CRIT)):
@@ -377,12 +394,7 @@ class SparklineChart(Gtk.DrawingArea):
             cr.line_to(px + pw, mid_y)
             cr.stroke()
 
-            cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-            cr.set_font_size(11.0)
-            ext = cr.text_extents(self._empty_text)
-            cr.set_source_rgba(*RGB_MUTED, 0.85)
-            cr.move_to(px + max(0.0, (pw - ext.width) / 2.0), py + ph * 0.45)
-            cr.show_text(self._empty_text)
+            _draw_empty_text(cr, self._empty_text, 11.0 * scale, px, pw, py + ph * 0.45)
             return
 
         if self._slide_shift > 0 and self._slide_prev:
@@ -452,7 +464,6 @@ class MultiSeriesChart(Gtk.DrawingArea):
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
         self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
-        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
 
     def cancel_animation(self, snap: bool = True) -> None:
         if self._tick_id is not None:
@@ -576,19 +587,15 @@ class MultiSeriesChart(Gtk.DrawingArea):
         self._tick_id = self.add_tick_callback(self._on_tick)
 
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
+        scale = text_px(self) / _BASE_TEXT_PX
         px, py, pw, ph = _draw_surface_and_grid(
-            cr, w, h, left_pad=44.0, right_pad=12.0, top_pad=12.0, bottom_pad=12.0,
-            min_val=0.0, max_val=100.0, show_labels=True, unit=self.unit,
+            cr, w, h, left_pad=8.0 + 36.0 * scale, right_pad=12.0, top_pad=12.0, bottom_pad=12.0,
+            min_val=0.0, max_val=100.0, show_labels=True, unit=self.unit, scale=scale,
         )
 
         drawable = [(idx, s) for idx, s in enumerate(self._series) if len(s.values) >= 2]
         if not drawable:
-            cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-            cr.set_font_size(12.0)
-            ext = cr.text_extents(self._empty_text)
-            cr.set_source_rgba(*RGB_MUTED, 0.85)
-            cr.move_to(px + max(0.0, (pw - ext.width) / 2.0), py + ph * 0.52)
-            cr.show_text(self._empty_text)
+            _draw_empty_text(cr, self._empty_text, 12.0 * scale, px, pw, py + ph * 0.52)
             return
 
         for idx, series in drawable:

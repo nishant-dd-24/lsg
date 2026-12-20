@@ -49,6 +49,7 @@ def make_section_label(text: str) -> Gtk.Label:
     lbl = Gtk.Label(label=text.upper())
     lbl.add_css_class("lsg-section")
     lbl.set_xalign(0.0)
+    lbl.set_wrap(True)
     return lbl
 
 
@@ -92,7 +93,6 @@ class AnimatedProgressBar(Gtk.ProgressBar):
         self._anim_start_us = 0
         self._duration_us = 350_000
         self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
-        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
         self.set_animated(0.0, status)
 
     def cancel_animation(self, snap: bool = True) -> None:
@@ -156,7 +156,6 @@ class AnimatedNumberLabel(Gtk.Label):
         self._anim_start_us: int = 0
         self._duration_us: int = 250_000
         self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
-        self.connect("destroy", lambda *_: self.cancel_animation(snap=False))
 
     def _format_num(self, val: float) -> str:
         if self._decimals <= 0:
@@ -273,10 +272,17 @@ class LegendItem(Gtk.Box):
 
 
 class TelemetryRow(Gtk.Box):
-    """Persistent 2-column key-value telemetry row updated in place."""
+    """Persistent key-value telemetry row updated in place.
 
-    def __init__(self, label: str) -> None:
-        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    Values shorten to the space available and show in full as a tooltip. With long=True the
+    value sits on its own lines under the label, for paths and command lines.
+    """
+
+    def __init__(self, label: str, long: bool = False) -> None:
+        super().__init__(
+            orientation=Gtk.Orientation.VERTICAL if long else Gtk.Orientation.HORIZONTAL,
+            spacing=2 if long else 10,
+        )
         self.dot = make_dot("UNAVAILABLE")
         self.key_lbl = Gtk.Label(label=label)
         self.key_lbl.add_css_class("lsg-muted")
@@ -286,14 +292,25 @@ class TelemetryRow(Gtk.Box):
 
         self.val_lbl = Gtk.Label(label="—")
         self.val_lbl.add_css_class("lsg-mono")
-        self.val_lbl.set_xalign(1.0)
+        self.val_lbl.set_xalign(0.0 if long else 1.0)
+        self.val_lbl.set_ellipsize(Pango.EllipsizeMode.END)
 
-        self.append(self.dot)
-        self.append(self.key_lbl)
+        head: Gtk.Box = self
+        if long:
+            self.val_lbl.set_wrap(True)
+            self.val_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            self.val_lbl.set_lines(4)
+            self.val_lbl.set_max_width_chars(60)
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.append(head)
+        head.append(self.dot)
+        head.append(self.key_lbl)
         self.append(self.val_lbl)
 
     def update(self, value_text: str, status: str) -> None:
-        self.val_lbl.set_text(value_text)
+        if value_text != self.val_lbl.get_text():
+            self.val_lbl.set_text(value_text)
+            self.val_lbl.set_tooltip_text(value_text)
         update_dot(self.dot, status)
 
 

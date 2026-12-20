@@ -13,7 +13,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from lsg import __version__
 from lsg.common.client import query_daemon
@@ -24,6 +24,7 @@ from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
 from lsg.ui.inspector import InspectorPage
+from lsg.ui.layouts import SidebarShell
 from lsg.ui.pages import (
     EventsPage,
     HardwarePage,
@@ -35,6 +36,7 @@ from lsg.ui.pages import (
 )
 from lsg.ui.widgets import make_dot, update_dot
 from lsg.workloads.manager import (
+    action_refusals,
     classify_gpu_process,
     request_ollama_unload,
     request_signal,
@@ -83,6 +85,8 @@ class LsgDashboardApp(Gtk.Application):
         self._active_page: str = "overview"
         self.stack: Gtk.Stack | None = None
         self._nav_buttons: dict[str, Gtk.Button] = {}
+        self._rail_buttons: dict[str, Gtk.Button] = {}
+        self.guard_hint: Gtk.Label | None = None
         self.status_dot: Gtk.Box | None = None
         self.status_bar: Gtk.Label | None = None
         self.btn_pause: Gtk.Button | None = None
@@ -270,7 +274,9 @@ class LsgDashboardApp(Gtk.Application):
         spacer.set_vexpand(True)
         sidebar.append(spacer)
 
-        hint = Gtk.Label(label="Observe-only guard")
+        hint = Gtk.Label()
+        self.guard_hint = hint
+        self._show_guard_mode(bool(self.cfg["protection"]["observe_only"]))
         hint.add_css_class("lsg-mono-muted")
         hint.set_xalign(0.0)
         hint.set_margin_start(6)
@@ -278,11 +284,35 @@ class LsgDashboardApp(Gtk.Application):
         sidebar.append(hint)
         return sidebar
 
+    def _show_guard_mode(self, refused: bool) -> None:
+        if self.guard_hint:
+            self.guard_hint.set_text("Observe-only guard" if refused else "Actions allowed")
+
+    def _build_rail(self) -> Gtk.Box:
+        """Icon-only navigation that replaces the sidebar in a narrow window."""
+        rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        rail.add_css_class("lsg-rail")
+        self._rail_buttons.clear()
+        for key, title, icon_name in NAV_ITEMS:
+            icon = Gtk.Image.new_from_icon_name(icon_name)
+            icon.set_pixel_size(16)
+            btn = Gtk.Button()
+            btn.set_child(icon)
+            btn.add_css_class("lsg-nav-btn")
+            if key == self._active_page:
+                btn.add_css_class("active")
+            btn.set_tooltip_text(title)
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [title])
+            btn.connect("clicked", lambda _, k=key: self._select_page(k))
+            self._rail_buttons[key] = btn
+            rail.append(btn)
+        return rail
+
     def _select_page(self, key: str) -> None:
         self._active_page = key
         if self.stack:
             self.stack.set_visible_child_name(key)
-        for k, btn in self._nav_buttons.items():
+        for k, btn in [*self._nav_buttons.items(), *self._rail_buttons.items()]:
             if k == key:
                 btn.add_css_class("active")
             else:
@@ -326,9 +356,6 @@ class LsgDashboardApp(Gtk.Application):
         header.pack_end(self.btn_pause)
         self.win.set_titlebar(header)
 
-        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        outer.append(self._build_sidebar())
-
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack.set_transition_duration(140)
@@ -339,7 +366,10 @@ class LsgDashboardApp(Gtk.Application):
         self.page_hardware = HardwarePage(self.cfg)
         self.page_inspector = InspectorPage(on_mode_changed=self._on_inspector_mode_changed)
         self.page_protection = ProtectionPage()
-        self.page_workloads = WorkloadsPage(self._run_action, request_ollama_unload, request_signal)
+        self.page_workloads = WorkloadsPage(
+            self._run_action, request_ollama_unload, request_signal,
+            on_open_settings=lambda: self._select_page("settings"),
+        )
         self.page_recovery = RecoveryPage(on_inspect_boot=self.open_boot_history)
         self.page_events = EventsPage(self._export_report)
         self.page_settings = SettingsPage(self.cfg, self._on_config_saved)
@@ -384,12 +414,12 @@ class LsgDashboardApp(Gtk.Application):
         self.status_bar.add_css_class("lsg-mono-muted")
         self.status_bar.set_xalign(0.0)
         self.status_bar.set_hexpand(True)
+        self.status_bar.set_ellipsize(Pango.EllipsizeMode.END)
         sb_box.append(self.status_dot)
         sb_box.append(self.status_bar)
         right.append(sb_box)
 
-        outer.append(right)
-        self.win.set_child(outer)
+        self.win.set_child(SidebarShell(self._build_sidebar(), self._build_rail(), right))
         self.win.connect("notify::visible", self._on_visibility_changed)
         if self.win.find_property("suspended") is not None:
             self.win.connect("notify::suspended", self._on_visibility_changed)
@@ -459,6 +489,7 @@ class LsgDashboardApp(Gtk.Application):
         self._toast_until = GLib.get_monotonic_time() / 1_000_000.0 + duration_sec
         if self.status_bar:
             self.status_bar.set_text(msg)
+            self.status_bar.set_tooltip_text(msg)
 
     def on_toggle_pause(self, *_: Any) -> None:
         def toggle() -> tuple[bool, str]:
@@ -554,6 +585,7 @@ class LsgDashboardApp(Gtk.Application):
                     "recovery": recovery,
                     "audit": audit,
                     "workloads": workloads,
+                    "action_refusals": action_refusals(),
                 }
                 GLib.idle_add(self._render_all, data)
             except Exception as exc:
@@ -585,6 +617,7 @@ class LsgDashboardApp(Gtk.Application):
         if self.status_bar and now_mono >= self._toast_until:
             mode = "PAUSED" if paused else ("LIVE" if daemon_up else "DAEMON OFFLINE (cached)")
             self.status_bar.set_text(f"LSG v{__version__} · {mode} · Updated {datetime.now().strftime('%H:%M:%S')}")
+            self.status_bar.set_tooltip_text(None)
 
         if self.page_overview:
             self.page_overview.update(data, self.cfg)
@@ -594,6 +627,8 @@ class LsgDashboardApp(Gtk.Application):
             self.page_inspector.update(data)
         if self.page_protection:
             self.page_protection.update(data)
+        if "action_refusals" in data:
+            self._show_guard_mode(bool(data["action_refusals"].get("signal")))
         if self.page_workloads:
             self.page_workloads.update(data, classify_gpu_process)
         if self.page_recovery:

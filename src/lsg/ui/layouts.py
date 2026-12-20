@@ -1,0 +1,214 @@
+"""Layouts that let the dashboard shrink: wrapping rows, dropping columns, collapsing sidebar."""
+from __future__ import annotations
+
+from typing import Sequence
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gtk, Pango
+
+_H = Gtk.Orientation.HORIZONTAL
+_V = Gtk.Orientation.VERTICAL
+
+
+def text_px(widget: Gtk.Widget) -> float:
+    """Pixel size of the widget's text, including the system font size and text scaling."""
+    desc = widget.get_pango_context().get_font_description()
+    size = desc.get_size() / Pango.SCALE if desc is not None else 0.0
+    if size <= 0:
+        return 13.0
+    return size if desc.get_size_is_absolute() else size * 96.0 / 72.0
+
+
+def _children(widget: Gtk.Widget) -> list[Gtk.Widget]:
+    found = []
+    child = widget.get_first_child()
+    while child is not None:
+        if child.should_layout():
+            found.append(child)
+        child = child.get_next_sibling()
+    return found
+
+
+def _place(parent: Gtk.Widget, child: Gtk.Widget, x: int, y: int, w: int, h: int) -> None:
+    rect = Gdk.Rectangle()
+    rect.x = parent.get_width() - x - w if parent.get_direction() == Gtk.TextDirection.RTL else x
+    rect.y, rect.width, rect.height = y, w, h
+    child.size_allocate(rect, -1)
+
+
+def flow_lines(widths: Sequence[int], available: int, spacing: int) -> list[list[int]]:
+    """Group item indexes into lines that fit the available width."""
+    lines: list[list[int]] = []
+    used = 0
+    for idx, width in enumerate(widths):
+        if lines and used + spacing + width <= available:
+            lines[-1].append(idx)
+            used += spacing + width
+        else:
+            lines.append([idx])
+            used = width
+    return lines
+
+
+def column_count(steps: Sequence[int], col_width: int, available: int, spacing: int) -> int:
+    """Largest allowed column count that gives every column at least col_width."""
+    for n in sorted(steps, reverse=True):
+        if n * col_width + (n - 1) * spacing <= available:
+            return n
+    return 1
+
+
+class _FlowLayout(Gtk.LayoutManager):
+    def __init__(self, spacing: int) -> None:
+        super().__init__()
+        self._spacing = spacing
+
+    def _lines(self, kids: list[Gtk.Widget], available: int) -> list[list[tuple[Gtk.Widget, int]]]:
+        widths = []
+        for kid in kids:
+            low, nat, _, _ = kid.measure(_H, -1)
+            widths.append(max(low, min(nat, available)))
+        out = []
+        for line in flow_lines(widths, available, self._spacing):
+            spare = available - sum(widths[i] for i in line) - self._spacing * (len(line) - 1)
+            growers = [i for i in line if kids[i].compute_expand(_H)]
+            for pos, i in enumerate(growers):
+                share = max(0, spare) // (len(growers) - pos)
+                widths[i] += share
+                spare -= share
+            out.append([(kids[i], widths[i]) for i in line])
+        return out
+
+    @staticmethod
+    def _height(line: list[tuple[Gtk.Widget, int]]) -> int:
+        return max(kid.measure(_V, width)[1] for kid, width in line)
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if not kids:
+            return 0, 0, -1, -1
+        sizes = [kid.measure(_H, -1) for kid in kids]
+        natural = sum(s[1] for s in sizes) + self._spacing * (len(kids) - 1)
+        if orientation == _H:
+            return max(s[0] for s in sizes), natural, -1, -1
+        lines = self._lines(kids, for_size if for_size >= 0 else natural)
+        height = sum(self._height(line) for line in lines) + self._spacing * (len(lines) - 1)
+        return height, height, -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        lines = self._lines(_children(widget), width)
+        y = 0
+        for line in lines:
+            line_h = max(self._height(line), height if len(lines) == 1 else 0)
+            x = 0
+            for kid, kid_w in line:
+                _place(widget, kid, x, y, kid_w, line_h)
+                x += kid_w + self._spacing
+            y += line_h + self._spacing
+
+
+class _ColumnsLayout(Gtk.LayoutManager):
+    def __init__(self, steps: Sequence[int], col_rem: float, spacing: int) -> None:
+        super().__init__()
+        self._steps = tuple(steps)
+        self._col_rem = col_rem
+        self._spacing = spacing
+
+    def _grid(self, widget: Gtk.Widget, available: int) -> tuple[list[list[Gtk.Widget]], int]:
+        kids = _children(widget)
+        narrowest = max((kid.measure(_H, -1)[0] for kid in kids), default=0)
+        comfortable = max(narrowest, round(self._col_rem * text_px(widget)))
+        n = column_count(self._steps, comfortable, available, self._spacing)
+        col_w = max(narrowest, (available - self._spacing * (n - 1)) // n)
+        return [kids[i:i + n] for i in range(0, len(kids), n)], col_w
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if not kids:
+            return 0, 0, -1, -1
+        sizes = [kid.measure(_H, -1) for kid in kids]
+        most = max(self._steps)
+        natural = max(s[1] for s in sizes) * most + self._spacing * (most - 1)
+        if orientation == _H:
+            return max(s[0] for s in sizes), natural, -1, -1
+        rows, col_w = self._grid(widget, for_size if for_size >= 0 else natural)
+        gaps = self._spacing * (len(rows) - 1)
+        low = sum(max(k.measure(_V, col_w)[0] for k in row) for row in rows) + gaps
+        nat = sum(max(k.measure(_V, col_w)[1] for k in row) for row in rows) + gaps
+        return low, nat, -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        rows, col_w = self._grid(widget, width)
+        if not rows:
+            return
+        heights = [max(k.measure(_V, col_w)[0] for k in row) for row in rows]
+        spare = max(0, height - sum(heights) - self._spacing * (len(rows) - 1))
+        y = 0
+        for idx, row in enumerate(rows):
+            share = spare // (len(rows) - idx)
+            spare -= share
+            for col, kid in enumerate(row):
+                _place(widget, kid, col * (col_w + self._spacing), y, col_w, heights[idx] + share)
+            y += heights[idx] + share + self._spacing
+
+
+class _SidebarLayout(Gtk.LayoutManager):
+    """Children are the full sidebar, its icon-only version, and the content."""
+
+    _CONTENT_REM = 40.0
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.CONSTANT_SIZE
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, _for_size: int) -> tuple[int, int, int, int]:
+        full, rail, content = (kid.measure(orientation, -1) for kid in _children(widget))
+        if orientation == _H:
+            return rail[0] + content[0], full[1] + content[1], -1, -1
+        low = max(full[0], rail[0], content[0])
+        return low, max(low, content[1]), -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        full, rail, content = _children(widget)
+        full_w = full.measure(_H, -1)[0]
+        comfortable = max(content.measure(_H, -1)[0], round(self._CONTENT_REM * text_px(widget)))
+        wide = width >= full_w + comfortable
+        full.set_child_visible(wide)
+        rail.set_child_visible(not wide)
+        side, side_w = (full, full_w) if wide else (rail, rail.measure(_H, -1)[0])
+        _place(widget, side, 0, 0, side_w, height)
+        _place(widget, content, side_w, 0, width - side_w, height)
+
+
+class WrapRow(Gtk.Box):
+    """A row whose items continue on the next line when they run out of width."""
+
+    def __init__(self, spacing: int = 8) -> None:
+        super().__init__()
+        self.set_layout_manager(_FlowLayout(spacing))
+
+
+class Columns(Gtk.Box):
+    """Equal columns that drop to a smaller allowed count when each gets under col_rem wide."""
+
+    def __init__(self, steps: Sequence[int], col_rem: float, spacing: int = 14) -> None:
+        super().__init__()
+        self.set_layout_manager(_ColumnsLayout(steps, col_rem, spacing))
+
+
+class SidebarShell(Gtk.Box):
+    """Window body that swaps the full sidebar for icons when the window is narrow."""
+
+    def __init__(self, full: Gtk.Widget, rail: Gtk.Widget, content: Gtk.Widget) -> None:
+        super().__init__()
+        self.set_layout_manager(_SidebarLayout())
+        for child in (full, rail, content):
+            self.append(child)

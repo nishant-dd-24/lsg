@@ -163,7 +163,8 @@ def buttons(w):
 assert not hasattr(dashboard, 'signal_process') and not hasattr(dashboard, 'unload_ollama_model')
 
 results = []
-page = WorkloadsPage(lambda fn, label: results.append(fn()), dashboard.request_ollama_unload, dashboard.request_signal)
+page = WorkloadsPage(lambda fn, label: results.append(fn()), dashboard.request_ollama_unload, dashboard.request_signal,
+                     confirm_kill=lambda pid, name, proceed: proceed())
 page.update(
     {'workloads': {'ollama_models': [{'name': 'm', 'vram_mib': 10}]},
      'readings': {'gpu.processes': {'value': [{'pid': 4242, 'name': 'x', 'type': 'C', 'mib': 1}], 'status': 'OK'}}},

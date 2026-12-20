@@ -24,7 +24,7 @@ standard library.
 ## Requirements
 
 - Linux with systemd, and Python 3.12 or newer
-- For the dashboard: GTK 4, PyGObject and pycairo
+- For the dashboard: GTK 4.10 or newer, PyGObject and pycairo
 - For the tray: GTK 3 and AyatanaAppIndicator3
 - Optional: `nvidia-smi` for GPU readings, `notify-send` for alerts
 

@@ -13,6 +13,7 @@ from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
 from lsg.ui.charts import RGB_CRIMSON, RGB_STEEL, ChartSeries, MultiSeriesChart
+from lsg.ui.layouts import Columns, WrapRow
 from lsg.ui.widgets import (
     LegendItem,
     TelemetryRow,
@@ -251,7 +252,7 @@ class InspectorPage:
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
         # Top Mode Header Bar
-        mode_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        mode_hdr = WrapRow(12)
         mode_title = make_section_label("Kernel & Process Explorer")
         mode_title.set_hexpand(True)
         mode_title.set_valign(Gtk.Align.CENTER)
@@ -328,9 +329,10 @@ class InspectorPage:
         sched_src = Gtk.Label(label="/proc/stat · /proc/[pid]/task/[tid]/stat")
         sched_src.add_css_class("lsg-mono-muted")
         sched_src.set_xalign(0.0)
+        sched_src.set_ellipsize(Pango.EllipsizeMode.END)
         sched_card.set_tooltip_text("/proc/stat + /proc/[pid]/task/[tid]/stat")
 
-        kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        kpi_row = WrapRow(16)
         self.lbl_procs_running = Gtk.Label(label="procs_running: —")
         self.lbl_procs_running.add_css_class("lsg-mono")
         self.lbl_ctxt_sec = Gtk.Label(label="ctxt/s: —")
@@ -379,8 +381,7 @@ class InspectorPage:
         box.append(wake_card)
 
         # 3 & 4. Split Grid: Live Process & Thread Table | On-Demand Kernel Process Drawer
-        split = Gtk.Grid(column_spacing=14, row_spacing=14)
-        split.set_column_homogeneous(True)
+        split = Columns((2, 1), 25)
         split.set_vexpand(True)
 
         # 3. Live Process & Thread Table
@@ -396,13 +397,14 @@ class InspectorPage:
         proc_src = Gtk.Label(label="/proc/[pid]/stat · /proc/[pid]/cmdline")
         proc_src.add_css_class("lsg-mono-muted")
         proc_src.set_xalign(0.0)
+        proc_src.set_ellipsize(Pango.EllipsizeMode.END)
 
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.add_css_class("lsg-search")
         self.search_entry.set_placeholder_text("Filter by comm, pid, or cmdline...")
         self.search_entry.connect("search-changed", lambda *_: self._on_search_changed())
 
-        sort_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sort_row = WrapRow(6)
         self.sort_buttons: dict[str, Gtk.Button] = {}
         for mode, label in SORT_OPTIONS:
             btn = Gtk.Button(label=label)
@@ -425,13 +427,14 @@ class InspectorPage:
         proc_card.append(self.search_entry)
         proc_card.append(sort_row)
         proc_card.append(proc_scroll)
-        split.attach(proc_card, 0, 0, 1, 1)
+        split.append(proc_card)
 
         # 4. On-Demand Kernel Process Drawer
         drawer_card = make_card(spacing=8)
         drawer_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.drawer_title = make_section_label("On-Demand Kernel Process Drawer")
         self.drawer_title.set_hexpand(True)
+        self.drawer_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.drawer_title.set_valign(Gtk.Align.CENTER)
         self.btn_inspect_refresh = Gtk.Button(label="Refresh")
         self.btn_inspect_refresh.add_css_class("lsg-btn")
@@ -456,9 +459,9 @@ class InspectorPage:
         self.id_rows = {
             "pid": TelemetryRow("PID / PPID / UID"),
             "comm": TelemetryRow("Comm"),
-            "exe": TelemetryRow("Executable"),
-            "cmdline": TelemetryRow("Cmdline"),
-            "cgroup": TelemetryRow("CGroup"),
+            "exe": TelemetryRow("Executable", long=True),
+            "cmdline": TelemetryRow("Cmdline", long=True),
+            "cgroup": TelemetryRow("CGroup", long=True),
         }
         for r in self.id_rows.values():
             sec_id.append(r)
@@ -524,7 +527,7 @@ class InspectorPage:
         drawer_card.append(drawer_hdr)
         drawer_card.append(self.drawer_status)
         drawer_card.append(drawer_scroll)
-        split.attach(drawer_card, 1, 0, 1, 1)
+        split.append(drawer_card)
 
         box.append(split)
         return box
@@ -569,7 +572,7 @@ class InspectorPage:
         boot_row.append(self.boot_dropdown)
         boot_row.append(self.btn_hist_refresh)
 
-        flt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        flt_row = WrapRow(8)
         self.hist_search_entry = Gtk.SearchEntry()
         self.hist_search_entry.add_css_class("lsg-search")
         self.hist_search_entry.set_hexpand(True)
@@ -593,6 +596,7 @@ class InspectorPage:
         )
         hist_src.add_css_class("lsg-mono-muted")
         hist_src.set_xalign(0.0)
+        hist_src.set_ellipsize(Pango.EllipsizeMode.END)
 
         flt_card.append(boot_row)
         flt_card.append(flt_row)
@@ -600,8 +604,7 @@ class InspectorPage:
         box.append(flt_card)
 
         # 3 & 4. Split Grid: History Table | Start-to-End Lifecycle Drawer
-        h_split = Gtk.Grid(column_spacing=14, row_spacing=14)
-        h_split.set_column_homogeneous(True)
+        h_split = Columns((2, 1), 25)
         h_split.set_vexpand(True)
 
         # 3. Process History Table Card
@@ -631,13 +634,14 @@ class InspectorPage:
         htable_card.append(htable_hdr)
         htable_card.append(col_hdr)
         htable_card.append(hist_scroll)
-        h_split.attach(htable_card, 0, 0, 1, 1)
+        h_split.append(htable_card)
 
         # 4. Start-to-End Lifecycle Drawer Card
         tl_card = make_card(spacing=8)
         tl_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.tl_title = make_section_label("Start-to-End Lifecycle Drawer")
         self.tl_title.set_hexpand(True)
+        self.tl_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.tl_title.set_valign(Gtk.Align.CENTER)
         self.tl_exit_pill = make_status_pill("—", "UNAVAILABLE")
         tl_hdr.append(self.tl_title)
@@ -646,6 +650,7 @@ class InspectorPage:
         self.tl_provenance = Gtk.Label(label="Netlink PROC_EVENT + /proc/<pid>/*")
         self.tl_provenance.add_css_class("lsg-mono-muted")
         self.tl_provenance.set_xalign(0.0)
+        self.tl_provenance.set_ellipsize(Pango.EllipsizeMode.END)
 
         self.tl_status = Gtk.Label(label="Select a process row to trace its start-to-end lifecycle.")
         self.tl_status.add_css_class("lsg-mono-muted")
@@ -662,10 +667,10 @@ class InspectorPage:
         sec_tl_id, _ = self._make_drawer_section("Lifecycle Identity & Totals", "boot_id · pid · start_ticks")
         self.tl_rows = {
             "id_boot": TelemetryRow("PID / Ticks / Boot"),
-            "exe": TelemetryRow("Executable"),
-            "cmdline": TelemetryRow("Cmdline"),
-            "cgroup": TelemetryRow("CGroup Unit"),
-            "window": TelemetryRow("Start → End"),
+            "exe": TelemetryRow("Executable", long=True),
+            "cmdline": TelemetryRow("Cmdline", long=True),
+            "cgroup": TelemetryRow("CGroup Unit", long=True),
+            "window": TelemetryRow("Start → End", long=True),
             "resources": TelemetryRow("Peak RSS / Threads"),
             "usage": TelemetryRow("CPU Time / I/O (R/W)"),
         }
@@ -713,7 +718,7 @@ class InspectorPage:
         tl_card.append(self.tl_provenance)
         tl_card.append(self.tl_status)
         tl_card.append(tl_scroll)
-        h_split.attach(tl_card, 1, 0, 1, 1)
+        h_split.append(tl_card)
 
         box.append(h_split)
         return box
@@ -915,6 +920,7 @@ class InspectorPage:
             lbl = Gtk.Label(label=error_msg)
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
             self.hist_list_box.append(lbl)
             return
 
@@ -1107,6 +1113,7 @@ class InspectorPage:
             clbl = Gtk.Label(label="No child processes spawned during this lifetime.")
             clbl.add_css_class("lsg-muted")
             clbl.set_xalign(0.0)
+            clbl.set_wrap(True)
             self.tl_children_flow.append(clbl)
         else:
             for ch in children:
@@ -1164,10 +1171,11 @@ class InspectorPage:
             elbl = Gtk.Label(label="No overlapping system events occurred during this process lifetime.")
             elbl.add_css_class("lsg-muted")
             elbl.set_xalign(0.0)
+            elbl.set_wrap(True)
             self.tl_events_box.append(elbl)
         else:
             for ev in ov_events[:40]:
-                erow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                erow = WrapRow(8)
                 erow.add_css_class("lsg-wake-row")
                 ts_l = Gtk.Label(label=format_local_time(str(ev.get("ts") or "")))
                 ts_l.add_css_class("lsg-mono-muted")
@@ -1180,6 +1188,8 @@ class InspectorPage:
                 msg_l.set_xalign(0.0)
                 msg_l.set_hexpand(True)
                 msg_l.set_ellipsize(Pango.EllipsizeMode.END)
+                msg_l.set_max_width_chars(30)
+                msg_l.set_tooltip_text(msg_l.get_text())
                 erow.append(ts_l)
                 erow.append(sev_p)
                 erow.append(cat_l)
@@ -1214,10 +1224,8 @@ class InspectorPage:
         if sig != self._runq_sig:
             clear_box(self.runq_box)
             self._runq_widgets.clear()
-            grid = Gtk.Grid(column_spacing=6, row_spacing=6)
-            grid.set_column_homogeneous(True)
-            cols = 8
-            for idx, cpu_id in enumerate(cpu_ids):
+            grid = Columns((8, 4, 2), 5.5, spacing=6)
+            for cpu_id in cpu_ids:
                 cell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                 cell.add_css_class("lsg-runq-cell")
                 cell.set_tooltip_text(f"/proc/[pid]/task/[tid]/stat on cpu{cpu_id}")
@@ -1230,7 +1238,7 @@ class InspectorPage:
                 cnt_lbl.set_xalign(1.0)
                 cell.append(name_lbl)
                 cell.append(cnt_lbl)
-                grid.attach(cell, idx % cols, idx // cols, 1, 1)
+                grid.append(cell)
                 self._runq_widgets[cpu_id] = (cell, cnt_lbl)
             self.runq_box.append(grid)
             self._runq_sig = sig
@@ -1289,6 +1297,7 @@ class InspectorPage:
             lbl = Gtk.Label(label="dGPU has stayed in D3cold — no recent D3cold → active wake events.")
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
             self.wake_box.append(lbl)
             return
 
@@ -1327,6 +1336,7 @@ class InspectorPage:
             culprit_lbl.set_xalign(0.0)
             culprit_lbl.set_hexpand(True)
             culprit_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            culprit_lbl.set_tooltip_text(culprit_txt)
 
             row.append(ts_lbl)
             row.append(dur_pill)
@@ -1371,6 +1381,7 @@ class InspectorPage:
             lbl = Gtk.Label(label=empty_msg)
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
             self.proc_list_box.append(lbl)
             return
 
@@ -1577,6 +1588,7 @@ class InspectorPage:
                 lbl = Gtk.Label(label="No open file descriptors visible.")
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
+                lbl.set_wrap(True)
                 self.fds_list_box.append(lbl)
 
         # Threads
@@ -1595,4 +1607,5 @@ class InspectorPage:
             lbl = Gtk.Label(label="No thread entries visible.")
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
+            lbl.set_wrap(True)
             self.threads_list_box.append(lbl)

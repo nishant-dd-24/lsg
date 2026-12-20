@@ -219,6 +219,12 @@ def _action_refusal(*, needs_ollama_unload: bool = False) -> str | None:
     return None
 
 
+def action_refusals() -> dict[str, str | None]:
+    """Why each kind of workload action is off right now, or None, for showing in the dashboard."""
+    reasons = {"signal": _action_refusal(), "unload": _action_refusal(needs_ollama_unload=True)}
+    return {kind: why.removeprefix("Refused: ") if why else None for kind, why in reasons.items()}
+
+
 def request_signal(pid: int, force: bool = False) -> tuple[bool, str]:
     """Signal a process on the user's behalf if the config allows it."""
     refusal = _action_refusal()
