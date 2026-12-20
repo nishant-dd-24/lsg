@@ -530,51 +530,7 @@ switch.lsg-switch:checked > slider {
     padding-bottom: 8px;
 }
 
-/* Silicon & Thermal Matrix (HardwarePage) */
-.lsg-core-tile {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 8px;
-    padding: 8px 10px;
-}
-
-.lsg-core-tile-ok {
-    border-color: @lsg_ok_border;
-}
-
-.lsg-core-tile-warn {
-    border-color: @lsg_warn_border;
-    background-color: @lsg_warn_tile_bg;
-}
-
-.lsg-core-tile-crit {
-    border-color: @lsg_crit_border;
-    background-color: @lsg_crit_tile_bg;
-}
-
-.lsg-core-tile-unavailable {
-    border-color: @lsg_border;
-}
-
-.lsg-badge-p {
-    background-color: @lsg_accent_bg;
-    color: @lsg_text;
-    border-color: @lsg_accent;
-}
-
-.lsg-badge-e {
-    background-color: @lsg_secondary_bg;
-    color: @lsg_secondary;
-    border-color: @lsg_secondary_border;
-}
-
-.lsg-cpu-cell {
-    background-color: @lsg_surface;
-    border: 1px solid @lsg_border;
-    border-radius: 8px;
-    padding: 7px 9px;
-}
-
+/* Hardware idle-state bar */
 .lsg-cstate-bar {
     background-color: @lsg_surface;
     border: 1px solid @lsg_border;

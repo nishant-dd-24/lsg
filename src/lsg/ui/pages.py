@@ -83,11 +83,18 @@ def _classify_cstate_bucket(name: str) -> str:
     up = name.strip().upper()
     if up == "C0":
         return "C0 Active"
-    if up == "POLL" or up.startswith("C1"):
-        return "C1"
     if up.startswith("C8") or up.startswith("C10") or up.startswith("C9"):
         return "C8/C10"
+    if up == "POLL" or up.startswith("C1"):
+        return "C1"
     return "C6"
+
+
+_CORE_GROUP_TITLES = {
+    "P-cores": "Performance cores",
+    "E-cores": "Efficiency cores",
+    "Other cores": "Other cores",
+}
 
 
 def _aggregate_cstate_residency(
@@ -610,95 +617,82 @@ class HardwarePage:
         sec_mem.box.append(self.chart_mem)
         self.root.append(sec_mem.box)
 
-        # Silicon & Thermal Matrix (Tier 2 hardware scope)
-        self.root.append(make_section_label("Silicon & thermal matrix"))
-
-        # Matrix Card 1: Physical Core Thermals (coretemp)
-        cores_card = make_card(spacing=10)
-        cores_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        cores_title = make_section_label("Physical core thermals (coretemp)")
-        cores_title.set_hexpand(True)
-        cores_title.set_valign(Gtk.Align.CENTER)
-        self.cores_pill = make_count_label("Awaiting Tier 2")
-        cores_hdr.append(cores_title)
-        cores_hdr.append(self.cores_pill)
-        self.cores_src_lbl = Gtk.Label(label="/sys/class/hwmon/*/temp*_input")
-        self.cores_src_lbl.add_css_class("lsg-mono-muted")
-        self.cores_src_lbl.set_xalign(0.0)
-        self.cores_src_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self.cores_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        cores_card.set_tooltip_text("/sys/class/hwmon/.../temp*_input")
-        cores_card.append(cores_hdr)
-        cores_card.append(self.cores_src_lbl)
-        cores_card.append(self.cores_box)
-        self.root.append(cores_card)
+        # Core temperatures
+        sec_cores = make_section("Core temperatures", count="", spacing=10)
+        self.cores_sec_box = sec_cores.box
+        self.cores_sec_box.set_tooltip_text("/sys/class/hwmon/*/temp*_input")
+        assert sec_cores.count is not None
+        self.cores_pill = sec_cores.count
+        self.cores_pill.set_visible(False)
+        self.cores_kind_hint = Gtk.Label(label="P = performance core, E = efficiency core")
+        self.cores_kind_hint.add_css_class("lsg-muted")
+        self.cores_kind_hint.set_xalign(0.0)
+        self.cores_kind_hint.set_wrap(True)
+        self.cores_kind_hint.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.cores_kind_hint.set_visible(False)
+        sec_cores.header.append(self.cores_kind_hint)
+        self.cores_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        sec_cores.box.append(self.cores_box)
+        self.root.append(sec_cores.box)
 
         self._cores_sig: Any = None
         self._core_group_boxes: dict[str, Gtk.Box] = {}
         self._core_widgets: dict[tuple[Any, str], tuple[Gtk.Box, Gtk.Label, Gtk.ProgressBar]] = {}
 
-        # Matrix Card 2: Logical CPU Load & Frequency
-        cpus_card = make_card(spacing=10)
-        cpus_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        cpus_title = make_section_label("Logical CPU load & frequency")
-        cpus_title.set_hexpand(True)
-        cpus_title.set_valign(Gtk.Align.CENTER)
-        self.cpus_pill = make_count_label("0 CPUs")
-        cpus_hdr.append(cpus_title)
-        cpus_hdr.append(self.cpus_pill)
-        cpus_src = Gtk.Label(label="/proc/stat · /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
-        cpus_src.add_css_class("lsg-mono-muted")
-        cpus_src.set_xalign(0.0)
-        cpus_src.set_ellipsize(Pango.EllipsizeMode.END)
+        # Processor load and speed
+        sec_cpus = make_section("Processor load and speed", count="", spacing=10)
+        self.cpus_sec_box = sec_cpus.box
+        self.cpus_sec_box.set_tooltip_text("/proc/stat + /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
+        assert sec_cpus.count is not None
+        self.cpus_pill = sec_cpus.count
+        self.cpus_pill.set_visible(False)
+        self.cpus_kind_hint = Gtk.Label(label="P = performance core, E = efficiency core")
+        self.cpus_kind_hint.add_css_class("lsg-muted")
+        self.cpus_kind_hint.set_xalign(0.0)
+        self.cpus_kind_hint.set_wrap(True)
+        self.cpus_kind_hint.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.cpus_kind_hint.set_visible(False)
+        sec_cpus.header.append(self.cpus_kind_hint)
         self.cpus_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        cpus_card.set_tooltip_text("/proc/stat + /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
-        cpus_card.append(cpus_hdr)
-        cpus_card.append(cpus_src)
-        cpus_card.append(self.cpus_box)
-        self.root.append(cpus_card)
+        sec_cpus.box.append(self.cpus_box)
+        self.root.append(sec_cpus.box)
 
         self._cpus_sig: Any = None
         self._cpu_widgets: dict[int, tuple[Gtk.Box, Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = {}
 
-        # Matrix Card 3: C-State Residency (cpuidle)
-        cstate_card = make_card(spacing=8)
-        cstate_hdr = WrapRow(8)
-        cstate_title = make_section_label("C-state residency (cpuidle)")
-        cstate_title.set_hexpand(True)
-        cstate_title.set_valign(Gtk.Align.CENTER)
-        self.cstate_summary_lbl = Gtk.Label(label="Sampling deltas...")
+        # Time spent idle
+        sec_idle = make_section("Time spent idle", spacing=10)
+        self.idle_sec_box = sec_idle.box
+        self.idle_sec_box.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
+        self.cstate_summary_lbl = Gtk.Label(label="")
         self.cstate_summary_lbl.add_css_class("lsg-num")
         self.cstate_summary_lbl.add_css_class("lsg-muted")
-        cstate_hdr.append(cstate_title)
-        cstate_hdr.append(self.cstate_summary_lbl)
+        self.cstate_summary_lbl.set_visible(False)
+        sec_idle.header.append(self.cstate_summary_lbl)
 
-        cstate_src = Gtk.Label(label="/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
-        cstate_src.add_css_class("lsg-mono-muted")
-        cstate_src.set_xalign(0.0)
-        cstate_src.set_ellipsize(Pango.EllipsizeMode.END)
         self.cstate_bar = _CStateResidencyBar()
         self.cstate_bar.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
-        cstate_card.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
+        self.cstate_bar.set_visible(False)
 
-        leg_row = WrapRow(12)
-        self.leg_c0 = LegendItem("C0 Active", "idle_0", square=True)
-        self.leg_c1 = LegendItem("C1", "idle_1", square=True)
-        self.leg_c6 = LegendItem("C6", "idle_2", square=True)
-        self.leg_c8 = LegendItem("C8/C10", "idle_3", square=True)
+        self.cstate_leg_row = WrapRow(12)
+        self.leg_c0 = LegendItem("Active (C0)", "idle_0", square=True)
+        self.leg_c1 = LegendItem("Light idle (C1)", "idle_1", square=True)
+        self.leg_c6 = LegendItem("Deep idle (C6)", "idle_2", square=True)
+        self.leg_c8 = LegendItem("Deepest idle (C8\u2013C10)", "idle_3", square=True)
         for leg in (self.leg_c0, self.leg_c1, self.leg_c6, self.leg_c8):
-            leg_row.append(leg)
+            self.cstate_leg_row.append(leg)
+        self.cstate_leg_row.set_visible(False)
 
-        self.cstate_raw_lbl = Gtk.Label(label="Waiting for Tier 2 cpuidle delta samples...")
-        self.cstate_raw_lbl.add_css_class("lsg-mono-muted")
-        self.cstate_raw_lbl.set_xalign(0.0)
-        self.cstate_raw_lbl.set_wrap(True)
+        self.cstate_empty_lbl = Gtk.Label(label="Waiting for the first detailed readings")
+        self.cstate_empty_lbl.add_css_class("lsg-muted")
+        self.cstate_empty_lbl.set_xalign(0.0)
+        self.cstate_empty_lbl.set_wrap(True)
+        self.cstate_empty_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
-        cstate_card.append(cstate_hdr)
-        cstate_card.append(cstate_src)
-        cstate_card.append(self.cstate_bar)
-        cstate_card.append(leg_row)
-        cstate_card.append(self.cstate_raw_lbl)
-        self.root.append(cstate_card)
+        sec_idle.box.append(self.cstate_bar)
+        sec_idle.box.append(self.cstate_leg_row)
+        sec_idle.box.append(self.cstate_empty_lbl)
+        self.root.append(sec_idle.box)
 
         # Bottom 2-column grid: Sensors & Filesystems
         bottom = Columns((2, 1), 21, spacing=20)
@@ -797,7 +791,7 @@ class HardwarePage:
             empty_text="No readings yet",
         )
 
-        self._update_silicon_matrix(deep, cfg)
+        self._update_silicon_matrix(deep, cfg, daemon_up=daemon_up)
 
         cpu_t = cfg["thresholds"]["cpu"]
         gpu_t = cfg["thresholds"]["gpu"]
@@ -964,30 +958,56 @@ class HardwarePage:
                 else:
                     sub.add_css_class("lsg-muted")
 
-    def _update_silicon_matrix(self, deep: dict[str, Any] | None, cfg: dict[str, Any]) -> None:
+    def _update_silicon_matrix(
+        self,
+        deep: dict[str, Any] | None,
+        cfg: dict[str, Any],
+        daemon_up: bool = True,
+    ) -> None:
         cores = (deep.get("cores") or []) if isinstance(deep, dict) else []
         cpus = (deep.get("cpus") or []) if isinstance(deep, dict) else []
         deep_missing = not isinstance(deep, dict)
-        self._update_core_thermals(cores, deep_missing, cfg)
-        self._update_logical_cpus(cpus, deep_missing)
-        self._update_cstates(cpus, deep_missing)
+        has_core_pe = any(str(c.get("kind", "")).upper() in ("P", "E") for c in cores)
+        has_cpu_pe = any(str(c.get("kind", "")).upper() in ("P", "E") for c in cpus)
+        self.cores_kind_hint.set_visible(has_core_pe)
+        self.cpus_kind_hint.set_visible(has_cpu_pe and not has_core_pe)
+        self._update_core_thermals(cores, deep_missing, cfg, daemon_up=daemon_up)
+        self._update_logical_cpus(cpus, deep_missing, daemon_up=daemon_up)
+        self._update_cstates(cpus, deep_missing, daemon_up=daemon_up)
 
-    def _update_core_thermals(self, cores: list[dict[str, Any]], deep_missing: bool, cfg: dict[str, Any]) -> None:
+    def _update_core_thermals(
+        self,
+        cores: list[dict[str, Any]],
+        deep_missing: bool,
+        cfg: dict[str, Any],
+        daemon_up: bool = True,
+    ) -> None:
         if not cores:
-            empty_sig = ("empty", deep_missing)
+            empty_sig = ("empty", daemon_up, deep_missing)
             if self._cores_sig != empty_sig:
                 clear_box(self.cores_box)
                 self._core_widgets.clear()
                 self._core_group_boxes.clear()
-                msg = "Waiting for Tier 2 hardware telemetry..." if deep_missing else "No per-core thermal sensors detected."
+                if not daemon_up:
+                    msg = "No core temperatures yet. The background service is not running."
+                elif deep_missing:
+                    msg = "Waiting for the first detailed readings"
+                else:
+                    msg = "This machine reports no per-core temperatures"
                 lbl = Gtk.Label(label=msg)
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
                 lbl.set_wrap(True)
+                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 self.cores_box.append(lbl)
                 self._cores_sig = empty_sig
-            self.cores_pill.set_text("Awaiting Tier 2" if deep_missing else "0 cores")
-            self.cores_src_lbl.set_text("/sys/class/hwmon/*/temp*_input")
+            if daemon_up and not deep_missing:
+                self.cores_pill.set_text("0 cores")
+                self.cores_pill.set_visible(True)
+            else:
+                self.cores_pill.set_text("")
+                self.cores_pill.set_visible(False)
+            self.cores_sec_box.set_tooltip_text("/sys/class/hwmon/*/temp*_input")
             return
 
         sig = tuple((c.get("core_id"), str(c.get("kind", "unknown")), str(c.get("label", ""))) for c in cores)
@@ -996,37 +1016,36 @@ class HardwarePage:
             self._core_widgets.clear()
             self._core_group_boxes.clear()
             for group_name, group_cores in _group_cores_by_kind(cores):
-                grp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                grp_lbl = Gtk.Label(label=f"{group_name} ({len(group_cores)})")
+                grp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                group_title = _CORE_GROUP_TITLES.get(group_name, group_name)
+                grp_lbl = Gtk.Label(label=f"{group_title} ({len(group_cores)})")
                 grp_lbl.add_css_class("lsg-card-title")
                 grp_lbl.set_xalign(0.0)
                 grp_lbl.set_wrap(True)
                 grp_box.append(grp_lbl)
-                grid = Columns((4, 2, 1), 11, spacing=8)
+                grid = Columns((4, 2, 1), 11, spacing=18)
                 for idx, core in enumerate(group_cores):
                     kind = str(core.get("kind", "unknown")).upper()
                     lbl_text = str(core.get("label") or f"Core {core.get('core_id', idx)}")
-                    tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                    tile.add_css_class("lsg-core-tile")
-                    tile.add_css_class("lsg-core-tile-unavailable")
+                    tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
 
                     top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                     name_lbl = Gtk.Label(label=lbl_text)
-                    name_lbl.add_css_class("lsg-mono")
+                    name_lbl.add_css_class("lsg-num")
                     name_lbl.set_xalign(0.0)
-                    name_lbl.set_hexpand(True)
+                    name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
                     top.append(name_lbl)
 
                     if kind in ("P", "E"):
-                        k_badge = Gtk.Label(label=kind)
-                        k_badge.add_css_class("lsg-badge")
-                        k_badge.add_css_class("lsg-badge-p" if kind == "P" else "lsg-badge-e")
-                        top.append(k_badge)
+                        k_lbl = Gtk.Label(label=kind)
+                        k_lbl.add_css_class("lsg-muted")
+                        top.append(k_lbl)
 
                     temp_lbl = Gtk.Label()
                     temp_lbl.add_css_class("lsg-num")
                     temp_lbl.set_valign(Gtk.Align.CENTER)
                     temp_lbl.set_xalign(1.0)
+                    temp_lbl.set_hexpand(True)
                     set_reading(temp_lbl, "—", "UNAVAILABLE")
                     top.append(temp_lbl)
                     bar = make_progress_bar("OK")
@@ -1053,72 +1072,84 @@ class HardwarePage:
             set_reading(temp_lbl, f"{num:.1f}°C" if num is not None else "—", st)
             frac = max(0.0, min(1.0, (num - 20.0) / max(30.0, float(crit_c) - 10.0))) if num is not None else 0.0
             update_progress_bar(bar, frac, st)
-            for suf in ("ok", "warn", "crit", "unavailable"):
-                tile.remove_css_class(f"lsg-core-tile-{suf}")
-            tile.add_css_class(f"lsg-core-tile-{st.lower() if st in ('OK', 'WARN', 'CRIT') else 'unavailable'}")
             tile.set_tooltip_text(str(core.get("source") or "/sys/class/hwmon/.../temp*_input"))
 
-        self.cores_pill.set_text(f"{len(cores)} cores")
+        self.cores_pill.set_text("1 core" if len(cores) == 1 else f"{len(cores)} cores")
+        self.cores_pill.set_visible(True)
         first_src = cores[0].get("source")
         if isinstance(first_src, str) and first_src:
-            self.cores_src_lbl.set_text(f"{Path(first_src).parent}/temp*_input")
+            self.cores_sec_box.set_tooltip_text(f"{Path(first_src).parent}/temp*_input")
 
-    def _update_logical_cpus(self, cpus: list[dict[str, Any]], deep_missing: bool) -> None:
+    def _update_logical_cpus(
+        self,
+        cpus: list[dict[str, Any]],
+        deep_missing: bool,
+        daemon_up: bool = True,
+    ) -> None:
         if not cpus:
-            empty_sig = ("empty", deep_missing)
+            empty_sig = ("empty", daemon_up, deep_missing)
             if self._cpus_sig != empty_sig:
                 clear_box(self.cpus_box)
                 self._cpu_widgets.clear()
-                msg = "Waiting for Tier 2 hardware telemetry..." if deep_missing else "No logical CPU metrics available."
+                if not daemon_up:
+                    msg = "No CPU readings yet. The background service is not running."
+                elif deep_missing:
+                    msg = "Waiting for the first detailed readings"
+                else:
+                    msg = "This machine reports no logical CPU readings"
                 lbl = Gtk.Label(label=msg)
                 lbl.add_css_class("lsg-muted")
                 lbl.set_xalign(0.0)
                 lbl.set_wrap(True)
+                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 self.cpus_box.append(lbl)
                 self._cpus_sig = empty_sig
-            self.cpus_pill.set_text("Awaiting Tier 2" if deep_missing else "0 CPUs")
+            if daemon_up and not deep_missing:
+                self.cpus_pill.set_text("0 logical CPUs")
+                self.cpus_pill.set_visible(True)
+            else:
+                self.cpus_pill.set_text("")
+                self.cpus_pill.set_visible(False)
             return
 
         sig = tuple((int(c["cpu_id"]), str(c.get("kind", "unknown"))) for c in cpus)
         if sig != self._cpus_sig:
             clear_box(self.cpus_box)
             self._cpu_widgets.clear()
-            grid = Columns((4, 2, 1), 11, spacing=8)
+            grid = Columns((4, 2, 1), 11, spacing=18)
             for cpu in cpus:
                 cpu_id = int(cpu["cpu_id"])
                 kind = str(cpu.get("kind", "unknown")).upper()
                 cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-                cell.add_css_class("lsg-cpu-cell")
                 cell.set_tooltip_text(
                     f"/proc/stat (cpu{cpu_id}) + /sys/devices/system/cpu/cpu{cpu_id}/cpufreq/scaling_cur_freq"
                 )
 
                 top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 id_lbl = Gtk.Label(label=f"cpu{cpu_id}")
-                id_lbl.add_css_class("lsg-mono")
+                id_lbl.add_css_class("lsg-num")
                 id_lbl.set_xalign(0.0)
                 top.append(id_lbl)
 
                 if kind in ("P", "E"):
-                    tag = Gtk.Label(label=kind)
-                    tag.add_css_class("lsg-badge")
-                    tag.add_css_class("lsg-badge-p" if kind == "P" else "lsg-badge-e")
-                    top.append(tag)
+                    k_lbl = Gtk.Label(label=kind)
+                    k_lbl.add_css_class("lsg-muted")
+                    top.append(k_lbl)
 
-                freq_lbl = Gtk.Label(label="— MHz")
+                freq_lbl = Gtk.Label()
                 freq_lbl.add_css_class("lsg-num")
-                freq_lbl.add_css_class("lsg-muted")
                 freq_lbl.set_xalign(1.0)
                 freq_lbl.set_hexpand(True)
+                set_reading(freq_lbl, "—", "UNAVAILABLE")
                 top.append(freq_lbl)
 
-                bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                 bar = make_progress_bar("OK")
-                pct_lbl = Gtk.Label(label="—%")
+                pct_lbl = Gtk.Label()
                 pct_lbl.add_css_class("lsg-num")
-                pct_lbl.add_css_class("lsg-muted")
-                pct_lbl.set_width_chars(5)
+                pct_lbl.set_width_chars(4)
                 pct_lbl.set_xalign(1.0)
+                set_reading(pct_lbl, "—", "UNAVAILABLE")
                 bot.append(bar)
                 bot.append(pct_lbl)
 
@@ -1129,43 +1160,68 @@ class HardwarePage:
             self.cpus_box.append(grid)
             self._cpus_sig = sig
 
-        self.cpus_pill.set_text(f"{len(cpus)} CPUs")
+        self.cpus_pill.set_text("1 logical CPU" if len(cpus) == 1 else f"{len(cpus)} logical CPUs")
+        self.cpus_pill.set_visible(True)
         for cpu in cpus:
             cpu_id = int(cpu["cpu_id"])
             _, freq_lbl, bar, pct_lbl = self._cpu_widgets[cpu_id]
             freq = cpu.get("freq_mhz")
-            freq_lbl.set_text(f"{int(round(freq))} MHz" if isinstance(freq, (int, float)) else "— MHz")
+            if isinstance(freq, (int, float)):
+                set_reading(freq_lbl, f"{int(round(freq))} MHz", "OK")
+            else:
+                set_reading(freq_lbl, "—", "UNAVAILABLE")
             util = cpu.get("util_pct")
             if isinstance(util, (int, float)):
                 u = float(util)
-                st = "CRIT" if u >= 90.0 else ("WARN" if u >= 70.0 else "OK")
-                update_progress_bar(bar, u / 100.0, st)
-                pct_lbl.set_text(f"{u:.0f}%")
+                update_progress_bar(bar, u / 100.0, "OK")
+                set_reading(pct_lbl, f"{u:.0f}%", "OK")
             else:
                 update_progress_bar(bar, 0.0, "UNAVAILABLE")
-                pct_lbl.set_text("—%")
+                set_reading(pct_lbl, "—", "UNAVAILABLE")
 
-    def _update_cstates(self, cpus: list[dict[str, Any]], deep_missing: bool) -> None:
+    def _update_cstates(
+        self,
+        cpus: list[dict[str, Any]],
+        deep_missing: bool,
+        daemon_up: bool = True,
+    ) -> None:
         agg = _aggregate_cstate_residency(cpus)
         if agg is None:
             self.cstate_bar.set_buckets(None)
-            self.cstate_summary_lbl.set_text("Awaiting Tier 2" if deep_missing else "Sampling cpuidle deltas...")
+            self.cstate_bar.set_visible(False)
+            self.cstate_leg_row.set_visible(False)
+            self.cstate_summary_lbl.set_text("")
+            self.cstate_summary_lbl.set_visible(False)
+            self.cstate_summary_lbl.set_tooltip_text(None)
+            self.cstate_bar.set_tooltip_text("/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
             for leg in (self.leg_c0, self.leg_c1, self.leg_c6, self.leg_c8):
                 leg.set_value("—")
-            self.cstate_raw_lbl.set_text("Waiting for Tier 2 cpuidle delta samples...")
+            if not daemon_up:
+                self.cstate_empty_lbl.set_text("No idle-state readings yet. The background service is not running.")
+            elif deep_missing or cpus:
+                self.cstate_empty_lbl.set_text("Waiting for the first detailed readings")
+            else:
+                self.cstate_empty_lbl.set_text("This machine reports no idle-state readings")
+            self.cstate_empty_lbl.set_visible(True)
             return
+
+        self.cstate_empty_lbl.set_visible(False)
+        self.cstate_bar.set_visible(True)
+        self.cstate_leg_row.set_visible(True)
+        self.cstate_summary_lbl.set_visible(True)
 
         buckets, raw_avg = agg
         self.cstate_bar.set_buckets(buckets)
         c0 = buckets["C0 Active"]
         idle = max(0.0, 100.0 - c0)
-        self.cstate_summary_lbl.set_text(f"C0 {c0:.1f}% · Idle {idle:.1f}%")
+        self.cstate_summary_lbl.set_text(f"{c0:.1f}% active, {idle:.1f}% idle")
         self.leg_c0.set_value(f"{buckets['C0 Active']:.1f}%")
         self.leg_c1.set_value(f"{buckets['C1']:.1f}%")
         self.leg_c6.set_value(f"{buckets['C6']:.1f}%")
         self.leg_c8.set_value(f"{buckets['C8/C10']:.1f}%")
-        raw_str = " · ".join(f"{k} {v:.1f}%" for k, v in raw_avg.items())
-        self.cstate_raw_lbl.set_text(f"Kernel states: {raw_str}")
+        raw_str = ", ".join(f"{k} {v:.1f}%" for k, v in raw_avg.items())
+        self.cstate_summary_lbl.set_tooltip_text(f"Kernel states: {raw_str}")
+        self.cstate_bar.set_tooltip_text(f"Kernel states: {raw_str}\n/sys/devices/system/cpu/cpu*/cpuidle/state*/time")
 
 
 class ProtectionPage:

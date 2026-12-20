@@ -915,7 +915,7 @@ hw.update({
 }, cfg)
 assert hw.cores_pill.get_visible() is True and hw.cores_pill.get_text() == '2 cores'
 assert not any(c.startswith('lsg-pill') or c.startswith('lsg-status-') for c in hw.cores_pill.get_css_classes())
-assert hw.cpus_pill.get_visible() is True and hw.cpus_pill.get_text() == '1 CPUs'
+assert hw.cpus_pill.get_visible() is True and hw.cpus_pill.get_text() == '1 logical CPU'
 c0_lbl = hw._core_widgets[(0, 'Core 0')][1]
 c1_lbl = hw._core_widgets[(1, 'Core 1')][1]
 assert c0_lbl.get_visible() is True and c0_lbl.get_text() == '60.0°C' and not c0_lbl.has_css_class('lsg-pill')
@@ -1523,4 +1523,147 @@ hw.update({'daemon_up': False, 'readings': {}, 'deep': None, 'series': {}}, cfg)
 empty_fs_text = visible_texts(hw.fs_box)[0]
 assert 'No disks reported yet' in empty_fs_text
 assert 'not running' in empty_fs_text
+""")
+
+
+def test_hardware_cores_cpus_and_idle_states():
+    run_gtk("""
+from lsg.common.config import load_config
+from lsg.ui.pages import HardwarePage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def ancestor_is_card(w):
+    cur = w.get_parent()
+    while cur is not None:
+        if cur.has_css_class('lsg-card') or cur.has_css_class('lsg-card-elevated'):
+            return True
+        cur = cur.get_parent()
+    return False
+
+cfg = load_config()
+hw = HardwarePage(cfg)
+
+for w in (hw.cores_box, hw.cpus_box, hw.cstate_bar):
+    assert not ancestor_is_card(w), w
+
+# Waiting state when service is running without detailed readings yet
+hw.update({'daemon_up': True, 'readings': {}, 'deep': None, 'series': {}}, cfg)
+init_texts = visible_texts(hw.root)
+assert 'Silicon & thermal matrix' not in init_texts
+assert 'Core temperatures' in init_texts
+assert 'Processor load and speed' in init_texts
+assert 'Time spent idle' in init_texts
+assert not any('tier' in t.lower() for t in init_texts)
+assert not any(t.startswith('/sys') or t.startswith('/proc') for t in init_texts)
+assert init_texts.count('Waiting for the first detailed readings') == 3
+assert not hw.cores_pill.get_visible()
+assert not hw.cpus_pill.get_visible()
+assert not hw.cstate_bar.get_visible()
+
+# Service not running
+hw.update({'daemon_up': False, 'readings': {}, 'deep': None, 'series': {}}, cfg)
+offline_texts = visible_texts(hw.root)
+assert not any('tier' in t.lower() for t in offline_texts)
+assert any('not running' in t for t in visible_texts(hw.cores_box))
+assert any('not running' in t for t in visible_texts(hw.cpus_box))
+assert 'not running' in hw.cstate_empty_lbl.get_text()
+
+# No per-core sensors reported while service is running
+hw.update({'daemon_up': True, 'readings': {}, 'deep': {'cores': [], 'cpus': []}, 'series': {}}, cfg)
+assert visible_texts(hw.cores_box) == ['This machine reports no per-core temperatures']
+assert hw.cores_pill.get_visible() and hw.cores_pill.get_text() == '0 cores'
+assert hw.cpus_pill.get_visible() and hw.cpus_pill.get_text() == '0 logical CPUs'
+
+# Populated cores, logical CPUs, and idle states
+cores = [
+    {'core_id': i, 'kind': 'P' if i < 6 else 'E', 'label': f'Core {i}', 'temp_c': 60.0 + i * 3.0, 'source': '/sys/class/hwmon/hwmon6/temp2_input'}
+    for i in range(10)
+]
+cores[9]['temp_c'] = 96.0
+cpus = [
+    {
+        'cpu_id': i,
+        'kind': 'P' if i < 12 else 'E',
+        'freq_mhz': 1400.0 + i * 150.0,
+        'util_pct': 98.0 if i == 0 else (75.0 if i == 1 else 20.0),
+        'cstate_pct': {'C0': 20.0, 'POLL': 2.0, 'C1E': 8.0, 'C6': 30.0, 'C8': 20.0, 'C10': 20.0},
+    }
+    for i in range(16)
+]
+hw.update({'daemon_up': True, 'readings': {}, 'deep': {'cores': cores, 'cpus': cpus}, 'series': {}}, cfg)
+
+pop_texts = visible_texts(hw.root)
+assert not any('tier' in t.lower() for t in pop_texts)
+assert not any(t.startswith('/sys') or t.startswith('/proc') or t.startswith('Kernel states:') for t in pop_texts)
+assert hw.cores_pill.get_text() == '10 cores'
+assert hw.cpus_pill.get_text() == '16 logical CPUs'
+assert not any(c.startswith('lsg-pill') or c.startswith('lsg-status-') for c in hw.cores_pill.get_css_classes())
+assert not any(c.startswith('lsg-pill') or c.startswith('lsg-status-') for c in hw.cpus_pill.get_css_classes())
+
+assert 'Performance cores (6)' in pop_texts
+assert 'Efficiency cores (4)' in pop_texts
+assert set(hw._core_group_boxes) == {'P-cores', 'E-cores'}
+assert pop_texts.count('P = performance core, E = efficiency core') == 1
+
+# Core tiles have no box classes and temperature uses plain text below threshold
+for tile, temp_lbl, bar in hw._core_widgets.values():
+    assert not any(c.startswith('lsg-core-tile') or c.startswith('lsg-card') for c in tile.get_css_classes())
+    for w in walk(tile):
+        assert not w.has_css_class('lsg-badge') and not w.has_css_class('lsg-badge-p') and not w.has_css_class('lsg-badge-e')
+
+c0_tile, c0_temp, c0_bar = hw._core_widgets[(0, 'Core 0')]
+assert c0_temp.get_text() == '60.0°C'
+assert not any(c0_temp.has_css_class(c) for c in ('lsg-status-ok', 'lsg-status-warn', 'lsg-status-crit'))
+assert not c0_bar.has_css_class('lsg-bar-warn') and not c0_bar.has_css_class('lsg-bar-crit')
+assert '/sys/class/hwmon/hwmon6' in (c0_tile.get_tooltip_text() or '')
+
+c8_tile, c8_temp, c8_bar = hw._core_widgets[(8, 'Core 8')]
+assert c8_temp.has_css_class('lsg-status-warn') and c8_bar.has_css_class('lsg-bar-warn')
+c9_tile, c9_temp, c9_bar = hw._core_widgets[(9, 'Core 9')]
+assert c9_temp.has_css_class('lsg-status-crit') and c9_bar.has_css_class('lsg-bar-crit')
+
+# Logical CPU cells have no boxes and keep neutral bars even at 75% and 98% load
+for cpu_id, (cell, freq_lbl, bar, pct_lbl) in hw._cpu_widgets.items():
+    assert not any(c.startswith('lsg-cpu-cell') or c.startswith('lsg-card') for c in cell.get_css_classes())
+    assert not bar.has_css_class('lsg-bar-warn') and not bar.has_css_class('lsg-bar-crit')
+    assert not pct_lbl.has_css_class('lsg-status-warn') and not pct_lbl.has_css_class('lsg-status-crit')
+    assert '/proc/stat' in (cell.get_tooltip_text() or '')
+    for w in walk(cell):
+        assert not w.has_css_class('lsg-badge') and not w.has_css_class('lsg-badge-p') and not w.has_css_class('lsg-badge-e')
+
+# Missing speed and load normalize to plain '—'
+hw.update({
+    'daemon_up': True,
+    'readings': {},
+    'deep': {'cores': [], 'cpus': [{'cpu_id': 0, 'kind': 'P', 'freq_mhz': None, 'util_pct': None}]},
+    'series': {},
+}, cfg)
+assert visible_texts(hw.root).count('P = performance core, E = efficiency core') == 1
+_, miss_freq, miss_bar, miss_pct = hw._cpu_widgets[0]
+assert miss_freq.get_text() == '—' and miss_freq.has_css_class('lsg-status-unavailable')
+assert miss_pct.get_text() == '—' and miss_pct.has_css_class('lsg-status-unavailable')
+assert not miss_bar.has_css_class('lsg-bar-warn') and not miss_bar.has_css_class('lsg-bar-crit')
+
+# Idle summary, plain-word legend labels, C10 bucket placement, and kernel-state tooltip
+hw.update({'daemon_up': True, 'readings': {}, 'deep': {'cores': cores, 'cpus': cpus}, 'series': {}}, cfg)
+assert hw.cstate_bar.get_visible() and hw.cstate_leg_row.get_visible()
+assert hw.cstate_summary_lbl.get_text() == '20.0% active, 80.0% idle'
+assert hw.leg_c0.name_lbl.get_text() == 'Active (C0)' and hw.leg_c0.val_lbl.get_text() == '20.0%'
+assert hw.leg_c1.name_lbl.get_text() == 'Light idle (C1)' and hw.leg_c1.val_lbl.get_text() == '10.0%'
+assert hw.leg_c6.name_lbl.get_text() == 'Deep idle (C6)' and hw.leg_c6.val_lbl.get_text() == '30.0%'
+assert hw.leg_c8.name_lbl.get_text() == 'Deepest idle (C8\u2013C10)' and hw.leg_c8.val_lbl.get_text() == '40.0%'
+bar_tip = hw.cstate_bar.get_tooltip_text() or ''
+assert 'Kernel states:' in bar_tip and 'C10 20.0%' in bar_tip and '/sys/devices/system/cpu/cpu*/cpuidle/state*/time' in bar_tip
+assert 'Kernel states:' in (hw.cstate_summary_lbl.get_tooltip_text() or '')
+
+assert hw.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
 """)
