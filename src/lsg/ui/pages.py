@@ -40,6 +40,7 @@ from lsg.ui.widgets import (
     make_severity_tag,
     make_status_pill,
     metric_status,
+    normalize_telemetry_value,
     reading_num,
     set_reading,
     update_dot,
@@ -208,6 +209,29 @@ def _tag_label_for_status(status: str) -> str:
     if status == "WARN":
         return "Warning"
     return ""
+
+
+def _format_sensor_reading(readings: dict[str, Any], key: str) -> tuple[str, str]:
+    text, status = format_reading(readings, key)
+    if status == "SUSPENDED":
+        return "Asleep", "SUSPENDED"
+    if status == "OK":
+        r = readings.get(key) or {}
+        unit = str(r.get("unit") or "")
+        if unit and unit not in ("°C", "%", "s"):
+            return normalize_telemetry_value(f"{r['value']} {unit}", "OK")
+    return text, status
+
+
+def _sensor_threshold_pct(readings: dict[str, Any], pct_key: str, used_key: str, total_key: str) -> float | None:
+    pct = reading_num(readings, pct_key)
+    if pct is not None:
+        return pct
+    used = reading_num(readings, used_key)
+    total = reading_num(readings, total_key)
+    if used is not None and total is not None and total > 0:
+        return (used / total) * 100.0
+    return None
 
 
 class OverviewPage:
@@ -538,62 +562,53 @@ class OverviewPage:
 
 
 class HardwarePage:
-    """Dedicated live telemetry charts + persistent 2-column sensor & filesystem cards."""
+    """Hardware telemetry charts, core/CPU matrix, sensors, and filesystem capacity."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
-        # Top Charts
-        charts_grid = Columns((2, 1), 24)
+        # Top Charts (plain sections without cards; plot area is the box)
+        charts_grid = Columns((2, 1), 24, spacing=20)
 
-        # Card 1: CPU
-        c_cpu = make_card(spacing=8)
-        h_cpu = WrapRow(12)
-        l_cpu = make_section_label("CPU thermal & utilization")
-        l_cpu.set_hexpand(True)
-        self.leg_cpu_t = LegendItem("Temp", "series_cpu")
-        self.leg_cpu_u = LegendItem("Util", "series_cpu", dashed=True)
-        h_cpu.append(l_cpu)
-        h_cpu.append(self.leg_cpu_t)
-        h_cpu.append(self.leg_cpu_u)
+        sec_cpu = make_section("CPU temperature and load", spacing=10)
+        cpu_leg = WrapRow(12)
+        self.leg_cpu_t = LegendItem("Temp (°C)", "series_cpu")
+        self.leg_cpu_u = LegendItem("Load (%)", "series_cpu", dashed=True)
+        cpu_leg.append(self.leg_cpu_t)
+        cpu_leg.append(self.leg_cpu_u)
         self.chart_cpu = MultiSeriesChart(height=155, unit="")
-        c_cpu.append(h_cpu)
-        c_cpu.append(self.chart_cpu)
-        charts_grid.append(c_cpu)
+        self.chart_cpu.set_series_list([], empty_text="No readings yet")
+        sec_cpu.box.append(cpu_leg)
+        sec_cpu.box.append(self.chart_cpu)
+        charts_grid.append(sec_cpu.box)
 
-        # Card 2: GPU
-        c_gpu = make_card(spacing=8)
-        h_gpu = WrapRow(12)
-        l_gpu = make_section_label("NVIDIA dGPU telemetry")
-        l_gpu.set_hexpand(True)
-        self.leg_gpu_t = LegendItem("Temp", "series_gpu")
-        self.leg_gpu_u = LegendItem("Util", "series_gpu", dashed=True)
-        self.leg_gpu_v = LegendItem("VRAM%", "series_memory")
-        h_gpu.append(l_gpu)
-        h_gpu.append(self.leg_gpu_t)
-        h_gpu.append(self.leg_gpu_u)
-        h_gpu.append(self.leg_gpu_v)
+        sec_gpu = make_section("GPU temperature, load and memory", spacing=10)
+        gpu_leg = WrapRow(12)
+        self.leg_gpu_t = LegendItem("Temp (°C)", "series_gpu")
+        self.leg_gpu_u = LegendItem("Load (%)", "series_gpu", dashed=True)
+        self.leg_gpu_v = LegendItem("VRAM (%)", "series_memory")
+        gpu_leg.append(self.leg_gpu_t)
+        gpu_leg.append(self.leg_gpu_u)
+        gpu_leg.append(self.leg_gpu_v)
         self.chart_gpu = MultiSeriesChart(height=155, unit="")
-        c_gpu.append(h_gpu)
-        c_gpu.append(self.chart_gpu)
-        charts_grid.append(c_gpu)
+        self.chart_gpu.set_series_list([], empty_text="No readings yet")
+        sec_gpu.box.append(gpu_leg)
+        sec_gpu.box.append(self.chart_gpu)
+        charts_grid.append(sec_gpu.box)
         self.root.append(charts_grid)
 
-        # Card 3: Memory & Swap full-width chart
-        c_mem = make_card(spacing=8)
-        h_mem = WrapRow(12)
-        l_mem = make_section_label("Memory & swap utilization")
-        l_mem.set_hexpand(True)
+        sec_mem = make_section("Memory and swap", spacing=10)
+        mem_leg = WrapRow(12)
         self.leg_mem_u = LegendItem("RAM", "series_memory")
         self.leg_swap_u = LegendItem("Swap", "series_memory", dashed=True)
-        h_mem.append(l_mem)
-        h_mem.append(self.leg_mem_u)
-        h_mem.append(self.leg_swap_u)
+        mem_leg.append(self.leg_mem_u)
+        mem_leg.append(self.leg_swap_u)
+        sec_mem.header.append(mem_leg)
         self.chart_mem = MultiSeriesChart(height=140, unit="%")
-        c_mem.append(h_mem)
-        c_mem.append(self.chart_mem)
-        self.root.append(c_mem)
+        self.chart_mem.set_series_list([], empty_text="No readings yet")
+        sec_mem.box.append(self.chart_mem)
+        self.root.append(sec_mem.box)
 
         # Silicon & Thermal Matrix (Tier 2 hardware scope)
         self.root.append(make_section_label("Silicon & thermal matrix"))
@@ -686,47 +701,50 @@ class HardwarePage:
         self.root.append(cstate_card)
 
         # Bottom 2-column grid: Sensors & Filesystems
-        bottom = Columns((2, 1), 21)
+        bottom = Columns((2, 1), 21, spacing=20)
 
-        sensor_card = make_card(spacing=8)
-        sensor_card.append(make_section_label("Live hardware sensors"))
+        sensor_sec = make_section("Live hardware sensors", spacing=10)
+        sensor_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.sensor_rows: dict[str, TelemetryRow] = {}
         sensor_specs = [
-            ("CPU Utilization", "cpu.util_pct"),
-            ("CPU Effective Temp", "cpu.temp_c"),
-            ("CPU Package Peak", "cpu.package_temp_c"),
-            ("CPU Fan Speed", "fan.cpu_rpm"),
-            ("GPU Fan Speed", "fan.gpu_rpm"),
-            ("GPU Temperature", "gpu.temp_c"),
-            ("GPU Utilization", "gpu.util_pct"),
-            ("GPU VRAM Used", "gpu.vram_used_mib"),
-            ("GPU Power Draw", "gpu.power_w"),
-            ("GPU Power Limit", "gpu.power_limit_w"),
-            ("Memory Used", "memory.used_gib"),
-            ("Swap Used", "swap.used_pct"),
-            ("NVMe Temperature", "nvme.temp_c"),
-            ("1-Min Load Avg", "system.load_1m"),
-            ("System Uptime", "system.uptime_sec"),
+            ("CPU load", "cpu.util_pct"),
+            ("CPU temperature", "cpu.temp_c"),
+            ("CPU package temperature", "cpu.package_temp_c"),
+            ("CPU fan speed", "fan.cpu_rpm"),
+            ("GPU fan speed", "fan.gpu_rpm"),
+            ("GPU temperature", "gpu.temp_c"),
+            ("GPU load", "gpu.util_pct"),
+            ("GPU VRAM used", "gpu.vram_used_mib"),
+            ("GPU power draw", "gpu.power_w"),
+            ("GPU power limit", "gpu.power_limit_w"),
+            ("Memory used", "memory.used_gib"),
+            ("Swap used", "swap.used_pct"),
+            ("NVMe temperature", "nvme.temp_c"),
+            ("1-minute load average", "system.load_1m"),
+            ("System uptime", "system.uptime_sec"),
         ]
-        for lbl, key in sensor_specs:
+        for idx, (lbl, key) in enumerate(sensor_specs):
             row = TelemetryRow(lbl)
+            if idx < len(sensor_specs) - 1:
+                row.add_css_class("lsg-row-sep")
             self.sensor_rows[key] = row
-            sensor_card.append(row)
-        bottom.append(sensor_card)
+            sensor_list.append(row)
+        sensor_sec.box.append(sensor_list)
+        bottom.append(sensor_sec.box)
 
-        fs_card = make_card(spacing=10)
-        fs_card.append(make_section_label("Filesystem capacity"))
-        self.fs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        fs_card.append(self.fs_box)
-        self._fs_widgets: dict[str, tuple[Gtk.Label, Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = {}
-        bottom.append(fs_card)
+        fs_sec = make_section("Filesystem capacity", spacing=10)
+        self.fs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        fs_sec.box.append(self.fs_box)
+        self._fs_sig: Any = None
+        self._fs_widgets: dict[str, tuple[Gtk.Label, Gtk.Label, Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = {}
+        bottom.append(fs_sec.box)
 
         self.root.append(bottom)
 
     def cancel_animations(self) -> None:
         for ch in (self.chart_cpu, self.chart_gpu, self.chart_mem):
             ch.cancel_animation()
-        for _, _, bar, _ in self._fs_widgets.values():
+        for _, _, _, bar, _ in self._fs_widgets.values():
             if hasattr(bar, "cancel_animation"):
                 bar.cancel_animation()
         for _, _, bar in self._core_widgets.values():
@@ -741,105 +759,210 @@ class HardwarePage:
         readings = data["readings"]
         deep = data.get("deep")
         series = data.get("series", {})
+        daemon_up = bool(data.get("daemon_up", False))
 
-        self.leg_cpu_t.set_value(format_reading(readings, "cpu.temp_c")[0])
-        self.leg_cpu_u.set_value(format_reading(readings, "cpu.util_pct")[0])
-        self.chart_cpu.set_series_list([
-            ChartSeries("CPU Temp", _series_values(series, "cpu.temp_c"), "series_cpu", fill=True),
-            ChartSeries("CPU Util", _series_values(series, "cpu.util_pct"), "series_cpu", fill=False, dashed=True),
-        ])
+        self.leg_cpu_t.set_value(_format_sensor_reading(readings, "cpu.temp_c")[0])
+        self.leg_cpu_u.set_value(_format_sensor_reading(readings, "cpu.util_pct")[0])
+        self.chart_cpu.set_series_list(
+            [
+                ChartSeries("CPU temp (°C)", _series_values(series, "cpu.temp_c"), "series_cpu", unit="°C", fill=True),
+                ChartSeries("CPU load (%)", _series_values(series, "cpu.util_pct"), "series_cpu", unit="%", fill=False, dashed=True),
+            ],
+            empty_text="No readings yet",
+        )
 
-        gpu_txt, gpu_st = format_reading(readings, "gpu.temp_c")
+        gpu_txt, gpu_st = _format_sensor_reading(readings, "gpu.temp_c")
         self.leg_gpu_t.set_value(gpu_txt)
-        self.leg_gpu_v.set_value(format_reading(readings, "gpu.vram_pct")[0])
-        self.leg_gpu_u.set_value(format_reading(readings, "gpu.util_pct")[0])
+        self.leg_gpu_v.set_value(_format_sensor_reading(readings, "gpu.vram_pct")[0])
+        self.leg_gpu_u.set_value(_format_sensor_reading(readings, "gpu.util_pct")[0])
         if gpu_st == "SUSPENDED":
-            self.chart_gpu.set_series_list([], empty_text="dGPU Sleeping (D3cold) · Zero-Wake")
+            self.chart_gpu.set_series_list([], empty_text="GPU is asleep")
         else:
-            self.chart_gpu.set_series_list([
-                ChartSeries("GPU Temp", _series_values(series, "gpu.temp_c"), "series_gpu", fill=True),
-                ChartSeries("GPU Util", _series_values(series, "gpu.util_pct"), "series_gpu", fill=False, dashed=True),
-                ChartSeries("VRAM %", _series_values(series, "gpu.vram_pct"), "series_memory", fill=False),
-            ])
+            self.chart_gpu.set_series_list(
+                [
+                    ChartSeries("GPU temp (°C)", _series_values(series, "gpu.temp_c"), "series_gpu", unit="°C", fill=True),
+                    ChartSeries("GPU load (%)", _series_values(series, "gpu.util_pct"), "series_gpu", unit="%", fill=False, dashed=True),
+                    ChartSeries("GPU VRAM (%)", _series_values(series, "gpu.vram_pct"), "series_memory", unit="%", fill=False),
+                ],
+                empty_text="No readings yet",
+            )
 
-        self.leg_mem_u.set_value(format_reading(readings, "memory.used_pct")[0])
-        self.leg_swap_u.set_value(format_reading(readings, "swap.used_pct")[0])
-        self.chart_mem.set_series_list([
-            ChartSeries("RAM Used", _series_values(series, "memory.used_pct"), "series_memory", fill=True),
-            ChartSeries("Swap Used", _series_values(series, "swap.used_pct"), "series_memory", fill=False, dashed=True),
-        ])
+        self.leg_mem_u.set_value(_format_sensor_reading(readings, "memory.used_pct")[0])
+        self.leg_swap_u.set_value(_format_sensor_reading(readings, "swap.used_pct")[0])
+        self.chart_mem.set_series_list(
+            [
+                ChartSeries("RAM (%)", _series_values(series, "memory.used_pct"), "series_memory", unit="%", fill=True),
+                ChartSeries("Swap (%)", _series_values(series, "swap.used_pct"), "series_memory", unit="%", fill=False, dashed=True),
+            ],
+            empty_text="No readings yet",
+        )
 
         self._update_silicon_matrix(deep, cfg)
+
+        cpu_t = cfg["thresholds"]["cpu"]
+        gpu_t = cfg["thresholds"]["gpu"]
+        mem_t = cfg["thresholds"]["memory"]
 
         for key, row in self.sensor_rows.items():
             if key in ("fan.cpu_rpm", "fan.gpu_rpm"):
                 rpm = _extract_fan_rpm(readings, deep, "cpu" if key == "fan.cpu_rpm" else "gpu")
-                row.update(f"{rpm} RPM" if rpm is not None else "—", "OK" if rpm is not None else "UNAVAILABLE")
+                if rpm is not None:
+                    row.update(f"{rpm} RPM", "OK")
+                elif (readings.get(key) or {}).get("status") == "SUSPENDED":
+                    row.update("Asleep", "SUSPENDED")
+                else:
+                    row.update("—", "UNAVAILABLE")
             elif key == "system.uptime_sec":
                 r = readings.get(key)
                 if r and r.get("status") == "OK":
                     row.update(format_uptime(r.get("value")), "OK")
+                elif r and r.get("status") == "SUSPENDED":
+                    row.update("Asleep", "SUSPENDED")
                 else:
                     row.update("—", "UNAVAILABLE")
-            elif key == "cpu.package_temp_c" and key not in readings:
-                val, st = format_reading(readings, "cpu.temp_c")
-                row.update(val, st)
             else:
-                val, st = format_reading(readings, key)
+                src_key = "cpu.temp_c" if (key == "cpu.package_temp_c" and key not in readings) else key
+                val, raw_st = _format_sensor_reading(readings, src_key)
+                if src_key in ("cpu.temp_c", "cpu.package_temp_c"):
+                    st = metric_status(reading_num(readings, src_key), raw_st, cpu_t["warn_temp_c"], cpu_t["crit_temp_c"])
+                elif src_key == "gpu.temp_c":
+                    st = metric_status(reading_num(readings, src_key), raw_st, gpu_t["warn_temp_c"], gpu_t["crit_temp_c"])
+                elif src_key == "gpu.vram_used_mib":
+                    vram_pct = _sensor_threshold_pct(readings, "gpu.vram_pct", "gpu.vram_used_mib", "gpu.vram_total_mib")
+                    st = metric_status(vram_pct, raw_st, gpu_t["warn_vram_pct"], gpu_t["crit_vram_pct"])
+                elif src_key == "memory.used_gib":
+                    mem_pct = _sensor_threshold_pct(readings, "memory.used_pct", "memory.used_gib", "memory.total_gib")
+                    st = metric_status(mem_pct, raw_st, mem_t["warn_used_pct"], mem_t["crit_used_pct"])
+                else:
+                    st = raw_st
                 row.update(val, st)
 
-        # In-place / diffed filesystem cards
+        # In-place / diffed filesystem rows
         fs_keys = sorted(k for k, r in readings.items() if k.startswith("fs.") and isinstance(r.get("value"), dict))
-        if set(fs_keys) != set(self._fs_widgets):
+        if not fs_keys:
+            empty_sig = ("empty", daemon_up)
+            if self._fs_sig != empty_sig:
+                clear_box(self.fs_box)
+                self._fs_widgets.clear()
+                msg = (
+                    "No disks reported yet"
+                    if daemon_up
+                    else "No disks reported yet. The background service is not running."
+                )
+                lbl = Gtk.Label(label=msg)
+                lbl.add_css_class("lsg-muted")
+                lbl.set_xalign(0.0)
+                lbl.set_wrap(True)
+                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                self.fs_box.append(lbl)
+                self._fs_sig = empty_sig
+            return
+
+        fs_sig = tuple(fs_keys)
+        if fs_sig != self._fs_sig:
             clear_box(self.fs_box)
             self._fs_widgets.clear()
-            for k in fs_keys:
+            for idx, k in enumerate(fs_keys):
                 block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                block.add_css_class("lsg-row-sep")
+                if idx < len(fs_keys) - 1:
+                    block.add_css_class("lsg-row-sep")
                 top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                name_box.set_hexpand(True)
                 mp_lbl = Gtk.Label(label=k)
                 mp_lbl.add_css_class("lsg-mono")
                 mp_lbl.set_xalign(0.0)
+                mp_lbl.set_valign(Gtk.Align.CENTER)
                 mp_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-                mp_lbl.set_hexpand(True)
-                mode_pill = make_status_pill("—", "UNAVAILABLE")
-                top.append(mp_lbl)
+                type_lbl = Gtk.Label(label="")
+                type_lbl.add_css_class("lsg-muted")
+                type_lbl.set_xalign(0.0)
+                type_lbl.set_valign(Gtk.Align.CENTER)
+                type_lbl.set_visible(False)
+                name_box.append(mp_lbl)
+                name_box.append(type_lbl)
+
+                mode_pill = make_status_pill("", "OK")
+                top.append(name_box)
                 top.append(mode_pill)
 
                 bar = make_progress_bar("OK")
                 sub = Gtk.Label(label="—")
+                sub.add_css_class("lsg-num")
                 sub.add_css_class("lsg-muted")
                 sub.set_xalign(0.0)
                 sub.set_wrap(True)
+                sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
                 block.append(top)
                 block.append(bar)
                 block.append(sub)
                 self.fs_box.append(block)
-                self._fs_widgets[k] = (mp_lbl, mode_pill, bar, sub)
+                self._fs_widgets[k] = (mp_lbl, type_lbl, mode_pill, bar, sub)
+            self._fs_sig = fs_sig
 
         warn_fs = cfg["thresholds"]["filesystem"]["warn_used_pct"]
         crit_fs = cfg["thresholds"]["filesystem"]["crit_used_pct"]
         for k in fs_keys:
-            v = readings[k]["value"]
-            mp_lbl, mode_pill, bar, sub = self._fs_widgets[k]
-            mp_text = f"{v.get('mountpoint', k)}  ({v.get('fstype', '?')})"
-            mp_lbl.set_text(mp_text)
-            mp_lbl.set_tooltip_text(mp_text)
+            reading = readings[k]
+            v = reading["value"]
+            mp_lbl, type_lbl, mode_pill, bar, sub = self._fs_widgets[k]
+            mp = str(v.get("mountpoint") or k)
+            fstype = str(v.get("fstype") or "").strip()
+            mp_lbl.set_text(mp)
+            mp_lbl.set_tooltip_text(mp)
+            if fstype and fstype != "?":
+                type_lbl.set_text(fstype)
+                type_lbl.set_visible(True)
+            else:
+                type_lbl.set_visible(False)
+
             mounted = bool(v.get("mounted", False))
             if not mounted:
-                update_status_pill(mode_pill, "unmounted", "UNAVAILABLE")
-                update_progress_bar(bar, 0.0, "UNAVAILABLE")
-                sub.set_text("Mountpoint not currently mounted")
+                update_status_pill(mode_pill, "", "UNAVAILABLE")
+                bar.set_visible(False)
+                update_progress_bar(bar, 0.0, "OK")
+                sub.remove_css_class("lsg-status-warn")
+                sub.remove_css_class("lsg-status-crit")
+                sub.add_css_class("lsg-muted")
+                if reading.get("status") == "ERROR":
+                    sub.set_text(str(reading.get("reason") or "Error reading disk usage"))
+                else:
+                    sub.set_text("Not mounted")
             else:
-                mode = str(v.get("mode", "?"))
-                used_pct = float(v.get("used_pct", 0.0) or 0.0)
-                free_gib = v.get("free_gib", "?")
-                mode_st = "CRIT" if mode == "ro" else "OK"
-                bar_st = "CRIT" if used_pct >= crit_fs else ("WARN" if used_pct >= warn_fs else "OK")
-                update_status_pill(mode_pill, mode.upper(), mode_st)
+                mode = str(v.get("mode", "rw"))
+                if mode == "ro":
+                    update_status_pill(mode_pill, "Read-only", "CRIT")
+                else:
+                    update_status_pill(mode_pill, "", "OK")
+                raw_used = v.get("used_pct")
+                sub.remove_css_class("lsg-status-warn")
+                sub.remove_css_class("lsg-status-crit")
+                if not isinstance(raw_used, (int, float)):
+                    bar.set_visible(False)
+                    update_progress_bar(bar, 0.0, "OK")
+                    sub.add_css_class("lsg-muted")
+                    sub.set_text("Usage unavailable")
+                    continue
+                used_pct = float(raw_used)
+                free_raw = v.get("free_gib")
+                bar_st = metric_status(used_pct, "OK", warn_fs, crit_fs)
+                bar.set_visible(True)
                 update_progress_bar(bar, used_pct / 100.0, bar_st)
-                sub.set_text(f"{used_pct:.1f}% used  ·  {free_gib} GiB free")
+                sub_text = (
+                    f"{used_pct:.1f}% used, {free_raw} GiB free"
+                    if isinstance(free_raw, (int, float))
+                    else f"{used_pct:.1f}% used"
+                )
+                sub.set_text(sub_text)
+                if bar_st == "CRIT":
+                    sub.remove_css_class("lsg-muted")
+                    sub.add_css_class("lsg-status-crit")
+                elif bar_st == "WARN":
+                    sub.remove_css_class("lsg-muted")
+                    sub.add_css_class("lsg-status-warn")
+                else:
+                    sub.add_css_class("lsg-muted")
 
     def _update_silicon_matrix(self, deep: dict[str, Any] | None, cfg: dict[str, Any]) -> None:
         cores = (deep.get("cores") or []) if isinstance(deep, dict) else []

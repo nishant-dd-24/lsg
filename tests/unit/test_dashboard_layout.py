@@ -1328,3 +1328,199 @@ assert ov.hero_disk_warn.get_visible() and ov.hero_disk_warn.has_css_class('lsg-
 assert 'read-only' in ov.hero_disk_warn.get_text() and 'dirty' in ov.hero_disk_warn.get_text()
 assert ov.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
 """)
+
+
+def test_hardware_charts_sensors_and_disks():
+    run_gtk("""
+import copy
+from lsg.common.config import load_config
+from lsg.ui.pages import HardwarePage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_pills(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-pill') and w.get_visible()]
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+cfg = load_config()
+hw = HardwarePage(cfg)
+
+# Charts, sensors, and disks sit directly on the page background without cards around them
+def ancestor_is_card(w):
+    cur = w.get_parent()
+    while cur is not None:
+        if cur.has_css_class('lsg-card') or cur.has_css_class('lsg-card-elevated'):
+            return True
+        cur = cur.get_parent()
+    return False
+
+for w in (hw.chart_cpu, hw.chart_gpu, hw.chart_mem, hw.sensor_rows['cpu.temp_c'], hw.fs_box):
+    assert not ancestor_is_card(w), w
+
+texts_init = visible_texts(hw.root)
+for heading in (
+    'CPU temperature and load',
+    'GPU temperature, load and memory',
+    'Memory and swap',
+    'Live hardware sensors',
+    'Filesystem capacity',
+):
+    assert heading in texts_init
+
+sensor_keys = list(hw.sensor_rows)
+for k in sensor_keys[:-1]:
+    assert hw.sensor_rows[k].has_css_class('lsg-row-sep')
+assert not hw.sensor_rows[sensor_keys[-1]].has_css_class('lsg-row-sep')
+
+# Normal state: spaced units, no sensor dots, rw disk has no Read-only tag
+normal_data = {
+    'daemon_up': True,
+    'readings': {
+        'cpu.util_pct': {'value': 23.4, 'status': 'OK', 'unit': '%'},
+        'cpu.temp_c': {'value': 61.0, 'status': 'OK', 'unit': '°C'},
+        'cpu.package_temp_c': {'value': 64.0, 'status': 'OK', 'unit': '°C'},
+        'fan.cpu_rpm': {'value': 4921, 'status': 'OK', 'unit': 'RPM'},
+        'fan.gpu_rpm': {'value': 5110, 'status': 'OK', 'unit': 'RPM'},
+        'gpu.temp_c': {'value': 54, 'status': 'OK', 'unit': '°C'},
+        'gpu.util_pct': {'value': 12, 'status': 'OK', 'unit': '%'},
+        'gpu.vram_used_mib': {'value': 3760, 'status': 'OK', 'unit': 'MiB'},
+        'gpu.vram_total_mib': {'value': 6144, 'status': 'OK', 'unit': 'MiB'},
+        'gpu.vram_pct': {'value': 61.2, 'status': 'OK', 'unit': '%'},
+        'gpu.power_w': {'value': 31.2, 'status': 'OK', 'unit': 'W'},
+        'gpu.power_limit_w': {'value': 95.0, 'status': 'OK', 'unit': 'W'},
+        'memory.used_gib': {'value': 15.0, 'status': 'OK', 'unit': 'GiB'},
+        'memory.total_gib': {'value': 31.2, 'status': 'OK', 'unit': 'GiB'},
+        'memory.used_pct': {'value': 48.1, 'status': 'OK', 'unit': '%'},
+        'swap.used_pct': {'value': 3.2, 'status': 'OK', 'unit': '%'},
+        'nvme.temp_c': {'value': 44, 'status': 'OK', 'unit': '°C'},
+        'system.load_1m': {'value': 1.84, 'status': 'OK', 'unit': ''},
+        'system.uptime_sec': {'value': 93720, 'status': 'OK', 'unit': 's'},
+        'fs.root.state': {'value': {'mountpoint': '/', 'fstype': 'ext4', 'mounted': True, 'mode': 'rw', 'used_pct': 63.0, 'free_gib': 12.1}, 'status': 'OK'},
+    },
+    'deep': None,
+    'series': {},
+}
+hw.update(normal_data, cfg)
+
+assert hw.sensor_rows['cpu.util_pct'].val_lbl.get_text() == '23.4%'
+assert hw.sensor_rows['cpu.temp_c'].val_lbl.get_text() == '61.0°C'
+assert hw.sensor_rows['fan.cpu_rpm'].val_lbl.get_text() == '4921 RPM'
+assert hw.sensor_rows['gpu.vram_used_mib'].val_lbl.get_text() == '3760 MiB'
+assert hw.sensor_rows['gpu.power_w'].val_lbl.get_text() == '31.2 W'
+assert hw.sensor_rows['memory.used_gib'].val_lbl.get_text() == '15.0 GiB'
+for row in hw.sensor_rows.values():
+    assert not row.dot.get_visible()
+    assert not row.val_lbl.has_css_class('lsg-status-warn')
+    assert not row.val_lbl.has_css_class('lsg-status-crit')
+
+assert visible_pills(hw.fs_box) == []
+root_mp, root_type, root_pill, root_bar, root_sub = hw._fs_widgets['fs.root.state']
+assert root_mp.get_text() == '/'
+assert root_type.get_text() == 'ext4' and root_type.get_visible()
+assert not root_pill.get_visible()
+assert root_bar.get_visible()
+assert root_sub.get_text() == '63.0% used, 12.1 GiB free'
+assert not root_sub.has_css_class('lsg-status-warn')
+assert not root_sub.has_css_class('lsg-status-crit')
+
+# Threshold colouring and dots in sensor list, plus read-only and unmounted disks
+warn_data = copy.deepcopy(normal_data)
+warn_data['readings']['cpu.temp_c'] = {'value': 84.0, 'status': 'OK', 'unit': '°C'}
+warn_data['readings']['cpu.package_temp_c'] = {'value': 94.0, 'status': 'OK', 'unit': '°C'}
+warn_data['readings']['gpu.temp_c'] = {'value': 82, 'status': 'OK', 'unit': '°C'}
+warn_data['readings']['gpu.vram_used_mib'] = {'value': 5500, 'status': 'OK', 'unit': 'MiB'}
+warn_data['readings']['gpu.vram_pct'] = {'value': 89.5, 'status': 'OK', 'unit': '%'}
+warn_data['readings']['memory.used_gib'] = {'value': 29.8, 'status': 'OK', 'unit': 'GiB'}
+warn_data['readings']['memory.used_pct'] = {'value': 95.5, 'status': 'OK', 'unit': '%'}
+warn_data['readings']['fs.home.state'] = {
+    'value': {'mountpoint': '/home', 'fstype': 'ext4', 'mounted': True, 'mode': 'ro', 'used_pct': 88.0, 'free_gib': 18.2},
+    'status': 'OK',
+}
+warn_data['readings']['fs.shared.state'] = {
+    'value': {'mountpoint': '/mnt/shared/' + 'long/' * 30, 'mounted': False},
+    'status': 'UNAVAILABLE',
+}
+hw.update(warn_data, cfg)
+
+assert hw.sensor_rows['cpu.temp_c'].dot.get_visible() and hw.sensor_rows['cpu.temp_c'].dot.has_css_class('lsg-dot-warn')
+assert hw.sensor_rows['cpu.temp_c'].val_lbl.has_css_class('lsg-status-warn')
+assert hw.sensor_rows['cpu.package_temp_c'].dot.get_visible() and hw.sensor_rows['cpu.package_temp_c'].dot.has_css_class('lsg-dot-crit')
+assert hw.sensor_rows['cpu.package_temp_c'].val_lbl.has_css_class('lsg-status-crit')
+assert hw.sensor_rows['gpu.temp_c'].dot.get_visible() and hw.sensor_rows['gpu.temp_c'].dot.has_css_class('lsg-dot-warn')
+assert hw.sensor_rows['gpu.temp_c'].val_lbl.has_css_class('lsg-status-warn')
+assert hw.sensor_rows['gpu.vram_used_mib'].dot.get_visible() and hw.sensor_rows['gpu.vram_used_mib'].dot.has_css_class('lsg-dot-warn')
+assert hw.sensor_rows['gpu.vram_used_mib'].val_lbl.has_css_class('lsg-status-warn')
+assert hw.sensor_rows['memory.used_gib'].dot.get_visible() and hw.sensor_rows['memory.used_gib'].dot.has_css_class('lsg-dot-crit')
+assert hw.sensor_rows['memory.used_gib'].val_lbl.has_css_class('lsg-status-crit')
+
+# Fallback threshold computation when *_pct keys are omitted
+fallback_data = copy.deepcopy(warn_data)
+del fallback_data['readings']['gpu.vram_pct']
+del fallback_data['readings']['memory.used_pct']
+fallback_data['readings']['gpu.vram_used_mib'] = {'value': 6070, 'status': 'OK', 'unit': 'MiB'}
+fallback_data['readings']['memory.used_gib'] = {'value': 27.0, 'status': 'OK', 'unit': 'GiB'}
+hw.update(fallback_data, cfg)
+assert hw.sensor_rows['gpu.vram_used_mib'].dot.has_css_class('lsg-dot-crit')
+assert hw.sensor_rows['gpu.vram_used_mib'].val_lbl.has_css_class('lsg-status-crit')
+assert hw.sensor_rows['memory.used_gib'].dot.has_css_class('lsg-dot-warn')
+assert hw.sensor_rows['memory.used_gib'].val_lbl.has_css_class('lsg-status-warn')
+
+# Read-only disk and unmounted disk
+_, _, home_pill, home_bar, home_sub = hw._fs_widgets['fs.home.state']
+assert home_pill.get_visible() and home_pill.get_text() == 'Read-only' and home_pill.has_css_class('lsg-pill-crit')
+assert home_bar.get_visible() and home_bar.has_css_class('lsg-bar-warn')
+assert home_sub.get_text() == '88.0% used, 18.2 GiB free' and home_sub.has_css_class('lsg-status-warn')
+
+shared_mp, shared_type, shared_pill, shared_bar, shared_sub = hw._fs_widgets['fs.shared.state']
+assert shared_mp.get_text().startswith('/mnt/shared/')
+assert not shared_type.get_visible()
+assert not shared_pill.get_visible()
+assert not shared_bar.get_visible()
+assert shared_sub.get_text() == 'Not mounted' and shared_sub.has_css_class('lsg-muted')
+
+# Mounted disk without numeric used_pct does not fabricate 0.0%
+partial_fs = copy.deepcopy(normal_data)
+partial_fs['readings']['fs.shared.state'] = {
+    'value': {'mountpoint': '/mnt/shared', 'fstype': 'ntfs3', 'mounted': True, 'mode': 'rw'},
+    'status': 'OK',
+}
+hw.update(partial_fs, cfg)
+_, _, _, p_bar, p_sub = hw._fs_widgets['fs.shared.state']
+assert not p_bar.get_visible()
+assert p_sub.get_text() == 'Usage unavailable' and p_sub.has_css_class('lsg-muted')
+
+assert hw.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
+
+# Sleeping GPU: sensor rows say Asleep in muted text and GPU chart says GPU is asleep
+asleep_data = copy.deepcopy(normal_data)
+for k in ('gpu.temp_c', 'gpu.util_pct', 'gpu.vram_used_mib', 'gpu.vram_pct', 'gpu.power_w', 'gpu.power_limit_w'):
+    asleep_data['readings'][k] = {'value': None, 'status': 'SUSPENDED', 'unit': ''}
+hw.update(asleep_data, cfg)
+assert hw.chart_gpu._empty_text == 'GPU is asleep'
+assert hw.leg_gpu_t.val_lbl.get_text() == 'Asleep'
+for k in ('gpu.temp_c', 'gpu.util_pct', 'gpu.vram_used_mib', 'gpu.power_w', 'gpu.power_limit_w'):
+    row = hw.sensor_rows[k]
+    assert row.val_lbl.get_text() == 'Asleep'
+    assert row.val_lbl.has_css_class('lsg-status-suspended')
+    assert not row.dot.get_visible()
+
+# No disks reported yet (online vs service not running)
+hw.update({'daemon_up': True, 'readings': {}, 'deep': None, 'series': {}}, cfg)
+assert not hw._fs_widgets
+assert 'No disks reported yet' in visible_texts(hw.fs_box)[0]
+assert hw.chart_cpu._empty_text == 'No readings yet'
+assert hw.chart_gpu._empty_text == 'No readings yet'
+assert hw.chart_mem._empty_text == 'No readings yet'
+
+hw.update({'daemon_up': False, 'readings': {}, 'deep': None, 'series': {}}, cfg)
+empty_fs_text = visible_texts(hw.fs_box)[0]
+assert 'No disks reported yet' in empty_fs_text
+assert 'not running' in empty_fs_text
+""")
