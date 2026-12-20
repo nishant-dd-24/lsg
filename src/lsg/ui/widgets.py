@@ -12,7 +12,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib, Gtk, Pango
 
 from lsg.ui.charts import ease_out_cubic, stroke_series_style
-from lsg.ui.layouts import WrapRow
+from lsg.ui.layouts import WrapRow, motion_allowed
 from lsg.ui.palette import rgb
 
 
@@ -228,7 +228,7 @@ def update_dot(dot: Gtk.Box, status: str) -> None:
 
 
 class AnimatedProgressBar(Gtk.ProgressBar):
-    """ProgressBar with VSync ~350ms cubic ease-out transitions (0% CPU when settled)."""
+    """ProgressBar with VSync <=200ms cubic ease-out transitions (0% CPU when settled)."""
 
     def __init__(self, status: str = "OK") -> None:
         super().__init__()
@@ -239,7 +239,7 @@ class AnimatedProgressBar(Gtk.ProgressBar):
         self._target_frac = 0.0
         self._tick_id: int | None = None
         self._anim_start_us = 0
-        self._duration_us = 350_000
+        self._duration_us = 200_000
         self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
         self.set_animated(0.0, status)
 
@@ -251,7 +251,7 @@ class AnimatedProgressBar(Gtk.ProgressBar):
             self.set_fraction(self._target_frac)
 
     def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
-        if not self.get_mapped():
+        if not self.get_mapped() or not motion_allowed(self):
             self._tick_id = None
             self.set_fraction(self._target_frac)
             return GLib.SOURCE_REMOVE
@@ -279,7 +279,7 @@ class AnimatedProgressBar(Gtk.ProgressBar):
 
         cur = self.get_fraction()
         self._target_frac = clamped
-        if abs(clamped - cur) < 1e-4 or not self.get_mapped():
+        if abs(clamped - cur) < 1e-4 or not self.get_mapped() or not motion_allowed(self):
             self.cancel_animation()
             return
 
@@ -290,58 +290,14 @@ class AnimatedProgressBar(Gtk.ProgressBar):
 
 
 class AnimatedNumberLabel(Gtk.Label):
-    """Numeric telemetry label gently interpolated over ~250ms via VSync frame clock."""
+    """Numeric telemetry label that updates immediately without counting through intermediate values."""
 
     def __init__(self, initial: str = "—") -> None:
         super().__init__(label=initial)
-        self._current_val: float | None = None
-        self._start_val: float = 0.0
-        self._target_val: float | None = None
-        self._unit: str = ""
-        self._decimals: int = 1
-        self._fallback_text: str = initial
         self._tick_id: int | None = None
-        self._anim_start_us: int = 0
-        self._duration_us: int = 250_000
-        self.connect("unmap", lambda *_: self.cancel_animation(snap=True))
-
-    def _format_num(self, val: float) -> str:
-        if self._decimals <= 0:
-            return f"{int(round(val))}{self._unit}"
-        return f"{val:.{self._decimals}f}{self._unit}"
 
     def cancel_animation(self, snap: bool = True) -> None:
-        if self._tick_id is not None:
-            self.remove_tick_callback(self._tick_id)
-            self._tick_id = None
-        if snap:
-            if self._target_val is not None:
-                self._current_val = self._target_val
-                self.set_text(self._format_num(self._target_val))
-            else:
-                self._current_val = None
-                self.set_text(self._fallback_text)
-
-    def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
-        if not self.get_mapped() or self._target_val is None:
-            self._tick_id = None
-            self.cancel_animation()
-            return GLib.SOURCE_REMOVE
-        now_us = int(frame_clock.get_frame_time())
-        if self._anim_start_us <= 0:
-            self._anim_start_us = now_us
-        elapsed = max(0, now_us - self._anim_start_us)
-        progress = min(1.0, elapsed / self._duration_us)
-        eased = ease_out_cubic(progress)
-        val = self._start_val + (self._target_val - self._start_val) * eased
-        self._current_val = val
-        self.set_text(self._format_num(val))
-        if progress >= 1.0:
-            self._tick_id = None
-            self._current_val = self._target_val
-            self.set_text(self._format_num(self._target_val))
-            return GLib.SOURCE_REMOVE
-        return GLib.SOURCE_CONTINUE
+        return
 
     def set_animated_value(
         self,
@@ -350,32 +306,14 @@ class AnimatedNumberLabel(Gtk.Label):
         decimals: int = 1,
         fallback_text: str = "—",
     ) -> None:
-        self._unit = unit
-        self._decimals = decimals
-        self._fallback_text = fallback_text
-
         if target is None:
-            self._target_val = None
-            self.cancel_animation()
-            return
-
-        tgt = float(target)
-        if (
-            self._current_val is None
-            or abs(tgt - self._current_val) < 1e-4
-            or not self.get_mapped()
-        ):
-            self._target_val = tgt
-            self.cancel_animation()
-            return
-
-        start = self._current_val
-        self.cancel_animation()
-        self._start_val = start
-        self._current_val = start
-        self._target_val = tgt
-        self._anim_start_us = 0
-        self._tick_id = self.add_tick_callback(self._on_tick)
+            text = fallback_text
+        elif decimals <= 0:
+            text = f"{int(round(float(target)))}{unit}"
+        else:
+            text = f"{float(target):.{decimals}f}{unit}"
+        if self.get_text() != text:
+            self.set_text(text)
 
 
 def make_progress_bar(status: str = "OK") -> AnimatedProgressBar:

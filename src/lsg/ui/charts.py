@@ -13,10 +13,10 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import GLib, Gtk, Pango, PangoCairo
 
-from lsg.ui.layouts import text_px
+from lsg.ui.layouts import motion_allowed, text_px
 from lsg.ui.palette import rgb
 
-_CHART_ANIM_US = 350_000  # ~350ms VSync eased transition
+_CHART_ANIM_US = 200_000  # <=200ms VSync eased transition
 _BASE_TEXT_PX = 13.0  # chart font sizes and label gaps below are drawn for this text size
 SERIES_LINE_WIDTH = 2.0
 SERIES_DASH_PATTERN = (6.0, 4.0)
@@ -317,9 +317,12 @@ class SparklineChart(Gtk.DrawingArea):
             self._values = list(self._target_values)
 
     def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
-        if not self.get_mapped():
+        if not self.get_mapped() or not motion_allowed(self):
+            mapped = self.get_mapped()
             self._tick_id = None
             self.cancel_animation()
+            if mapped:
+                self.queue_draw()
             return GLib.SOURCE_REMOVE
 
         now_us = int(frame_clock.get_frame_time())
@@ -371,7 +374,7 @@ class SparklineChart(Gtk.DrawingArea):
         self.cancel_animation()
         self._target_values = cleaned
 
-        if len(prev) < 2 or len(cleaned) < 2 or not self.get_mapped():
+        if len(prev) < 2 or len(cleaned) < 2 or not self.get_mapped() or not motion_allowed(self):
             self._values = list(cleaned)
             if self.get_mapped() or len(cleaned) < 2:
                 self.queue_draw()
@@ -535,9 +538,12 @@ class MultiSeriesChart(Gtk.DrawingArea):
             ]
 
     def _on_tick(self, _widget: Gtk.Widget, frame_clock: Any) -> bool:
-        if not self.get_mapped():
+        if not self.get_mapped() or not motion_allowed(self):
+            mapped = self.get_mapped()
             self._tick_id = None
             self.cancel_animation()
+            if mapped:
+                self.queue_draw()
             return GLib.SOURCE_REMOVE
 
         now_us = int(frame_clock.get_frame_time())
@@ -608,7 +614,7 @@ class MultiSeriesChart(Gtk.DrawingArea):
         self._target_series = normalized
 
         any_animatable = any(len(s.values) >= 2 and s.label in prev_by_label for s in normalized)
-        if not any_animatable or not self.get_mapped():
+        if not any_animatable or not self.get_mapped() or not motion_allowed(self):
             self._series = [
                 ChartSeries(s.label, list(s.values), s.color, s.unit, s.min_val, s.max_val, s.fill, s.dashed)
                 for s in normalized

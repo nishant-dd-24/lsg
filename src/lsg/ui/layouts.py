@@ -22,6 +22,30 @@ def text_px(widget: Gtk.Widget) -> float:
     return size if desc.get_size_is_absolute() else size * 96.0 / 72.0
 
 
+def motion_allowed(widget: Gtk.Widget | None) -> bool:
+    """Return whether animations are enabled in the widget's Gtk.Settings."""
+    settings = widget.get_settings() if widget is not None and hasattr(widget, "get_settings") else None
+    if settings is None:
+        settings = Gtk.Settings.get_default()
+    if settings is None:
+        return True
+    return bool(settings.get_property("gtk-enable-animations"))
+
+
+def sync_stack_motion(
+    stack: Gtk.Stack,
+    duration_ms: int,
+    transition: Gtk.StackTransitionType = Gtk.StackTransitionType.CROSSFADE,
+) -> None:
+    """Enable a stack's transition only when system animations are allowed."""
+    if motion_allowed(stack):
+        stack.set_transition_type(transition)
+        stack.set_transition_duration(min(duration_ms, 200))
+    else:
+        stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        stack.set_transition_duration(0)
+
+
 def _children(widget: Gtk.Widget) -> list[Gtk.Widget]:
     found = []
     child = widget.get_first_child()

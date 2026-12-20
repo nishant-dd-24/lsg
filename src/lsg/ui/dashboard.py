@@ -24,7 +24,7 @@ from lsg.common.runner import run_command
 from lsg.protection.audit import run_protection_audit
 from lsg.storage.db import Storage
 from lsg.ui.inspector import InspectorPage
-from lsg.ui.layouts import SidebarShell
+from lsg.ui.layouts import SidebarShell, sync_stack_motion
 from lsg.ui.palette import active as active_palette
 from lsg.ui.palette import css as palette_css
 from lsg.ui.pages import (
@@ -325,6 +325,7 @@ class LsgDashboardApp(Gtk.Application):
     def _select_page(self, key: str) -> None:
         self._active_page = key
         if self.stack:
+            sync_stack_motion(self.stack, 140)
             self.stack.set_visible_child_name(key)
         for k, btn in [*self._nav_buttons.items(), *self._rail_buttons.items()]:
             if k == key:
@@ -371,8 +372,7 @@ class LsgDashboardApp(Gtk.Application):
         self.win.set_titlebar(header)
 
         self.stack = Gtk.Stack()
-        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.stack.set_transition_duration(140)
+        sync_stack_motion(self.stack, 140)
         self.stack.set_hexpand(True)
         self.stack.set_vexpand(True)
 

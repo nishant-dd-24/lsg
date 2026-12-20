@@ -13,7 +13,7 @@ from gi.repository import GLib, Gtk, Pango
 
 from lsg.common.client import query_daemon
 from lsg.ui.charts import ChartSeries, MultiSeriesChart
-from lsg.ui.layouts import Columns, WrapRow
+from lsg.ui.layouts import Columns, WrapRow, sync_stack_motion
 from lsg.ui.widgets import (
     LegendItem,
     SegmentedControl,
@@ -276,8 +276,7 @@ class InspectorPage:
         self.root.append(mode_hdr)
 
         self.mode_stack = Gtk.Stack()
-        self.mode_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.mode_stack.set_transition_duration(120)
+        sync_stack_motion(self.mode_stack, 120)
         self.mode_stack.set_hexpand(True)
         self.mode_stack.set_vexpand(True)
 
@@ -297,6 +296,7 @@ class InspectorPage:
         changed = target != self._mode
         self._mode = target
         self._mode_seg.set_selected(target)
+        sync_stack_motion(self.mode_stack, 120)
         self.mode_stack.set_visible_child_name(target)
         if changed and notify and self._on_mode_changed is not None:
             self._on_mode_changed(target)
