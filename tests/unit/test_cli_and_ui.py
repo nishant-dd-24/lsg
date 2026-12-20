@@ -500,7 +500,7 @@ def test_overview_fans_and_hardware_silicon_matrix():
         "assert ov.gpu_fan_badge.get_text() == 'GPU Fan 1850 RPM'\n"
         "hw.update(base, cfg)\n"
         "assert hw.sensor_rows['fan.cpu_rpm'].val_lbl.get_text() == '2100 RPM'\n"
-        "assert set(hw._core_group_boxes) == {'P-Cores', 'E-Cores'}\n"
+        "assert set(hw._core_group_boxes) == {'P-cores', 'E-cores'}\n"
         "tile0_before = hw._core_widgets[(0, 'Core 0')][0]\n"
         "cpu0_before = hw._cpu_widgets[0][0]\n"
         "assert hw._core_widgets[(0, 'Core 0')][0].get_tooltip_text() == '/sys/class/hwmon/hwmon7/temp2_input'\n"

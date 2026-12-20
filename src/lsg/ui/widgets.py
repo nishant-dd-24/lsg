@@ -46,10 +46,17 @@ def make_card(elevated: bool = False, spacing: int = 8) -> Gtk.Box:
 
 
 def make_section_label(text: str) -> Gtk.Label:
-    lbl = Gtk.Label(label=text.upper())
+    lbl = Gtk.Label(label=text)
     lbl.add_css_class("lsg-section")
     lbl.set_xalign(0.0)
     lbl.set_wrap(True)
+    return lbl
+
+
+def make_col_head(text: str) -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.add_css_class("lsg-col-head")
+    lbl.set_xalign(0.0)
     return lbl
 
 
@@ -261,7 +268,7 @@ class LegendItem(Gtk.Box):
         self.name_lbl.add_css_class("lsg-muted")
 
         self.val_lbl = Gtk.Label(label="—")
-        self.val_lbl.add_css_class("lsg-mono")
+        self.val_lbl.add_css_class("lsg-num")
 
         self.append(self.dot)
         self.append(self.name_lbl)
@@ -278,7 +285,7 @@ class TelemetryRow(Gtk.Box):
     value sits on its own lines under the label, for paths and command lines.
     """
 
-    def __init__(self, label: str, long: bool = False) -> None:
+    def __init__(self, label: str, long: bool = False, mono: bool | None = None) -> None:
         super().__init__(
             orientation=Gtk.Orientation.VERTICAL if long else Gtk.Orientation.HORIZONTAL,
             spacing=2 if long else 10,
@@ -290,8 +297,9 @@ class TelemetryRow(Gtk.Box):
         self.key_lbl.set_hexpand(True)
         self.key_lbl.set_ellipsize(Pango.EllipsizeMode.END)
 
+        use_mono = long if mono is None else mono
         self.val_lbl = Gtk.Label(label="—")
-        self.val_lbl.add_css_class("lsg-mono")
+        self.val_lbl.add_css_class("lsg-mono" if use_mono else "lsg-num")
         self.val_lbl.set_xalign(0.0 if long else 1.0)
         self.val_lbl.set_ellipsize(Pango.EllipsizeMode.END)
 

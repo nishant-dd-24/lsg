@@ -3,7 +3,6 @@
 window.lsg-window {
     background-color: @lsg_window;
     color: @lsg_text;
-    font-family: "Inter", sans-serif;
     font-size: 1rem;
 }
 
@@ -35,7 +34,7 @@ headerbar.lsg-header {
 .lsg-brand-mark {
     background-color: @lsg_accent;
     color: @lsg_text;
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-family: monospace;
     font-size: 0.92rem;
     font-weight: 800;
     letter-spacing: 0.8px;
@@ -130,14 +129,13 @@ button.lsg-nav-btn.active {
 }
 
 .lsg-section {
-    color: @lsg_text_muted;
-    font-size: 0.85rem;
-    font-weight: 700;
-    letter-spacing: 1px;
+    color: @lsg_text;
+    font-size: 1.15rem;
+    font-weight: 600;
 }
 
 .lsg-title {
-    font-size: 1.23rem;
+    font-size: 1.35rem;
     font-weight: 700;
     color: @lsg_text;
 }
@@ -149,20 +147,26 @@ button.lsg-nav-btn.active {
 }
 
 .lsg-big {
-    font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 2rem;
     font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: @lsg_text;
+}
+
+.lsg-num {
+    font-size: 0.92rem;
+    font-variant-numeric: tabular-nums;
     color: @lsg_text;
 }
 
 .lsg-mono {
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-family: monospace;
     font-size: 0.92rem;
     color: @lsg_text;
 }
 
 .lsg-mono-muted {
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-family: monospace;
     font-size: 0.85rem;
     color: @lsg_text_muted;
 }
@@ -170,6 +174,12 @@ button.lsg-nav-btn.active {
 .lsg-muted {
     color: @lsg_text_muted;
     font-size: 0.92rem;
+}
+
+.lsg-col-head {
+    color: @lsg_text_muted;
+    font-size: 0.85rem;
+    font-weight: 600;
 }
 
 /* Status Dots & Semantic Pills */
@@ -258,7 +268,7 @@ button.lsg-nav-btn.active {
     border-bottom: 2px solid @lsg_accent;
     border-radius: 6px;
     padding: 4px 9px;
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-family: monospace;
     font-size: 0.92rem;
     font-weight: 700;
 }
@@ -368,7 +378,7 @@ spinbutton.lsg-spin {
     color: @lsg_text;
     border: 1px solid @lsg_border;
     border-radius: 7px;
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-variant-numeric: tabular-nums;
 }
 
 spinbutton.lsg-spin text {
@@ -567,7 +577,7 @@ dropdown.lsg-dropdown button {
     border: 1px solid @lsg_border;
     border-radius: 7px;
     padding: 5px 10px;
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-family: monospace;
     font-size: 0.85rem;
     box-shadow: none;
 }
@@ -605,7 +615,7 @@ button.lsg-lineage-pill {
     border: 1px solid @lsg_border;
     border-radius: 999px;
     padding: 3px 10px;
-    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-family: monospace;
     font-size: 0.85rem;
     font-weight: 600;
     box-shadow: none;

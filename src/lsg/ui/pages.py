@@ -30,6 +30,7 @@ from lsg.ui.widgets import (
     format_reading,
     format_uptime,
     make_card,
+    make_col_head,
     make_dot,
     make_progress_bar,
     make_section_label,
@@ -64,11 +65,11 @@ def _group_cores_by_kind(cores: list[dict[str, Any]]) -> list[tuple[str, list[di
     other = [c for c in cores if str(c.get("kind", "")).upper() not in ("P", "E")]
     groups: list[tuple[str, list[dict[str, Any]]]] = []
     if p_cores:
-        groups.append(("P-Cores", p_cores))
+        groups.append(("P-cores", p_cores))
     if e_cores:
-        groups.append(("E-Cores", e_cores))
+        groups.append(("E-cores", e_cores))
     if other:
-        groups.append(("Other Cores", other))
+        groups.append(("Other cores", other))
     return groups
 
 
@@ -254,7 +255,7 @@ class OverviewPage:
             fan_placeholder="GPU Fan —",
         )
         self.mem_card, self.mem_val, self.mem_pill, self.mem_detail, self.mem_chart, _ = self._make_kpi_card(
-            "Memory & Storage",
+            "Memory & storage",
             SparklineChart(min_val=0.0, max_val=100.0, warn_threshold=mem_t["warn_used_pct"], crit_threshold=mem_t["crit_used_pct"], height=78),
         )
         grid.append(self.cpu_card)
@@ -267,7 +268,7 @@ class OverviewPage:
         hist_card.set_vexpand(True)
 
         hdr = WrapRow(8)
-        htitle = make_section_label("Thermal & Utilization History (Last 60 Samples)")
+        htitle = make_section_label("Thermal & utilization history (last 60 samples)")
         htitle.set_hexpand(True)
         htitle.set_valign(Gtk.Align.CENTER)
         hdr.append(htitle)
@@ -311,7 +312,7 @@ class OverviewPage:
         if fan_placeholder is not None:
             fan_badge = Gtk.Label(label=fan_placeholder)
             fan_badge.add_css_class("lsg-badge")
-            fan_badge.add_css_class("lsg-mono-muted")
+            fan_badge.add_css_class("lsg-num")
             fan_badge.set_valign(Gtk.Align.CENTER)
             fan_badge.set_tooltip_text("hwmon:dell_smm")
             val_row.append(fan_badge)
@@ -338,16 +339,16 @@ class OverviewPage:
 
         if paused:
             update_dot(self.hero_dot, "WARN")
-            self.hero_title.set_text("Monitoring Paused")
+            self.hero_title.set_text("Monitoring paused")
             update_status_pill(self.pill_mode, "PAUSED", "WARN")
         elif daemon_up:
-            title, status = overview_alert(readings, cfg) or ("System Guard Active", "OK")
+            title, status = overview_alert(readings, cfg) or ("System Guard active", "OK")
             update_dot(self.hero_dot, status)
             self.hero_title.set_text(title)
             update_status_pill(self.pill_mode, "LIVE", "OK" if status == "OK" else "SUSPENDED")
         else:
             update_dot(self.hero_dot, "WARN")
-            self.hero_title.set_text("Daemon Offline (Cached Telemetry)")
+            self.hero_title.set_text("Daemon offline (cached telemetry)")
             update_status_pill(self.pill_mode, "OFFLINE", "WARN")
 
         sr = audit.get("sysrq", {})
@@ -449,7 +450,7 @@ class HardwarePage:
         # Card 1: CPU
         c_cpu = make_card(spacing=8)
         h_cpu = WrapRow(8)
-        l_cpu = make_section_label("CPU Thermal & Utilization")
+        l_cpu = make_section_label("CPU thermal & utilization")
         l_cpu.set_hexpand(True)
         self.leg_cpu_t = LegendItem("Temp", "lsg-dot-crimson")
         self.leg_cpu_u = LegendItem("Util", "lsg-dot-ok")
@@ -464,7 +465,7 @@ class HardwarePage:
         # Card 2: GPU
         c_gpu = make_card(spacing=8)
         h_gpu = WrapRow(8)
-        l_gpu = make_section_label("NVIDIA dGPU Telemetry")
+        l_gpu = make_section_label("NVIDIA dGPU telemetry")
         l_gpu.set_hexpand(True)
         self.leg_gpu_t = LegendItem("Temp", "lsg-dot-warn")
         self.leg_gpu_v = LegendItem("VRAM%", "lsg-dot-crimson")
@@ -482,7 +483,7 @@ class HardwarePage:
         # Card 3: Memory & Swap full-width chart
         c_mem = make_card(spacing=8)
         h_mem = WrapRow(8)
-        l_mem = make_section_label("Memory & Swap Utilization")
+        l_mem = make_section_label("Memory & swap utilization")
         l_mem.set_hexpand(True)
         self.leg_mem_u = LegendItem("RAM", "lsg-dot-crimson")
         self.leg_swap_u = LegendItem("Swap", "lsg-dot-warn")
@@ -495,12 +496,12 @@ class HardwarePage:
         self.root.append(c_mem)
 
         # Silicon & Thermal Matrix (Tier 2 hardware scope)
-        self.root.append(make_section_label("Silicon & Thermal Matrix"))
+        self.root.append(make_section_label("Silicon & thermal matrix"))
 
         # Matrix Card 1: Physical Core Thermals (coretemp)
         cores_card = make_card(spacing=10)
         cores_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        cores_title = make_section_label("Physical Core Thermals (coretemp)")
+        cores_title = make_section_label("Physical core thermals (coretemp)")
         cores_title.set_hexpand(True)
         cores_title.set_valign(Gtk.Align.CENTER)
         self.cores_pill = make_status_pill("Awaiting Tier 2", "UNAVAILABLE")
@@ -524,7 +525,7 @@ class HardwarePage:
         # Matrix Card 2: Logical CPU Load & Frequency
         cpus_card = make_card(spacing=10)
         cpus_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        cpus_title = make_section_label("Logical CPU Load & Frequency")
+        cpus_title = make_section_label("Logical CPU load & frequency")
         cpus_title.set_hexpand(True)
         cpus_title.set_valign(Gtk.Align.CENTER)
         self.cpus_pill = make_status_pill("0 CPUs", "UNAVAILABLE")
@@ -547,11 +548,12 @@ class HardwarePage:
         # Matrix Card 3: C-State Residency (cpuidle)
         cstate_card = make_card(spacing=8)
         cstate_hdr = WrapRow(8)
-        cstate_title = make_section_label("C-State Residency (cpuidle)")
+        cstate_title = make_section_label("C-state residency (cpuidle)")
         cstate_title.set_hexpand(True)
         cstate_title.set_valign(Gtk.Align.CENTER)
         self.cstate_summary_lbl = Gtk.Label(label="Sampling deltas...")
-        self.cstate_summary_lbl.add_css_class("lsg-mono-muted")
+        self.cstate_summary_lbl.add_css_class("lsg-num")
+        self.cstate_summary_lbl.add_css_class("lsg-muted")
         cstate_hdr.append(cstate_title)
         cstate_hdr.append(self.cstate_summary_lbl)
 
@@ -587,7 +589,7 @@ class HardwarePage:
         bottom = Columns((2, 1), 21)
 
         sensor_card = make_card(spacing=8)
-        sensor_card.append(make_section_label("Live Hardware Sensors"))
+        sensor_card.append(make_section_label("Live hardware sensors"))
         self.sensor_rows: dict[str, TelemetryRow] = {}
         sensor_specs = [
             ("CPU Utilization", "cpu.util_pct"),
@@ -613,7 +615,7 @@ class HardwarePage:
         bottom.append(sensor_card)
 
         fs_card = make_card(spacing=10)
-        fs_card.append(make_section_label("Filesystem Capacity"))
+        fs_card.append(make_section_label("Filesystem capacity"))
         self.fs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         fs_card.append(self.fs_box)
         self._fs_widgets: dict[str, tuple[Gtk.Label, Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = {}
@@ -772,7 +774,11 @@ class HardwarePage:
             self._core_group_boxes.clear()
             for group_name, group_cores in _group_cores_by_kind(cores):
                 grp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                grp_box.append(make_section_label(f"{group_name} ({len(group_cores)})"))
+                grp_lbl = Gtk.Label(label=f"{group_name} ({len(group_cores)})")
+                grp_lbl.add_css_class("lsg-card-title")
+                grp_lbl.set_xalign(0.0)
+                grp_lbl.set_wrap(True)
+                grp_box.append(grp_lbl)
                 grid = Columns((4, 2, 1), 11, spacing=8)
                 for idx, core in enumerate(group_cores):
                     kind = str(core.get("kind", "unknown")).upper()
@@ -876,7 +882,8 @@ class HardwarePage:
                     top.append(tag)
 
                 freq_lbl = Gtk.Label(label="— MHz")
-                freq_lbl.add_css_class("lsg-mono-muted")
+                freq_lbl.add_css_class("lsg-num")
+                freq_lbl.add_css_class("lsg-muted")
                 freq_lbl.set_xalign(1.0)
                 freq_lbl.set_hexpand(True)
                 top.append(freq_lbl)
@@ -884,7 +891,8 @@ class HardwarePage:
                 bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 bar = make_progress_bar("OK")
                 pct_lbl = Gtk.Label(label="—%")
-                pct_lbl.add_css_class("lsg-mono-muted")
+                pct_lbl.add_css_class("lsg-num")
+                pct_lbl.add_css_class("lsg-muted")
                 pct_lbl.set_width_chars(5)
                 pct_lbl.set_xalign(1.0)
                 bot.append(bar)
@@ -942,13 +950,13 @@ class ProtectionPage:
     def __init__(self) -> None:
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
-        self.root.append(make_section_label("Kernel & Filesystem Protection"))
+        self.root.append(make_section_label("Kernel & filesystem protection"))
         top_grid = Columns((2, 1), 22)
 
         # SysRq Card
         c_sysrq = make_card(spacing=8)
         h_sr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        t_sr = Gtk.Label(label="Magic SysRq Guard")
+        t_sr = Gtk.Label(label="Magic SysRq guard")
         t_sr.add_css_class("lsg-card-title")
         t_sr.set_xalign(0.0)
         t_sr.set_wrap(True)
@@ -957,7 +965,7 @@ class ProtectionPage:
         h_sr.append(t_sr)
         h_sr.append(self.sr_pill)
         self.sr_val = TelemetryRow("Active Bitmask")
-        self.sr_src = TelemetryRow("Config Source")
+        self.sr_src = TelemetryRow("Config Source", mono=True)
         self.sr_flags = Gtk.Label(label="—")
         self.sr_flags.add_css_class("lsg-mono-muted")
         self.sr_flags.set_xalign(0.0)
@@ -971,7 +979,7 @@ class ProtectionPage:
         # Writeback & NTFS Card
         c_fs = make_card(spacing=8)
         h_fs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        t_fs = Gtk.Label(label="Dirty Writeback & NTFS3 Safety")
+        t_fs = Gtk.Label(label="Dirty writeback & NTFS3 safety")
         t_fs.add_css_class("lsg-card-title")
         t_fs.set_xalign(0.0)
         t_fs.set_wrap(True)
@@ -993,7 +1001,7 @@ class ProtectionPage:
         self.root.append(top_grid)
 
         # Services FlowBox (compact, non-stretched wrap layout)
-        self.root.append(make_section_label("Detected Local Services"))
+        self.root.append(make_section_label("Detected local services"))
         svc_card = make_card(spacing=8)
         self.svc_flow = Gtk.FlowBox()
         self.svc_flow.set_selection_mode(Gtk.SelectionMode.NONE)
@@ -1098,15 +1106,15 @@ class WorkloadsPage:
         self.notice.set_visible(False)
         self.root.append(self.notice)
 
-        self.root.append(make_section_label("Loaded Local LLM Models (Ollama)"))
+        self.root.append(make_section_label("Loaded local LLM models (Ollama)"))
         self.ollama_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.root.append(self.ollama_box)
 
-        self.root.append(make_section_label("Active GPU Processes (Compute + Graphics)"))
+        self.root.append(make_section_label("Active GPU processes (compute + graphics)"))
         self.gpu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.root.append(self.gpu_box)
 
-        self.root.append(make_section_label("Containers & Virtual Machines"))
+        self.root.append(make_section_label("Containers & virtual machines"))
         self.infra_grid = Columns((2, 1), 21)
         self.docker_card = make_card(spacing=8)
         self.vm_card = make_card(spacing=8)
@@ -1216,7 +1224,7 @@ class WorkloadsPage:
 
                 vram_mib = float(item.get("vram_mib", 0) or 0)
                 vram_lbl = Gtk.Label(label=f"{int(vram_mib)} MiB VRAM")
-                vram_lbl.add_css_class("lsg-mono")
+                vram_lbl.add_css_class("lsg-num")
 
                 btn = Gtk.Button(label="Unload")
                 btn.add_css_class("lsg-btn-danger")
@@ -1260,7 +1268,8 @@ class WorkloadsPage:
 
                 mib = float(p.get("mib", 0) or 0)
                 mem_lbl = Gtk.Label(label=f"{int(mib)} MiB")
-                mem_lbl.add_css_class("lsg-mono-muted")
+                mem_lbl.add_css_class("lsg-num")
+                mem_lbl.add_css_class("lsg-muted")
 
                 badge = Gtk.Label(label=meta["tag"])
                 badge.add_css_class("lsg-badge")
@@ -1298,7 +1307,7 @@ class WorkloadsPage:
         # Docker Card
         clear_box(self.docker_card)
         d_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        d_title = Gtk.Label(label="Docker Containers")
+        d_title = Gtk.Label(label="Docker containers")
         d_title.add_css_class("lsg-card-title")
         d_title.set_xalign(0.0)
         d_title.set_wrap(True)
@@ -1381,11 +1390,11 @@ class RecoveryPage:
         self._previous_boot_id: str | None = None
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        self.root.append(make_section_label("Session & Boot Recovery"))
+        self.root.append(make_section_label("Session & boot recovery"))
 
         c = make_card(spacing=10)
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.rec_title = Gtk.Label(label="Boot Session Status")
+        self.rec_title = Gtk.Label(label="Boot session status")
         self.rec_title.add_css_class("lsg-card-title")
         self.rec_title.set_xalign(0.0)
         self.rec_title.set_wrap(True)
@@ -1394,7 +1403,7 @@ class RecoveryPage:
         top.append(self.rec_title)
         top.append(self.rec_pill)
 
-        self.boot_row = TelemetryRow("Current Boot ID")
+        self.boot_row = TelemetryRow("Current Boot ID", mono=True)
         self.last_seen_row = TelemetryRow("Last Unclean Shutdown")
         self.prev_svcs_lbl = Gtk.Label(label="No unclean shutdown recorded.")
         self.prev_svcs_lbl.add_css_class("lsg-muted")
@@ -1433,7 +1442,7 @@ class RecoveryPage:
         c.append(action_row)
         self.root.append(c)
 
-        self.root.append(make_section_label("Emergency Kernel Reboot Reference (REISUB)"))
+        self.root.append(make_section_label("Emergency kernel reboot reference (REISUB)"))
         rc = make_card(spacing=10)
         rh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         rt = Gtk.Label(label="Hold Alt + PrtSc (or Fn + PrtSc) and tap slowly (5s between E and I):")
@@ -1509,7 +1518,7 @@ class EventsPage:
         self._rendered_sig: Any = None
 
         hdr = WrapRow(8)
-        self.hdr_lbl = make_section_label("Event History (0)")
+        self.hdr_lbl = make_section_label("Event history (0)")
         self.hdr_lbl.set_hexpand(True)
         self.hdr_lbl.set_valign(Gtk.Align.CENTER)
         hdr.append(self.hdr_lbl)
@@ -1535,13 +1544,13 @@ class EventsPage:
         col_hdr.add_css_class("lsg-row-sep")
         # One size group per fixed column keeps the header and every row aligned at any text size
         self._col_heads: list[tuple[Gtk.SizeGroup, Gtk.Widget]] = []
-        for title in ("LOCAL TIME", "SEVERITY", "CATEGORY"):
-            lbl = make_section_label(title)
+        for title in ("Local time", "Severity", "Category"):
+            lbl = make_col_head(title)
             group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
             group.add_widget(lbl)
             self._col_heads.append((group, lbl))
             col_hdr.append(lbl)
-        col_hdr.append(make_section_label("MESSAGE"))
+        col_hdr.append(make_col_head("Message"))
         self.table_card.append(col_hdr)
 
         self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1566,7 +1575,7 @@ class EventsPage:
             ev for ev in self._events
             if self._filter == "ALL" or str(ev.get("severity", "")).upper() == self._filter
         ]
-        self.hdr_lbl.set_text(f"EVENT HISTORY ({len(filtered)})")
+        self.hdr_lbl.set_text(f"Event history ({len(filtered)})")
         sig = (self._filter, tuple((ev.get("id"), ev.get("ts"), ev.get("severity"), ev.get("message")) for ev in filtered[:60]))
         if sig == self._rendered_sig:
             return
@@ -1630,7 +1639,7 @@ class SettingsPage:
         self._on_saved = on_saved
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
-        self.root.append(make_section_label("Monitoring & Protection Controls"))
+        self.root.append(make_section_label("Monitoring & protection controls"))
         c_prot = make_card(spacing=10)
         self.sw_observe = self._add_switch_row(c_prot, "Observe-Only Mode", "Block stopping processes and unloading models from the Workloads page")
         self.sw_ollama_unload = self._add_switch_row(c_prot, "Allow Ollama Unload", "Let the Workloads page unload models (needs Observe-Only Mode off)")
@@ -1642,7 +1651,7 @@ class SettingsPage:
         self.sp_cooldown = self._add_spin_row(c_prot, "Alert Cooldown (sec)", 10, 86400, 10)
         self.root.append(c_prot)
 
-        self.root.append(make_section_label("Thermal & Resource Thresholds"))
+        self.root.append(make_section_label("Thermal & resource thresholds"))
         c_thr = make_card(spacing=10)
         self.sp_cpu_warn = self._add_spin_row(c_thr, "CPU Warn Temp (°C)", 40, 105, 1)
         self.sp_cpu_crit = self._add_spin_row(c_thr, "CPU Crit Temp (°C)", 45, 110, 1)

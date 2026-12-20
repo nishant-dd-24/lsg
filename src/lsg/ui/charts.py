@@ -9,7 +9,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import GLib, Gtk
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import GLib, Gtk, Pango, PangoCairo
 
 from lsg.ui.layouts import text_px
 from lsg.ui.palette import rgb
@@ -139,7 +141,30 @@ def _trace_smooth_points(cr: cairo.Context, pts: Sequence[tuple[float, float]], 
         cr.curve_to(c1x, c1y, c2x, c2y, p2[0], p2[1])
 
 
+def _make_chart_layout(
+    widget: Gtk.Widget,
+    cr: cairo.Context,
+    text: str,
+    size_px: float,
+    tabular: bool = False,
+) -> tuple[Pango.Layout, float, float]:
+    layout = widget.create_pango_layout(text)
+    ctx_desc = widget.get_pango_context().get_font_description()
+    desc = ctx_desc.copy() if ctx_desc is not None else Pango.FontDescription()
+    desc.set_weight(Pango.Weight.NORMAL)
+    desc.set_absolute_size(max(1.0, size_px) * Pango.SCALE)
+    layout.set_font_description(desc)
+    if tabular:
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_font_features_new("tnum=1"))
+        layout.set_attributes(attrs)
+    PangoCairo.update_layout(cr, layout)
+    _, logical = layout.get_extents()
+    return layout, logical.width / Pango.SCALE, logical.height / Pango.SCALE
+
+
 def _draw_surface_and_grid(
+    widget: Gtk.Widget,
     cr: cairo.Context,
     w: int,
     h: int,
@@ -160,13 +185,24 @@ def _draw_surface_and_grid(
     cr.set_line_width(1.0)
     cr.stroke()
 
+    font_size = 10.0 * scale
+    tick_layouts: dict[float, tuple[Pango.Layout, float, float]] = {}
+    if show_labels:
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            val = max_val - (max_val - min_val) * frac
+            tick_layouts[frac] = _make_chart_layout(
+                widget, cr, f"{int(round(val))}{unit}", font_size, tabular=True
+            )
+        max_lbl_w = max(item[1] for item in tick_layouts.values())
+        left_pad = max(left_pad, 8.0 + max_lbl_w + 6.0 * scale)
+
     plot_x = left_pad
     plot_y = top_pad
     plot_w = max(10.0, w - left_pad - right_pad)
     plot_h = max(10.0, h - top_pad - bottom_pad)
 
-    cr.select_font_face("JetBrainsMono Nerd Font", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-    cr.set_font_size(10.0 * scale)
+    sample_lh = tick_layouts[0.0][2] if show_labels else 0.0
+    label_fracs = (0.25, 0.5, 0.75) if (not show_labels or plot_h >= 4.8 * sample_lh) else (0.5,)
 
     muted_rgb = rgb("text_muted")
     for frac in (0.25, 0.5, 0.75):
@@ -177,34 +213,40 @@ def _draw_surface_and_grid(
         cr.line_to(plot_x + plot_w, gy)
         cr.stroke()
 
-        if show_labels:
-            val = max_val - (max_val - min_val) * frac
-            txt = f"{int(round(val))}{unit}"
+        if show_labels and frac in label_fracs:
+            layout, _, lh = tick_layouts[frac]
             cr.set_source_rgba(*muted_rgb, 0.65)
-            cr.move_to(8.0, gy + 3.5 * scale)
-            cr.show_text(txt)
+            cr.move_to(8.0, gy - lh / 2.0)
+            PangoCairo.show_layout(cr, layout)
 
     if show_labels:
         cr.set_source_rgba(*muted_rgb, 0.65)
-        cr.move_to(8.0, plot_y + 9.0 * scale)
-        cr.show_text(f"{int(round(max_val))}{unit}")
-        cr.move_to(8.0, plot_y + plot_h)
-        cr.show_text(f"{int(round(min_val))}{unit}")
+        max_layout, _, _ = tick_layouts[0.0]
+        cr.move_to(8.0, plot_y)
+        PangoCairo.show_layout(cr, max_layout)
+        min_layout, _, min_lh = tick_layouts[1.0]
+        cr.move_to(8.0, plot_y + plot_h - min_lh)
+        PangoCairo.show_layout(cr, min_layout)
 
     return plot_x, plot_y, plot_w, plot_h
 
 
-def _draw_empty_text(cr: cairo.Context, text: str, size: float, px: float, pw: float, y: float) -> None:
+def _draw_empty_text(
+    widget: Gtk.Widget,
+    cr: cairo.Context,
+    text: str,
+    size: float,
+    px: float,
+    pw: float,
+    y: float,
+) -> None:
     """Centre a message in the plot, shrinking it when the plot is narrower than the text."""
-    cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-    cr.set_font_size(size)
-    width = cr.text_extents(text).width
-    if width > pw:
-        cr.set_font_size(size * pw / width)
-        width = pw
+    layout, width, height = _make_chart_layout(widget, cr, text, size)
+    if width > pw and pw > 1.0:
+        layout, width, height = _make_chart_layout(widget, cr, text, size * pw / width)
     cr.set_source_rgba(*rgb("text_muted"), 0.85)
-    cr.move_to(px + (pw - width) / 2.0, y)
-    cr.show_text(text)
+    cr.move_to(px + (pw - width) / 2.0, y - height / 2.0)
+    PangoCairo.show_layout(cr, layout)
 
 
 class SparklineChart(Gtk.DrawingArea):
@@ -361,7 +403,7 @@ class SparklineChart(Gtk.DrawingArea):
                 hi = vmax * 1.1
 
         px, py, pw, ph = _draw_surface_and_grid(
-            cr, w, h, left_pad, right_pad, top_pad, bottom_pad, lo, hi, self.show_labels, self.unit, scale
+            self, cr, w, h, left_pad, right_pad, top_pad, bottom_pad, lo, hi, self.show_labels, self.unit, scale
         )
 
         for thr, col in ((self.warn_threshold, rgb("warn")), (self.crit_threshold, rgb("crit"))):
@@ -385,7 +427,7 @@ class SparklineChart(Gtk.DrawingArea):
             cr.line_to(px + pw, mid_y)
             cr.stroke()
 
-            _draw_empty_text(cr, self._empty_text, 11.0 * scale, px, pw, py + ph * 0.45)
+            _draw_empty_text(self, cr, self._empty_text, 11.0 * scale, px, pw, py + ph * 0.45)
             return
 
         if self._slide_shift > 0 and self._slide_prev:
@@ -580,13 +622,13 @@ class MultiSeriesChart(Gtk.DrawingArea):
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
         scale = text_px(self) / _BASE_TEXT_PX
         px, py, pw, ph = _draw_surface_and_grid(
-            cr, w, h, left_pad=8.0 + 36.0 * scale, right_pad=12.0, top_pad=12.0, bottom_pad=12.0,
+            self, cr, w, h, left_pad=8.0 + 36.0 * scale, right_pad=12.0, top_pad=12.0, bottom_pad=12.0,
             min_val=0.0, max_val=100.0, show_labels=True, unit=self.unit, scale=scale,
         )
 
         drawable = [(idx, s) for idx, s in enumerate(self._series) if len(s.values) >= 2]
         if not drawable:
-            _draw_empty_text(cr, self._empty_text, 12.0 * scale, px, pw, py + ph * 0.52)
+            _draw_empty_text(self, cr, self._empty_text, 12.0 * scale, px, pw, py + ph * 0.52)
             return
 
         for idx, series in drawable:

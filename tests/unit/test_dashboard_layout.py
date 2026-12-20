@@ -114,6 +114,101 @@ def test_default_css_has_no_fixed_text_sizes():
     assert sizes and all(size.endswith("rem") for size in sizes), sizes
 
 
+def test_default_css_names_only_monospace_font_family():
+    ui_pkg = resources.files("lsg.ui")
+    css = ui_pkg.joinpath("default.css").read_text()
+    families = re.findall(r"font-family:\s*([^;]+);", css)
+    assert families and all(f.strip() == "monospace" for f in families), families
+    for entry in ui_pkg.iterdir():
+        if entry.name == "tray.py" or not (entry.name.endswith(".py") or entry.name.endswith(".css")):
+            continue
+        text = entry.read_text()
+        assert not re.search(r"JetBrains|Nerd|\bInter\b", text), f"Hard-coded font name in {entry.name}"
+
+
+def test_system_font_headings_tabular_numbers_and_chart_scaling():
+    run_gtk("""
+import cairo
+gi.require_version('Gdk', '4.0')
+from gi.repository import Gdk, GLib
+from lsg.common.config import load_config
+from lsg.ui.charts import ChartSeries, MultiSeriesChart, SparklineChart
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.layouts import text_px
+from lsg.ui.pages import EventsPage, ProtectionPage, RecoveryPage
+from lsg.ui.widgets import LegendItem, TelemetryRow, make_col_head, make_section_label
+
+app = LsgDashboardApp()
+app._load_css()
+
+sec = make_section_label('Kernel & filesystem protection')
+assert sec.get_text() == 'Kernel & filesystem protection'
+assert sec.has_css_class('lsg-section')
+
+col = make_col_head('Local time')
+assert col.get_text() == 'Local time'
+assert col.has_css_class('lsg-col-head')
+
+leg = LegendItem('CPU', 'lsg-dot-crimson')
+assert leg.val_lbl.has_css_class('lsg-num') and not leg.val_lbl.has_css_class('lsg-mono')
+
+num_row = TelemetryRow('Active Bitmask')
+long_row = TelemetryRow('Cmdline', long=True)
+boot_row = TelemetryRow('Current Boot ID', mono=True)
+assert num_row.val_lbl.has_css_class('lsg-num') and not num_row.val_lbl.has_css_class('lsg-mono')
+assert long_row.val_lbl.has_css_class('lsg-mono')
+assert boot_row.val_lbl.has_css_class('lsg-mono')
+
+pr = ProtectionPage()
+assert pr.sr_src.val_lbl.has_css_class('lsg-mono')
+rc = RecoveryPage()
+assert rc.boot_row.val_lbl.has_css_class('lsg-mono')
+ev = EventsPage(lambda: None)
+ev.update({'events': []})
+assert ev.hdr_lbl.get_text() == 'Event history (0)'
+
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+title_lbl = Gtk.Label(label='Title'); title_lbl.add_css_class('lsg-title')
+sec_lbl = make_section_label('Section')
+card_lbl = Gtk.Label(label='Card'); card_lbl.add_css_class('lsg-card-title')
+body_lbl = Gtk.Label(label='Body')
+col_lbl = make_col_head('Column')
+sp = SparklineChart(show_labels=True)
+ms = MultiSeriesChart()
+ms.set_series_list([ChartSeries('CPU', [40.0, 60.0], 'accent')])
+for w in (title_lbl, sec_lbl, card_lbl, body_lbl, col_lbl, sp, ms):
+    box.append(w)
+win.set_child(box)
+win.present()
+
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(6):
+        while ctx.pending():
+            ctx.iteration(False)
+
+pump()
+px = lambda w: w.get_layout().get_pixel_size()[1]
+assert px(title_lbl) > px(sec_lbl) > px(card_lbl) >= px(body_lbl) > px(col_lbl), (
+    px(title_lbl), px(sec_lbl), px(card_lbl), px(body_lbl), px(col_lbl)
+)
+base_px = text_px(ms)
+
+Gtk.Settings.get_default().set_property('gtk-xft-dpi', 196608)
+pump()
+assert px(sec_lbl) > px(body_lbl), (px(sec_lbl), px(body_lbl))
+assert text_px(ms) > base_px * 1.5, (base_px, text_px(ms))
+
+surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 140)
+cr = cairo.Context(surf)
+sp._on_draw(sp, cr, 320, 140)
+ms._on_draw(ms, cr, 320, 140)
+win.destroy()
+""")
+
+
 def test_workload_buttons_follow_refusals_and_kill_asks_first():
     run_gtk("""
 from lsg.ui.pages import WorkloadsPage
