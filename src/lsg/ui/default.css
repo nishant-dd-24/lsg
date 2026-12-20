@@ -296,16 +296,10 @@ button.lsg-nav-btn.active {
     background-color: @lsg_raised;
     color: @lsg_text_muted;
     border: 1px solid @lsg_border;
-    border-radius: 999px;
+    border-radius: 6px;
     padding: 2px 9px;
     font-size: 0.85rem;
     font-weight: 600;
-}
-
-.lsg-pill-ok {
-    background-color: @lsg_ok_bg;
-    color: @lsg_ok;
-    border-color: @lsg_ok_border;
 }
 
 .lsg-pill-warn {
@@ -318,24 +312,6 @@ button.lsg-nav-btn.active {
     background-color: @lsg_crit_bg;
     color: @lsg_crit;
     border-color: @lsg_crit_border;
-}
-
-.lsg-pill-suspended {
-    background-color: @lsg_raised;
-    color: @lsg_text_muted;
-    border-color: @lsg_border;
-}
-
-.lsg-pill-unavailable {
-    background-color: @lsg_unavailable_bg;
-    color: @lsg_text_muted;
-    border-color: @lsg_border;
-}
-
-.lsg-pill-crimson {
-    background-color: @lsg_accent_bg;
-    color: @lsg_text;
-    border-color: @lsg_accent;
 }
 
 .lsg-service-pill {
@@ -815,22 +791,4 @@ button.lsg-lineage-pill {
 button.lsg-lineage-pill:hover {
     background-color: @lsg_accent_bg;
     border-color: @lsg_accent;
-}
-
-.lsg-exit-ok {
-    background-color: @lsg_ok_bg;
-    color: @lsg_ok;
-    border-color: @lsg_ok_border;
-}
-
-.lsg-exit-warn {
-    background-color: @lsg_warn_bg;
-    color: @lsg_warn;
-    border-color: @lsg_warn_border;
-}
-
-.lsg-exit-crit {
-    background-color: @lsg_crit_bg;
-    color: @lsg_crit;
-    border-color: @lsg_crit_border;
 }

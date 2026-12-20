@@ -31,12 +31,15 @@ from lsg.ui.widgets import (
     format_uptime,
     make_card,
     make_col_head,
+    make_count_label,
     make_dot,
     make_progress_bar,
     make_section_label,
+    make_severity_tag,
     make_status_pill,
     metric_status,
     reading_num,
+    set_reading,
     update_dot,
     update_progress_bar,
     update_status_pill,
@@ -310,11 +313,11 @@ class OverviewPage:
 
         fan_badge: Gtk.Label | None = None
         if fan_placeholder is not None:
-            fan_badge = Gtk.Label(label=fan_placeholder)
-            fan_badge.add_css_class("lsg-badge")
+            fan_badge = Gtk.Label()
             fan_badge.add_css_class("lsg-num")
             fan_badge.set_valign(Gtk.Align.CENTER)
             fan_badge.set_tooltip_text("hwmon:dell_smm")
+            set_reading(fan_badge, fan_placeholder, "UNAVAILABLE")
             val_row.append(fan_badge)
 
         detail = Gtk.Label(label="—")
@@ -371,7 +374,11 @@ class OverviewPage:
         update_status_pill(self.cpu_pill, cpu_st, cpu_st)
         cpu_rpm = _extract_fan_rpm(readings, deep, "cpu")
         if self.cpu_fan_badge is not None:
-            self.cpu_fan_badge.set_text(f"CPU Fan {cpu_rpm} RPM" if cpu_rpm is not None else "CPU Fan —")
+            set_reading(
+                self.cpu_fan_badge,
+                f"CPU Fan {cpu_rpm} RPM" if cpu_rpm is not None else "CPU Fan —",
+                "OK" if cpu_rpm is not None else "UNAVAILABLE",
+            )
         self.cpu_detail.set_text(
             f"Util {format_reading(readings, 'cpu.util_pct')[0]}  ·  Load {format_reading(readings, 'system.load_1m')[0]}"
         )
@@ -389,7 +396,11 @@ class OverviewPage:
         update_status_pill(self.gpu_pill, "SLEEPING" if gpu_raw_st == "SUSPENDED" else gpu_st, gpu_st)
         gpu_rpm = _extract_fan_rpm(readings, deep, "gpu")
         if self.gpu_fan_badge is not None:
-            self.gpu_fan_badge.set_text(f"GPU Fan {gpu_rpm} RPM" if gpu_rpm is not None else "GPU Fan —")
+            set_reading(
+                self.gpu_fan_badge,
+                f"GPU Fan {gpu_rpm} RPM" if gpu_rpm is not None else "GPU Fan —",
+                "OK" if gpu_rpm is not None else "UNAVAILABLE",
+            )
         if gpu_raw_st == "SUSPENDED":
             update_status_pill(self.pill_gpu, "dGPU Sleeping", "SUSPENDED")
             self.gpu_detail.set_text("D3cold runtime-suspended · zero-wake")
@@ -504,7 +515,7 @@ class HardwarePage:
         cores_title = make_section_label("Physical core thermals (coretemp)")
         cores_title.set_hexpand(True)
         cores_title.set_valign(Gtk.Align.CENTER)
-        self.cores_pill = make_status_pill("Awaiting Tier 2", "UNAVAILABLE")
+        self.cores_pill = make_count_label("Awaiting Tier 2")
         cores_hdr.append(cores_title)
         cores_hdr.append(self.cores_pill)
         self.cores_src_lbl = Gtk.Label(label="/sys/class/hwmon/*/temp*_input")
@@ -528,7 +539,7 @@ class HardwarePage:
         cpus_title = make_section_label("Logical CPU load & frequency")
         cpus_title.set_hexpand(True)
         cpus_title.set_valign(Gtk.Align.CENTER)
-        self.cpus_pill = make_status_pill("0 CPUs", "UNAVAILABLE")
+        self.cpus_pill = make_count_label("0 CPUs")
         cpus_hdr.append(cpus_title)
         cpus_hdr.append(self.cpus_pill)
         cpus_src = Gtk.Label(label="/proc/stat · /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")
@@ -763,7 +774,7 @@ class HardwarePage:
                 lbl.set_wrap(True)
                 self.cores_box.append(lbl)
                 self._cores_sig = empty_sig
-            update_status_pill(self.cores_pill, "Awaiting Tier 2" if deep_missing else "0 cores", "UNAVAILABLE")
+            self.cores_pill.set_text("Awaiting Tier 2" if deep_missing else "0 cores")
             self.cores_src_lbl.set_text("/sys/class/hwmon/*/temp*_input")
             return
 
@@ -800,14 +811,18 @@ class HardwarePage:
                         k_badge.add_css_class("lsg-badge-p" if kind == "P" else "lsg-badge-e")
                         top.append(k_badge)
 
-                    pill = make_status_pill("—", "UNAVAILABLE")
-                    top.append(pill)
+                    temp_lbl = Gtk.Label()
+                    temp_lbl.add_css_class("lsg-num")
+                    temp_lbl.set_valign(Gtk.Align.CENTER)
+                    temp_lbl.set_xalign(1.0)
+                    set_reading(temp_lbl, "—", "UNAVAILABLE")
+                    top.append(temp_lbl)
                     bar = make_progress_bar("OK")
 
                     tile.append(top)
                     tile.append(bar)
                     grid.append(tile)
-                    self._core_widgets[(core.get("core_id"), lbl_text)] = (tile, pill, bar)
+                    self._core_widgets[(core.get("core_id"), lbl_text)] = (tile, temp_lbl, bar)
                 grp_box.append(grid)
                 self._core_group_boxes[group_name] = grp_box
                 self.cores_box.append(grp_box)
@@ -815,17 +830,15 @@ class HardwarePage:
 
         warn_c = cfg["thresholds"]["cpu"]["warn_temp_c"]
         crit_c = cfg["thresholds"]["cpu"]["crit_temp_c"]
-        worst_rank = 0
         for core in cores:
             lbl_text = str(core.get("label") or f"Core {core.get('core_id', '')}")
-            tile, pill, bar = self._core_widgets[(core.get("core_id"), lbl_text)]
+            tile, temp_lbl, bar = self._core_widgets[(core.get("core_id"), lbl_text)]
             temp_c = core.get("temp_c")
             alarm = bool(core.get("crit_alarm", False))
             num = float(temp_c) if isinstance(temp_c, (int, float)) else None
             st = "CRIT" if alarm else metric_status(num, "OK" if num is not None else "UNAVAILABLE", warn_c, crit_c)
-            worst_rank = max(worst_rank, 2 if st == "CRIT" else (1 if st == "WARN" else 0))
 
-            update_status_pill(pill, f"{num:.1f}°C" if num is not None else "—", st)
+            set_reading(temp_lbl, f"{num:.1f}°C" if num is not None else "—", st)
             frac = max(0.0, min(1.0, (num - 20.0) / max(30.0, float(crit_c) - 10.0))) if num is not None else 0.0
             update_progress_bar(bar, frac, st)
             for suf in ("ok", "warn", "crit", "unavailable"):
@@ -833,8 +846,7 @@ class HardwarePage:
             tile.add_css_class(f"lsg-core-tile-{st.lower() if st in ('OK', 'WARN', 'CRIT') else 'unavailable'}")
             tile.set_tooltip_text(str(core.get("source") or "/sys/class/hwmon/.../temp*_input"))
 
-        overall = ("OK", "WARN", "CRIT")[worst_rank]
-        update_status_pill(self.cores_pill, f"{len(cores)} cores", overall)
+        self.cores_pill.set_text(f"{len(cores)} cores")
         first_src = cores[0].get("source")
         if isinstance(first_src, str) and first_src:
             self.cores_src_lbl.set_text(f"{Path(first_src).parent}/temp*_input")
@@ -852,7 +864,7 @@ class HardwarePage:
                 lbl.set_wrap(True)
                 self.cpus_box.append(lbl)
                 self._cpus_sig = empty_sig
-            update_status_pill(self.cpus_pill, "Awaiting Tier 2" if deep_missing else "0 CPUs", "UNAVAILABLE")
+            self.cpus_pill.set_text("Awaiting Tier 2" if deep_missing else "0 CPUs")
             return
 
         sig = tuple((int(c["cpu_id"]), str(c.get("kind", "unknown"))) for c in cpus)
@@ -905,7 +917,7 @@ class HardwarePage:
             self.cpus_box.append(grid)
             self._cpus_sig = sig
 
-        update_status_pill(self.cpus_pill, f"{len(cpus)} CPUs", "OK")
+        self.cpus_pill.set_text(f"{len(cpus)} CPUs")
         for cpu in cpus:
             cpu_id = int(cpu["cpu_id"])
             _, freq_lbl, bar, pct_lbl = self._cpu_widgets[cpu_id]
@@ -1323,7 +1335,7 @@ class WorkloadsPage:
             self.docker_card.append(dl)
         else:
             containers = dk.get("containers", [])
-            d_hdr.append(make_status_pill(f"{len(containers)} running", "OK" if containers else "SUSPENDED"))
+            d_hdr.append(make_count_label(f"{len(containers)} running"))
             self.docker_card.append(d_hdr)
             if not containers:
                 dl = Gtk.Label(label="Docker active · 0 running containers.")
@@ -1341,7 +1353,13 @@ class WorkloadsPage:
                     nl.set_ellipsize(Pango.EllipsizeMode.END)
                     nl.set_tooltip_text(nl.get_text())
                     row.append(nl)
-                    row.append(make_status_pill(c["status"], "OK"))
+                    c_st_text = str(c.get("status") or "—")
+                    c_low = c_st_text.lower()
+                    c_st = "CRIT" if "dead" in c_low else ("WARN" if ("unhealthy" in c_low or "restarting" in c_low) else "OK")
+                    c_st_lbl = Gtk.Label()
+                    c_st_lbl.set_valign(Gtk.Align.CENTER)
+                    set_reading(c_st_lbl, c_st_text, c_st)
+                    row.append(c_st_lbl)
                     self.docker_card.append(row)
 
         # Libvirt VMs Card
@@ -1363,7 +1381,7 @@ class WorkloadsPage:
             self.vm_card.append(vl)
         else:
             vm_list = vms.get("vms", [])
-            v_hdr.append(make_status_pill(f"{len(vm_list)} defined", "OK" if vm_list else "SUSPENDED"))
+            v_hdr.append(make_count_label(f"{len(vm_list)} defined"))
             self.vm_card.append(v_hdr)
             if not vm_list:
                 vl = Gtk.Label(label="No virtual machines defined.")
@@ -1605,7 +1623,7 @@ class EventsPage:
             sev = str(ev.get("severity", "INFO")).upper()
             sev_box = Gtk.Box()
             sev_box.set_halign(Gtk.Align.START)
-            sev_box.append(make_status_pill(sev, sev))
+            sev_box.append(make_severity_tag(sev))
 
             cat_lbl = Gtk.Label(label=str(ev.get("category", "")))
             cat_lbl.add_css_class("lsg-mono")

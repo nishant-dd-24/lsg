@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from typing import Any
 
 import gi
@@ -61,6 +62,20 @@ def make_col_head(text: str) -> Gtk.Label:
     return lbl
 
 
+_MISSING_VALUE_RE = re.compile(r"^(?:[?—]+(?:\s*[A-Za-z%°/]+)?|None(?:[°%A-Za-z/]+)?)$")
+
+
+def normalize_telemetry_value(value: Any, status: str = "OK") -> tuple[str, str]:
+    """Normalize missing or unknown values (including with units like '?s') to ('—', 'UNAVAILABLE')."""
+    if value is None:
+        return "—", "UNAVAILABLE"
+    text = str(value)
+    stripped = text.strip()
+    if not stripped or _MISSING_VALUE_RE.fullmatch(stripped):
+        return "—", "UNAVAILABLE"
+    return text, status
+
+
 def make_status_pill(text: str = "—", status: str = "UNAVAILABLE") -> Gtk.Label:
     lbl = Gtk.Label(label=text)
     lbl.add_css_class("lsg-pill")
@@ -71,7 +86,49 @@ def make_status_pill(text: str = "—", status: str = "UNAVAILABLE") -> Gtk.Labe
 
 def update_status_pill(pill: Gtk.Label, text: str, status: str) -> None:
     pill.set_text(text)
-    _swap_prefixed_class(pill, "lsg-pill-", status_slug(status))
+    slug = status_slug(status)
+    for suf in ("ok", "warn", "crit", "suspended", "unavailable", "crimson"):
+        pill.remove_css_class(f"lsg-pill-{suf}")
+    if slug in ("warn", "crit"):
+        pill.add_css_class(f"lsg-pill-{slug}")
+        pill.set_visible(True)
+    else:
+        pill.set_visible(False)
+
+
+def make_severity_tag(severity: str) -> Gtk.Label:
+    slug = status_slug(severity)
+    if slug == "warn":
+        return make_status_pill("Warning", "WARN")
+    if slug == "crit":
+        return make_status_pill("Critical", "CRIT")
+    raw = (severity or "").strip()
+    text = "Info" if raw.upper() in ("", "INFO", "OK", "NORMAL") else raw.title()
+    lbl = Gtk.Label(label=text)
+    lbl.add_css_class("lsg-muted")
+    lbl.set_valign(Gtk.Align.CENTER)
+    lbl.set_xalign(0.0)
+    return lbl
+
+
+def make_count_label(text: str = "") -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.add_css_class("lsg-num")
+    lbl.add_css_class("lsg-muted")
+    lbl.set_valign(Gtk.Align.CENTER)
+    lbl.set_xalign(0.0)
+    return lbl
+
+
+def set_reading(label: Gtk.Label, text: str, status: str) -> None:
+    norm_text, norm_status = normalize_telemetry_value(text, status)
+    if label.get_text() != norm_text:
+        label.set_text(norm_text)
+    for suf in ("ok", "warn", "crit", "suspended", "unavailable"):
+        label.remove_css_class(f"lsg-status-{suf}")
+    slug = status_slug(norm_status)
+    if slug in ("warn", "crit", "suspended", "unavailable"):
+        label.add_css_class(f"lsg-status-{slug}")
 
 
 def make_dot(status: str = "UNAVAILABLE") -> Gtk.Box:
@@ -318,6 +375,7 @@ class TelemetryRow(Gtk.Box):
             spacing=2 if long else 10,
         )
         self.dot = make_dot("UNAVAILABLE")
+        self.dot.set_visible(False)
         self.key_lbl = Gtk.Label(label=label)
         self.key_lbl.add_css_class("lsg-muted")
         self.key_lbl.set_xalign(0.0)
@@ -329,24 +387,33 @@ class TelemetryRow(Gtk.Box):
         self.val_lbl.add_css_class("lsg-mono" if use_mono else "lsg-num")
         self.val_lbl.set_xalign(0.0 if long else 1.0)
         self.val_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        set_reading(self.val_lbl, "—", "UNAVAILABLE")
 
-        head: Gtk.Box = self
         if long:
             self.val_lbl.set_wrap(True)
             self.val_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.val_lbl.set_lines(4)
             self.val_lbl.set_max_width_chars(60)
-            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            head.append(self.key_lbl)
+            head.append(self.dot)
             self.append(head)
-        head.append(self.dot)
-        head.append(self.key_lbl)
-        self.append(self.val_lbl)
+            self.append(self.val_lbl)
+        else:
+            val_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            val_box.append(self.dot)
+            val_box.append(self.val_lbl)
+            self.append(self.key_lbl)
+            self.append(val_box)
 
     def update(self, value_text: str, status: str) -> None:
-        if value_text != self.val_lbl.get_text():
-            self.val_lbl.set_text(value_text)
-            self.val_lbl.set_tooltip_text(value_text)
-        update_dot(self.dot, status)
+        text, norm_status = normalize_telemetry_value(value_text, status)
+        if text != self.val_lbl.get_text():
+            self.val_lbl.set_tooltip_text(text)
+        set_reading(self.val_lbl, text, norm_status)
+        slug = status_slug(norm_status)
+        update_dot(self.dot, norm_status)
+        self.dot.set_visible(slug in ("warn", "crit"))
 
 
 def format_reading(readings: dict[str, Any], key: str, fallback: str = "—") -> tuple[str, str]:
@@ -356,10 +423,12 @@ def format_reading(readings: dict[str, Any], key: str, fallback: str = "—") ->
     st = str(r.get("status", "UNAVAILABLE"))
     if st == "SUSPENDED":
         return "Sleeping", "SUSPENDED"
-    if st != "OK" or r.get("value") is None:
+    if st == "UNAVAILABLE" or (st == "OK" and r.get("value") is None):
+        return fallback, "UNAVAILABLE"
+    if st != "OK":
         return st.title(), st
     unit = r.get("unit", "")
-    return f"{r['value']}{unit}", "OK"
+    return normalize_telemetry_value(f"{r['value']}{unit}", "OK")
 
 
 def reading_num(readings: dict[str, Any], key: str) -> float | None:

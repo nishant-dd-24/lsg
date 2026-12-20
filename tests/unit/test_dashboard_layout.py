@@ -677,3 +677,289 @@ lc = lb.get_color()
 assert (round(lc.red * 255), round(lc.green * 255), round(lc.blue * 255)) == (0xE0, 0x65, 0x7A)
 win.destroy()
 """)
+
+
+def test_status_tags_visibility_severity_and_counts():
+    css = resources.files("lsg.ui").joinpath("default.css").read_text()
+    for removed in (
+        ".lsg-pill-ok",
+        ".lsg-pill-suspended",
+        ".lsg-pill-unavailable",
+        ".lsg-pill-crimson",
+        ".lsg-exit-ok",
+        ".lsg-exit-warn",
+        ".lsg-exit-crit",
+    ):
+        assert removed not in css
+    pill_block = re.search(r"\.lsg-pill\s*\{([^}]*)\}", css)
+    assert pill_block and "999px" not in pill_block.group(1)
+
+    run_gtk("""
+from lsg.ui.inspector import InspectorPage
+from lsg.ui.pages import EventsPage
+from lsg.ui.widgets import (
+    make_count_label,
+    make_severity_tag,
+    make_status_pill,
+    update_status_pill,
+)
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+for st in ('OK', 'info', 'normal', 'SUSPENDED', 'UNAVAILABLE', 'crimson', ''):
+    pill = make_status_pill('Ready', st)
+    assert pill.get_text() == 'Ready'
+    assert pill.get_visible() is False
+    assert not any(pill.has_css_class(c) for c in ('lsg-pill-ok', 'lsg-pill-warn', 'lsg-pill-crit', 'lsg-pill-suspended', 'lsg-pill-unavailable', 'lsg-pill-crimson'))
+
+for st, cls in (('WARN', 'lsg-pill-warn'), ('warning', 'lsg-pill-warn'), ('stale', 'lsg-pill-warn'), ('CRIT', 'lsg-pill-crit'), ('critical', 'lsg-pill-crit'), ('error', 'lsg-pill-crit')):
+    pill = make_status_pill('High', st)
+    assert pill.get_text() == 'High'
+    assert pill.get_visible() is True
+    assert pill.has_css_class(cls)
+
+p = make_status_pill('OK', 'OK')
+assert p.get_visible() is False and p.get_text() == 'OK'
+update_status_pill(p, 'High', 'WARN')
+assert p.get_visible() is True and p.get_text() == 'High' and p.has_css_class('lsg-pill-warn')
+update_status_pill(p, 'Normal', 'OK')
+assert p.get_visible() is False and p.get_text() == 'Normal' and not p.has_css_class('lsg-pill-warn')
+
+info_tag = make_severity_tag('INFO')
+assert info_tag.get_text() == 'Info'
+assert info_tag.has_css_class('lsg-muted') and not info_tag.has_css_class('lsg-pill')
+assert info_tag.get_visible() is True
+
+warn_tag = make_severity_tag('WARN')
+assert warn_tag.get_text() == 'Warning'
+assert warn_tag.has_css_class('lsg-pill') and warn_tag.has_css_class('lsg-pill-warn')
+assert warn_tag.get_visible() is True
+
+crit_tag = make_severity_tag('CRITICAL')
+assert crit_tag.get_text() == 'Critical'
+assert crit_tag.has_css_class('lsg-pill') and crit_tag.has_css_class('lsg-pill-crit')
+assert crit_tag.get_visible() is True
+
+cnt = make_count_label('10 cores')
+assert cnt.get_text() == '10 cores'
+assert cnt.has_css_class('lsg-muted')
+assert cnt.get_valign() == Gtk.Align.CENTER
+assert not any(c.startswith('lsg-status-') or c.startswith('lsg-pill') for c in cnt.get_css_classes())
+
+ev_page = EventsPage(lambda: None)
+ev_page.update({'events': [
+    {'id': 1, 'ts': '2026-12-20T09:00:00+00:00', 'severity': 'INFO', 'category': 'daemon', 'message': 'started'},
+    {'id': 2, 'ts': '2026-12-20T09:01:00+00:00', 'severity': 'WARN', 'category': 'memory', 'message': 'high'},
+    {'id': 3, 'ts': '2026-12-20T09:02:00+00:00', 'severity': 'CRITICAL', 'category': 'thermal', 'message': 'hot'},
+]})
+ev_labels = [w for w in walk(ev_page.rows_box) if isinstance(w, Gtk.Label)]
+info_lbl = next(w for w in ev_labels if w.get_text() == 'Info')
+assert info_lbl.has_css_class('lsg-muted') and not info_lbl.has_css_class('lsg-pill')
+warn_lbl = next(w for w in ev_labels if w.get_text() == 'Warning')
+assert warn_lbl.has_css_class('lsg-pill-warn')
+crit_lbl = next(w for w in ev_labels if w.get_text() == 'Critical')
+assert crit_lbl.has_css_class('lsg-pill-crit')
+
+ins = InspectorPage(query_fn=lambda *_: {'ok': True, 'boot_sessions': [], 'processes': []})
+ins.render_process_timeline({
+    'ok': True, 'boot_id': 'b1', 'pid': 10,
+    'instance': {'boot_id': 'b1', 'pid': 10, 'start_ticks': 1, 'comm': 'app', 'started_at': '2026-12-20T09:00:00+00:00', 'exit_code': 0},
+    'samples': [], 'children': [],
+    'overlapping_events': [
+        {'id': 1, 'ts': '2026-12-20T09:00:05+00:00', 'severity': 'INFO', 'category': 'daemon', 'message': 'ok'},
+        {'id': 2, 'ts': '2026-12-20T09:00:10+00:00', 'severity': 'CRITICAL', 'category': 'thermal', 'message': 'hot'},
+    ],
+})
+tl_labels = [w for w in walk(ins.tl_events_box) if isinstance(w, Gtk.Label)]
+tl_info = next(w for w in tl_labels if w.get_text() == 'Info')
+assert tl_info.has_css_class('lsg-muted') and not tl_info.has_css_class('lsg-pill')
+tl_crit = next(w for w in tl_labels if w.get_text() == 'Critical')
+assert tl_crit.has_css_class('lsg-pill-crit')
+""")
+
+
+def test_readings_telemetry_dots_and_unknown_values():
+    run_gtk("""
+gi.require_version('Graphene', '1.0')
+from gi.repository import GLib, Graphene
+from lsg.common.config import load_config
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.inspector import InspectorPage
+from lsg.ui.pages import HardwarePage, OverviewPage, ProtectionPage, WorkloadsPage
+from lsg.ui.widgets import TelemetryRow, format_reading, normalize_telemetry_value, set_reading
+
+app = LsgDashboardApp()
+app._load_css()
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+lbl = Gtk.Label()
+lbl.add_css_class('lsg-num')
+set_reading(lbl, '60.0°C', 'OK')
+assert lbl.get_text() == '60.0°C'
+assert not any(lbl.has_css_class(c) for c in ('lsg-status-ok', 'lsg-status-warn', 'lsg-status-crit', 'lsg-status-unavailable', 'lsg-status-suspended'))
+set_reading(lbl, '85.0°C', 'WARN')
+assert lbl.has_css_class('lsg-status-warn') and not lbl.has_css_class('lsg-status-crit')
+set_reading(lbl, '96.0°C', 'CRIT')
+assert lbl.has_css_class('lsg-status-crit') and not lbl.has_css_class('lsg-status-warn')
+set_reading(lbl, 'Sleeping', 'SUSPENDED')
+assert lbl.has_css_class('lsg-status-suspended') and not lbl.has_css_class('lsg-status-crit')
+set_reading(lbl, '—', 'UNAVAILABLE')
+assert lbl.has_css_class('lsg-status-unavailable') and not lbl.has_css_class('lsg-status-suspended')
+
+for raw in (None, '', ' ', '?', '—', '?s', '—%', '— MHz', '? °C', 'None', 'None°C'):
+    assert normalize_telemetry_value(raw, 'OK') == ('—', 'UNAVAILABLE'), raw
+    assert normalize_telemetry_value(raw, 'WARN') == ('—', 'UNAVAILABLE'), raw
+assert normalize_telemetry_value('15s', 'OK') == ('15s', 'OK')
+assert normalize_telemetry_value('None recorded', 'OK') == ('None recorded', 'OK')
+assert format_reading({'x': {'value': None, 'status': 'UNAVAILABLE', 'unit': '%'}}, 'x') == ('—', 'UNAVAILABLE')
+assert format_reading({'x': {'value': '?', 'status': 'OK', 'unit': 's'}}, 'x') == ('—', 'UNAVAILABLE')
+assert format_reading({'x': {'value': None, 'status': 'OK', 'unit': '%'}}, 'x') == ('—', 'UNAVAILABLE')
+
+row = TelemetryRow('Dirty Expire')
+long_row = TelemetryRow('Config Source', long=True)
+assert row.dot.get_visible() is False
+assert long_row.dot.get_visible() is False
+
+row.update('?s', 'OK')
+assert row.val_lbl.get_text() == '—'
+assert row.dot.get_visible() is False
+assert row.val_lbl.has_css_class('lsg-status-unavailable')
+
+row.update('—%', 'WARN')
+assert row.val_lbl.get_text() == '—'
+assert row.dot.get_visible() is False
+assert row.val_lbl.has_css_class('lsg-status-unavailable')
+
+row.update('15s', 'OK')
+assert row.val_lbl.get_text() == '15s'
+assert row.dot.get_visible() is False
+assert not any(row.val_lbl.has_css_class(c) for c in ('lsg-status-warn', 'lsg-status-crit', 'lsg-status-unavailable', 'lsg-status-suspended'))
+
+row.update('Sleeping', 'SUSPENDED')
+assert row.val_lbl.get_text() == 'Sleeping'
+assert row.dot.get_visible() is False
+assert row.val_lbl.has_css_class('lsg-status-suspended')
+
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+box.append(row)
+box.append(long_row)
+win.set_child(box)
+win.set_default_size(400, 200)
+win.present()
+
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(6):
+        while ctx.pending():
+            ctx.iteration(False)
+
+pump()
+pt_ok = row.key_lbl.compute_point(row, Graphene.Point().init(0, 0))[1].x
+pt_long_ok = long_row.key_lbl.compute_point(long_row, Graphene.Point().init(0, 0))[1].x
+
+row.update('90s', 'WARN')
+long_row.update('missing', 'CRIT')
+pump()
+assert row.dot.get_visible() is True and row.dot.has_css_class('lsg-dot-warn')
+assert row.val_lbl.has_css_class('lsg-status-warn')
+assert long_row.dot.get_visible() is True and long_row.dot.has_css_class('lsg-dot-crit')
+assert long_row.val_lbl.has_css_class('lsg-status-crit')
+pt_warn = row.key_lbl.compute_point(row, Graphene.Point().init(0, 0))[1].x
+pt_long_crit = long_row.key_lbl.compute_point(long_row, Graphene.Point().init(0, 0))[1].x
+assert abs(pt_ok - pt_warn) < 0.5, (pt_ok, pt_warn)
+assert abs(pt_long_ok - pt_long_crit) < 0.5, (pt_long_ok, pt_long_crit)
+win.destroy()
+
+pr = ProtectionPage()
+pr.update({'audit': {}, 'readings': {}})
+assert pr.wb_exp.val_lbl.get_text() == '—' and pr.wb_exp.dot.get_visible() is False
+assert pr.wb_fl.val_lbl.get_text() == '—' and pr.wb_fl.dot.get_visible() is False
+assert pr.sr_val.val_lbl.get_text() == '—' and pr.sr_val.dot.get_visible() is False
+
+cfg = load_config()
+ov = OverviewPage(cfg)
+ov.update({
+    'daemon_up': True, 'paused': False, 'series': {},
+    'audit': {'sysrq': {'value': 244, 'target': 244, 'target_met': True, 'reisub_ready': True}, 'writeback': {'dirty_expire_sec': 15}, 'ntfs_shared': {'mounted': True, 'mode': 'rw'}},
+    'readings': {'cpu.temp_c': {'value': 55.0, 'status': 'OK', 'unit': '°C'}, 'gpu.temp_c': {'value': None, 'status': 'SUSPENDED', 'unit': '°C'}, 'memory.used_pct': {'value': 40.0, 'status': 'OK', 'unit': '%'}},
+    'deep': {'fans': {'cpu_rpm': 2100}},
+}, cfg)
+assert not ov.cpu_fan_badge.has_css_class('lsg-badge')
+assert ov.cpu_fan_badge.get_text() == 'CPU Fan 2100 RPM'
+assert ov.gpu_fan_badge.get_text() == 'GPU Fan —' and ov.gpu_fan_badge.has_css_class('lsg-status-unavailable')
+assert ov.gpu_val.get_text() == 'Sleeping'
+
+hw = HardwarePage(cfg)
+hw.update({
+    'readings': {}, 'series': {},
+    'deep': {
+        'cores': [
+            {'core_id': 0, 'kind': 'P', 'label': 'Core 0', 'temp_c': 60.0},
+            {'core_id': 1, 'kind': 'P', 'label': 'Core 1', 'temp_c': 96.0},
+        ],
+        'cpus': [{'cpu_id': 0, 'kind': 'P', 'freq_mhz': 3000.0, 'util_pct': 10.0}],
+    },
+}, cfg)
+assert hw.cores_pill.get_visible() is True and hw.cores_pill.get_text() == '2 cores'
+assert not any(c.startswith('lsg-pill') or c.startswith('lsg-status-') for c in hw.cores_pill.get_css_classes())
+assert hw.cpus_pill.get_visible() is True and hw.cpus_pill.get_text() == '1 CPUs'
+c0_lbl = hw._core_widgets[(0, 'Core 0')][1]
+c1_lbl = hw._core_widgets[(1, 'Core 1')][1]
+assert c0_lbl.get_visible() is True and c0_lbl.get_text() == '60.0°C' and not c0_lbl.has_css_class('lsg-pill')
+assert c1_lbl.has_css_class('lsg-status-crit') and not c1_lbl.has_css_class('lsg-pill')
+
+ins = InspectorPage(query_fn=lambda *_: {'ok': True, 'boot_sessions': [], 'processes': []})
+ins.update({
+    'daemon_up': True, 'tier': 2, 'scopes': ['hardware', 'tasks'], 'events': [],
+    'gpu_wake_events': [{'id': 1, 'ts': '2026-12-20T09:00:00+00:00', 'category': 'gpu_wake', 'data': {'started_at': 'a', 'culprits': [{'comm': 'nvidia-smi', 'pid': 10}]}}],
+    'deep': {'tier': 2, 'scopes': ['hardware', 'tasks'], 'cpus': [], 'processes': [
+        {'pid': 10, 'state': 'R', 'comm': 'worker', 'threads': 1, 'rss_kib': 1024},
+        {'pid': 11, 'state': 'S', 'comm': 'sleepy', 'threads': 1, 'rss_kib': 1024},
+        {'pid': 12, 'state': 'Z', 'comm': 'zombie', 'threads': 1, 'rss_kib': 0},
+    ]},
+})
+assert ins.wake_pill.get_visible() is True and not ins.wake_pill.has_css_class('lsg-pill')
+assert ins.proc_count_pill.get_visible() is True and not ins.proc_count_pill.has_css_class('lsg-pill')
+proc_labels = [w for w in walk(ins.proc_list_box) if isinstance(w, Gtk.Label)]
+for st_txt in ('R', 'S', 'Z'):
+    st_w = next(w for w in proc_labels if w.get_text() == st_txt)
+    assert st_w.get_visible() is True and not st_w.has_css_class('lsg-pill')
+assert next(w for w in proc_labels if w.get_text() == 'Z').has_css_class('lsg-status-crit')
+
+ins.render_history_rows([
+    {'boot_id': 'b', 'pid': 1, 'start_ticks': 1, 'comm': 'ok', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': '2026-12-20T09:01:00+00:00', 'exit_code': 0, 'peak_rss_kib': 1024},
+    {'boot_id': 'b', 'pid': 2, 'start_ticks': 2, 'comm': 'warn', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': '2026-12-20T09:01:00+00:00', 'exit_code': 1, 'peak_rss_kib': 1024},
+    {'boot_id': 'b', 'pid': 3, 'start_ticks': 3, 'comm': 'crit', 'started_at': '2026-12-20T09:00:00+00:00', 'ended_at': '2026-12-20T09:01:00+00:00', 'exit_code': 139, 'peak_rss_kib': 1024},
+])
+hist_labels = [w for w in walk(ins.hist_list_box) if isinstance(w, Gtk.Label)]
+ex0 = next(w for w in hist_labels if w.get_text() == 'exit 0')
+ex1 = next(w for w in hist_labels if w.get_text() == 'exit 1')
+ex139 = next(w for w in hist_labels if w.get_text() == 'exit 139')
+assert ex0.get_visible() is True and not ex0.has_css_class('lsg-pill')
+assert ex1.has_css_class('lsg-pill-warn') and ex1.get_visible() is True
+assert ex139.has_css_class('lsg-pill-crit') and ex139.get_visible() is True
+
+wk = WorkloadsPage(lambda *_: None, lambda *_: (True, ''), lambda *_: (True, ''))
+wk.update({
+    'readings': {'gpu.processes': {'value': []}},
+    'workloads': {'ollama_models': [], 'docker': {'available': True, 'containers': [{'id': '1', 'name': 'pg', 'image': 'postgres', 'status': 'Up 3 hours (healthy)'}]}, 'vms': {'available': True, 'vms': ['vm1']}},
+}, lambda *_: {'tag': 'Compute', 'protected': False})
+wk_labels = [w for w in walk(wk.infra_grid) if isinstance(w, Gtk.Label)]
+c_lbl = next(w for w in wk_labels if w.get_text() == 'Up 3 hours (healthy)')
+assert c_lbl.get_visible() is True and not c_lbl.has_css_class('lsg-pill')
+assert not next(w for w in wk_labels if w.get_text() == '1 running').has_css_class('lsg-pill')
+assert not next(w for w in wk_labels if w.get_text() == '1 defined').has_css_class('lsg-pill')
+""")

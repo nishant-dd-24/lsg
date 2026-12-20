@@ -21,9 +21,12 @@ from lsg.ui.widgets import (
     format_local_time,
     make_card,
     make_col_head,
+    make_count_label,
     make_dot,
     make_section_label,
+    make_severity_tag,
     make_status_pill,
+    set_reading,
     update_status_pill,
 )
 
@@ -366,7 +369,7 @@ class InspectorPage:
         wake_title = make_section_label("Recent dGPU wake attribution (gpu_wake)")
         wake_title.set_hexpand(True)
         wake_title.set_valign(Gtk.Align.CENTER)
-        self.wake_pill = make_status_pill("D3cold Calm", "OK")
+        self.wake_pill = make_count_label("D3cold Calm")
         wake_hdr.append(wake_title)
         wake_hdr.append(self.wake_pill)
 
@@ -392,7 +395,7 @@ class InspectorPage:
         proc_title = make_section_label("Live process & thread table")
         proc_title.set_hexpand(True)
         proc_title.set_valign(Gtk.Align.CENTER)
-        self.proc_count_pill = make_status_pill("0 procs", "UNAVAILABLE")
+        self.proc_count_pill = make_count_label("0 procs")
         proc_hdr.append(proc_title)
         proc_hdr.append(self.proc_count_pill)
 
@@ -616,7 +619,7 @@ class InspectorPage:
         htable_title = make_section_label("Process history ledger")
         htable_title.set_hexpand(True)
         htable_title.set_valign(Gtk.Align.CENTER)
-        self.hist_count_pill = make_status_pill("0 procs", "UNAVAILABLE")
+        self.hist_count_pill = make_count_label("0 procs")
         htable_hdr.append(htable_title)
         htable_hdr.append(self.hist_count_pill)
 
@@ -644,7 +647,10 @@ class InspectorPage:
         self.tl_title.set_hexpand(True)
         self.tl_title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.tl_title.set_valign(Gtk.Align.CENTER)
-        self.tl_exit_pill = make_status_pill("—", "UNAVAILABLE")
+        self.tl_exit_pill = Gtk.Label()
+        self.tl_exit_pill.add_css_class("lsg-num")
+        self.tl_exit_pill.set_valign(Gtk.Align.CENTER)
+        set_reading(self.tl_exit_pill, "—", "UNAVAILABLE")
         tl_hdr.append(self.tl_title)
         tl_hdr.append(self.tl_exit_pill)
 
@@ -913,11 +919,7 @@ class InspectorPage:
         return False
 
     def render_history_rows(self, rows: list[dict[str, Any]], error_msg: str | None = None) -> None:
-        update_status_pill(
-            self.hist_count_pill,
-            f"{len(rows)} procs",
-            "OK" if rows else ("WARN" if error_msg else "UNAVAILABLE"),
-        )
+        self.hist_count_pill.set_text(f"{len(rows)} procs")
         clear_box(self.hist_list_box)
         self._hist_row_buttons.clear()
 
@@ -977,8 +979,15 @@ class InspectorPage:
             dur_lbl.add_css_class("lsg-muted")
 
             ex_txt, ex_st = exit_status_badge(proc.get("exit_code"), proc.get("ended_at"))
-            ex_pill = make_status_pill(f"exit {ex_txt}" if ex_txt != "RUN" else "RUN", ex_st)
-            ex_pill.add_css_class(f"lsg-exit-{ex_st.lower()}" if ex_st in ("OK", "WARN", "CRIT") else "lsg-pill-unavailable")
+            ex_label_txt = f"exit {ex_txt}" if ex_txt != "RUN" else "RUN"
+            if ex_st in ("WARN", "CRIT"):
+                ex_widget: Gtk.Widget = make_status_pill(ex_label_txt, ex_st)
+            else:
+                ex_lbl = Gtk.Label()
+                ex_lbl.add_css_class("lsg-num")
+                ex_lbl.set_valign(Gtk.Align.CENTER)
+                set_reading(ex_lbl, ex_label_txt, ex_st)
+                ex_widget = ex_lbl
 
             rss_lbl = Gtk.Label(label=_fmt_kib(proc.get("peak_rss_kib")))
             rss_lbl.add_css_class("lsg-num")
@@ -987,7 +996,7 @@ class InspectorPage:
             top.append(comm_lbl)
             top.append(started_lbl)
             top.append(dur_lbl)
-            top.append(ex_pill)
+            top.append(ex_widget)
             top.append(rss_lbl)
             outer.append(top)
 
@@ -1045,7 +1054,7 @@ class InspectorPage:
             err = str(resp.get("error") or "Timeline unavailable")
             pid = resp.get("pid", "?")
             self.tl_title.set_text(f"Lifecycle · PID {pid}")
-            update_status_pill(self.tl_exit_pill, "N/A", "UNAVAILABLE")
+            set_reading(self.tl_exit_pill, "N/A", "UNAVAILABLE")
             self.tl_status.set_text(f"PID {pid}: {err}")
             for row in self.tl_rows.values():
                 row.update("—", "UNAVAILABLE")
@@ -1068,7 +1077,7 @@ class InspectorPage:
 
         ex_txt, ex_st = exit_status_badge(inst.get("exit_code"), inst.get("ended_at"))
         self.tl_title.set_text(f"{comm} · PID {pid} (ticks {s_ticks})")
-        update_status_pill(
+        set_reading(
             self.tl_exit_pill,
             "Running" if ex_txt == "RUN" else f"Exit {ex_txt}",
             ex_st,
@@ -1188,7 +1197,7 @@ class InspectorPage:
                 ts_l = Gtk.Label(label=format_local_time(str(ev.get("ts") or "")))
                 ts_l.add_css_class("lsg-mono-muted")
                 sev = str(ev.get("severity") or "INFO").upper()
-                sev_p = make_status_pill(sev, sev)
+                sev_p = make_severity_tag(sev)
                 cat_l = Gtk.Label(label=str(ev.get("category") or ""))
                 cat_l.add_css_class("lsg-mono")
                 msg_l = Gtk.Label(label=str(ev.get("message") or ""))
@@ -1301,7 +1310,7 @@ class InspectorPage:
 
         clear_box(self.wake_box)
         if not wake_events:
-            update_status_pill(self.wake_pill, "D3cold Calm", "OK")
+            self.wake_pill.set_text("D3cold Calm")
             lbl = Gtk.Label(label="dGPU has stayed in D3cold — no recent D3cold → active wake events.")
             lbl.add_css_class("lsg-muted")
             lbl.set_xalign(0.0)
@@ -1309,7 +1318,7 @@ class InspectorPage:
             self.wake_box.append(lbl)
             return
 
-        update_status_pill(self.wake_pill, f"{len(wake_events)} wake(s)", "WARN")
+        self.wake_pill.set_text(f"{len(wake_events)} wake(s)")
         for ev in wake_events[:5]:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             row.add_css_class("lsg-wake-row")
@@ -1322,7 +1331,10 @@ class InspectorPage:
             started_at = str(ev_data.get("started_at", ""))
             dur = sleep_dur_by_start.get(started_at)
             dur_txt = f"{dur}s" if isinstance(dur, (int, float)) else "active / open"
-            dur_pill = make_status_pill(dur_txt, "OK" if isinstance(dur, (int, float)) else "WARN")
+            dur_lbl = Gtk.Label()
+            dur_lbl.add_css_class("lsg-num")
+            dur_lbl.set_valign(Gtk.Align.CENTER)
+            set_reading(dur_lbl, dur_txt, "OK" if isinstance(dur, (int, float)) else "UNAVAILABLE")
 
             culprits = ev_data.get("culprits") if isinstance(ev_data.get("culprits"), list) else []
             if culprits:
@@ -1347,7 +1359,7 @@ class InspectorPage:
             culprit_lbl.set_tooltip_text(culprit_txt)
 
             row.append(ts_lbl)
-            row.append(dur_pill)
+            row.append(dur_lbl)
             row.append(culprit_lbl)
             self.wake_box.append(row)
 
@@ -1366,7 +1378,7 @@ class InspectorPage:
 
     def _render_process_table(self) -> None:
         rows = filter_and_sort_processes(self._processes, self._search_query, self._sort_mode)
-        update_status_pill(self.proc_count_pill, f"{len(rows)} procs", "OK" if rows else "UNAVAILABLE")
+        self.proc_count_pill.set_text(f"{len(rows)} procs")
         sig = (
             self._selected_pid,
             tuple(
@@ -1415,7 +1427,12 @@ class InspectorPage:
             pid_lbl.set_width_chars(7)
             pid_lbl.set_xalign(0.0)
 
-            st_pill = make_status_pill(state, "OK" if state == "R" else ("CRIT" if state == "Z" else "UNAVAILABLE"))
+            st_lbl = Gtk.Label()
+            st_lbl.add_css_class("lsg-mono")
+            st_lbl.set_width_chars(2)
+            st_lbl.set_xalign(0.5)
+            st_lbl.set_valign(Gtk.Align.CENTER)
+            set_reading(st_lbl, state, "OK" if state == "R" else ("CRIT" if state == "Z" else "UNAVAILABLE"))
 
             comm_lbl = Gtk.Label(label=comm)
             comm_lbl.add_css_class("lsg-mono")
@@ -1433,7 +1450,7 @@ class InspectorPage:
             cpu_lbl.add_css_class("lsg-mono-muted")
 
             top.append(pid_lbl)
-            top.append(st_pill)
+            top.append(st_lbl)
             top.append(comm_lbl)
             top.append(th_lbl)
             top.append(rss_lbl)
