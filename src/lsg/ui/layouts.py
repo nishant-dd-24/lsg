@@ -228,6 +228,118 @@ class Columns(Gtk.Box):
         self.set_layout_manager(_ColumnsLayout(steps, col_rem, spacing))
 
 
+class _EventRowLayout(Gtk.LayoutManager):
+    """Keep every event row in the same inline or stacked layout at a given width."""
+
+    def __init__(self, spacing: int, row_spacing: int, min_tail_rem: float) -> None:
+        super().__init__()
+        self._spacing = spacing
+        self._row_spacing = row_spacing
+        self._min_tail_rem = min_tail_rem
+
+    def _arrange(
+        self,
+        widget: Gtk.Widget,
+        kids: list[Gtk.Widget],
+        available: int,
+    ) -> tuple[bool, list[list[tuple[Gtk.Widget, int]]], int]:
+        meta = kids[:-1]
+        tail = kids[-1]
+        meta_widths = []
+        for kid in meta:
+            low, nat, _, _ = kid.measure(_H, -1)
+            meta_widths.append(max(low, min(nat, available)))
+
+        meta_total = sum(meta_widths) + self._spacing * max(0, len(meta_widths) - 1)
+        min_tail = round(self._min_tail_rem * text_px(widget))
+        tail_low = tail.measure(_H, -1)[0]
+        if meta and meta_total + self._spacing + min_tail <= available:
+            tail_w = max(tail_low, available - meta_total - self._spacing)
+            return True, [list(zip(meta, meta_widths))], tail_w
+
+        lines = [
+            [(meta[i], meta_widths[i]) for i in line]
+            for line in flow_lines(meta_widths, available, self._spacing)
+        ]
+        return False, lines, max(tail_low, available)
+
+    def do_get_request_mode(self, _widget: Gtk.Widget) -> Gtk.SizeRequestMode:
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, widget: Gtk.Widget, orientation: Gtk.Orientation, for_size: int) -> tuple[int, int, int, int]:
+        kids = _children(widget)
+        if not kids:
+            return 0, 0, -1, -1
+        if len(kids) == 1:
+            return kids[0].measure(orientation, for_size)
+        sizes = [k.measure(_H, -1) for k in kids]
+        min_w = max(s[0] for s in sizes)
+        nat_w = sum(s[1] for s in sizes) + self._spacing * (len(kids) - 1)
+        if orientation == _H:
+            return min_w, nat_w, -1, -1
+
+        avail = for_size if for_size >= 0 else nat_w
+        inline, meta_lines, tail_w = self._arrange(widget, kids, avail)
+        if inline:
+            meta_items = meta_lines[0]
+            tail = kids[-1]
+            meta_low = max(k.measure(_V, w)[0] for k, w in meta_items)
+            meta_nat = max(k.measure(_V, w)[1] for k, w in meta_items)
+            first_h = meta_items[0][0].measure(_V, meta_items[0][1])[1]
+            top_off = max(0, (meta_nat - first_h) // 2)
+            tail_low, tail_nat, _, _ = tail.measure(_V, tail_w)
+            return max(meta_low, top_off + tail_low), max(meta_nat, top_off + tail_nat), -1, -1
+
+        rows = meta_lines + [[(kids[-1], tail_w)]]
+        gaps = self._row_spacing * (len(rows) - 1)
+        low = sum(max(k.measure(_V, w)[0] for k, w in row) for row in rows) + gaps
+        nat = sum(max(k.measure(_V, w)[1] for k, w in row) for row in rows) + gaps
+        return low, nat, -1, -1
+
+    def do_allocate(self, widget: Gtk.Widget, width: int, height: int, _baseline: int) -> None:
+        kids = _children(widget)
+        if not kids:
+            return
+        if len(kids) == 1:
+            _place(widget, kids[0], 0, 0, width, height)
+            return
+
+        inline, meta_lines, tail_w = self._arrange(widget, kids, width)
+        if inline:
+            meta_items = meta_lines[0]
+            tail = kids[-1]
+            meta_h = max(k.measure(_V, w)[1] for k, w in meta_items)
+            first_h = meta_items[0][0].measure(_V, meta_items[0][1])[1]
+            tail_h = tail.measure(_V, tail_w)[1]
+            x = 0
+            for kid, kid_w in meta_items:
+                _place(widget, kid, x, 0, kid_w, meta_h)
+                x += kid_w + self._spacing
+            tail_y = max(0, (meta_h - tail_h) // 2) if tail_h <= meta_h else max(0, (meta_h - first_h) // 2)
+            _place(widget, tail, x, tail_y, tail_w, max(0, min(tail_h, height - tail_y)))
+            return
+
+        y = 0
+        for line in meta_lines:
+            line_h = max(k.measure(_V, w)[1] for k, w in line)
+            x = 0
+            for kid, kid_w in line:
+                _place(widget, kid, x, y, kid_w, line_h)
+                x += kid_w + self._spacing
+            y += line_h + self._row_spacing
+        tail = kids[-1]
+        tail_h = tail.measure(_V, tail_w)[1]
+        _place(widget, tail, 0, y, tail_w, max(tail_h, height - y))
+
+
+class EventRow(Gtk.Box):
+    """Event table row that keeps its message inline or stacked uniformly across all rows."""
+
+    def __init__(self, spacing: int = 12, row_spacing: int = 4, min_tail_rem: float = 20.0) -> None:
+        super().__init__()
+        self.set_layout_manager(_EventRowLayout(spacing, row_spacing, min_tail_rem))
+
+
 class SidebarShell(Gtk.Box):
     """Window body that swaps the full sidebar for icons when the window is narrow."""
 

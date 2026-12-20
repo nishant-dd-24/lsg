@@ -20,7 +20,7 @@ from lsg.ui.charts import (
     MultiSeriesChart,
     SparklineChart,
 )
-from lsg.ui.layouts import Columns, WrapRow
+from lsg.ui.layouts import Columns, EventRow, WrapRow
 from lsg.ui.palette import rgb
 from lsg.ui.widgets import (
     AnimatedNumberLabel,
@@ -2017,48 +2017,83 @@ class WorkloadsPage:
         self._render_vms(vms)
 
 
+_EVENT_CATEGORIES = {
+    "gpu_wake": "GPU wake",
+    "gpu_sleep": "GPU sleep",
+    "daemon": "Service",
+    "threshold": "Limit",
+    "recovery": "Recovery",
+}
+
+
+def _format_event_category(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return "—"
+    mapped = _EVENT_CATEGORIES.get(text.lower())
+    if mapped:
+        return mapped
+    words = " ".join(text.replace("_", " ").replace("-", " ").split())
+    return f"{words[0].upper()}{words[1:]}" if words else "—"
+
+
+def _format_previous_services(svcs: dict[str, Any]) -> str:
+    def _rank(item: tuple[str, Any]) -> tuple[int, str, str]:
+        name, raw = item
+        low = str(raw or "").strip().lower()
+        rank = 0 if low in ("failed", "error") else (1 if low == "active" else 2)
+        return (rank, name.lower(), name)
+
+    items = sorted(((str(k), v) for k, v in svcs.items()), key=_rank)
+    return ", ".join(f"{name} ({str(state or 'unknown').strip() or 'unknown'})" for name, state in items)
+
+
 class RecoveryPage:
-    """Boot session tracking and REISUB emergency kernel reboot card."""
+    """Last shutdown status, boot session IDs, and emergency restart key reference."""
+
+    _RESTART_KEYS = (
+        ("R", "Take the keyboard back"),
+        ("E", "Ask programs to quit"),
+        ("I", "Force programs to quit"),
+        ("S", "Save disks"),
+        ("U", "Make disks read-only"),
+        ("B", "Restart"),
+    )
 
     def __init__(self, on_inspect_boot: Callable[[str], None] | None = None) -> None:
         self._on_inspect_boot = on_inspect_boot
         self._current_boot_id: str | None = None
         self._previous_boot_id: str | None = None
 
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        self.root.append(make_section_label("Session & boot recovery"))
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
 
-        c = make_card(spacing=10)
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.rec_title = Gtk.Label(label="Boot session status")
-        self.rec_title.add_css_class("lsg-card-title")
-        self.rec_title.set_xalign(0.0)
-        self.rec_title.set_wrap(True)
-        self.rec_title.set_hexpand(True)
-        self.rec_pill = make_status_pill("Clean", "OK")
-        top.append(self.rec_title)
-        top.append(self.rec_pill)
+        sec_shutdown = make_section("Last shutdown", spacing=10)
+        self.rec_pill = make_status_pill("", "OK")
+        sec_shutdown.header.append(self.rec_pill)
 
-        self.boot_row = TelemetryRow("Current Boot ID", mono=True)
-        self.last_seen_row = TelemetryRow("Last Unclean Shutdown")
-        self.prev_svcs_lbl = Gtk.Label(label="No unclean shutdown recorded.")
-        self.prev_svcs_lbl.add_css_class("lsg-muted")
-        self.prev_svcs_lbl.set_xalign(0.0)
-        self.prev_svcs_lbl.set_wrap(True)
+        self.shutdown_lbl = Gtk.Label(label="The last session ended normally")
+        self.shutdown_lbl.set_xalign(0.0)
+        self.shutdown_lbl.set_wrap(True)
+        self.shutdown_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        sec_shutdown.box.append(self.shutdown_lbl)
 
-        action_row = WrapRow(8)
-        action_spacer = Gtk.Box()
-        action_spacer.set_hexpand(True)
-        self.btn_inspect_prev_boot = Gtk.Button(label="Inspect Previous Boot →")
-        self.btn_inspect_prev_boot.add_css_class("lsg-btn")
-        self.btn_inspect_prev_boot.set_visible(False)
-        self.btn_inspect_prev_boot.connect(
-            "clicked",
-            lambda *_: self._on_inspect_boot(self._previous_boot_id)
-            if self._on_inspect_boot and self._previous_boot_id
-            else None,
-        )
-        self.btn_inspect_boot = Gtk.Button(label="Inspect Boot Processes →")
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.boot_row = TelemetryRow("This session's boot ID", long=True)
+        self.boot_row.val_lbl.set_selectable(True)
+
+        self.prev_boot_row = TelemetryRow("Previous boot ID", long=True)
+        self.prev_boot_row.val_lbl.set_selectable(True)
+        self.prev_boot_row.set_visible(False)
+
+        self.prev_svcs_row = TelemetryRow("Services before the crash", long=True, mono=False)
+        self.prev_svcs_row.set_visible(False)
+
+        for row in (self.boot_row, self.prev_boot_row, self.prev_svcs_row):
+            rows.append(row)
+        sec_shutdown.box.append(rows)
+
+        action_row = WrapRow(10)
+        self.btn_inspect_boot = Gtk.Button(label="Show processes from this boot")
         self.btn_inspect_boot.add_css_class("lsg-btn")
         self.btn_inspect_boot.set_sensitive(self._on_inspect_boot is not None)
         self.btn_inspect_boot.connect(
@@ -2067,85 +2102,163 @@ class RecoveryPage:
             if self._on_inspect_boot and self._current_boot_id
             else None,
         )
-        action_row.append(action_spacer)
-        action_row.append(self.btn_inspect_prev_boot)
+        self.btn_inspect_prev_boot = Gtk.Button(label="Show processes from the previous boot")
+        self.btn_inspect_prev_boot.add_css_class("lsg-btn")
+        self.btn_inspect_prev_boot.set_visible(False)
+        self.btn_inspect_prev_boot.connect(
+            "clicked",
+            lambda *_: self._on_inspect_boot(self._previous_boot_id)
+            if self._on_inspect_boot and self._previous_boot_id
+            else None,
+        )
         action_row.append(self.btn_inspect_boot)
+        action_row.append(self.btn_inspect_prev_boot)
+        sec_shutdown.box.append(action_row)
+        self.root.append(sec_shutdown.box)
 
-        c.append(top)
-        c.append(self.boot_row)
-        c.append(self.last_seen_row)
-        c.append(self.prev_svcs_lbl)
-        c.append(action_row)
-        self.root.append(c)
+        sec_keys = make_section("Emergency restart keys", spacing=10)
+        self.reisub_warn_lbl = Gtk.Label(label="")
+        self.reisub_warn_lbl.set_xalign(0.0)
+        self.reisub_warn_lbl.set_wrap(True)
+        self.reisub_warn_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.reisub_warn_lbl.set_visible(False)
+        sec_keys.box.append(self.reisub_warn_lbl)
 
-        self.root.append(make_section_label("Emergency kernel reboot reference (REISUB)"))
-        rc = make_card(spacing=10)
-        rh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        rt = Gtk.Label(label="Hold Alt + PrtSc (or Fn + PrtSc) and tap slowly (5s between E and I):")
-        rt.add_css_class("lsg-muted")
-        rt.set_xalign(0.0)
-        rt.set_hexpand(True)
-        rt.set_wrap(True)
-        self.reisub_pill = make_status_pill("SysRq —", "UNAVAILABLE")
-        rh.append(rt)
-        rh.append(self.reisub_pill)
-        rc.append(rh)
+        guide = _muted_note(
+            "Hold Alt + PrtSc (or Fn + PrtSc) and press each key slowly in order, "
+            "waiting 5 seconds between E and I."
+        )
+        sec_keys.box.append(guide)
 
-        keys_row = WrapRow(8)
-        for ch, desc in (
-            ("R", "Unraw Kbd"),
-            ("E", "SIGTERM"),
-            ("I", "SIGKILL"),
-            ("S", "Sync Disks"),
-            ("U", "Remount RO"),
-            ("B", "Reboot"),
-        ):
-            kb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        keys_grid = Columns((3, 2, 1), 16, spacing=12)
+        key_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        for ch, desc in self._RESTART_KEYS:
+            cell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             k = Gtk.Label(label=ch)
             k.add_css_class("lsg-keycap")
+            k.set_xalign(0.5)
+            k.set_valign(Gtk.Align.CENTER)
+            key_group.add_widget(k)
+
             d = Gtk.Label(label=desc)
-            d.add_css_class("lsg-muted")
-            kb.append(k)
-            kb.append(d)
-            keys_row.append(kb)
-        rc.append(keys_row)
-        self.root.append(rc)
+            d.set_xalign(0.0)
+            d.set_valign(Gtk.Align.CENTER)
+            d.set_wrap(True)
+            d.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            d.set_hexpand(True)
+
+            cell.append(k)
+            cell.append(d)
+            keys_grid.append(cell)
+        sec_keys.box.append(keys_grid)
+        self.root.append(sec_keys.box)
+
+    @staticmethod
+    def _set_row_sep(row: Gtk.Widget, visible: bool) -> None:
+        if visible:
+            row.add_css_class("lsg-row-sep")
+        else:
+            row.remove_css_class("lsg-row-sep")
 
     def update(self, data: dict[str, Any]) -> None:
         report = data.get("recovery")
-        sr = data.get("audit", {}).get("sysrq", {})
+        sr = (data.get("audit") or {}).get("sysrq") or {}
 
-        cur_boot = str(data.get("boot_id") or read_boot_id())
-        self._current_boot_id = cur_boot
-        self.boot_row.update(cur_boot, "OK")
-        self.btn_inspect_boot.set_sensitive(self._on_inspect_boot is not None and bool(cur_boot))
+        raw_boot = str(data.get("boot_id") or read_boot_id() or "").strip()
+        if raw_boot and raw_boot != "unknown":
+            self._current_boot_id = raw_boot
+            self.boot_row.update(raw_boot, "OK")
+        else:
+            self._current_boot_id = None
+            self.boot_row.update("—", "UNAVAILABLE")
+        self.btn_inspect_boot.set_sensitive(self._on_inspect_boot is not None and bool(self._current_boot_id))
 
         if report:
-            update_status_pill(self.rec_pill, "Unclean Detected", "WARN")
+            update_status_pill(self.rec_pill, "Unclean shutdown", "WARN")
             det = format_local_time(str(report.get("detected_at", "")))
-            prev_full = str(report.get("previous_boot_id", "") or "")
-            self._previous_boot_id = prev_full or None
+            msg = (
+                f"The last session ended without a clean shutdown, detected {det}"
+                if det != "—"
+                else "The last session ended without a clean shutdown"
+            )
+            set_reading(self.shutdown_lbl, msg, "WARN")
+
+            prev_full = str(report.get("previous_boot_id", "") or "").strip()
+            if prev_full:
+                self._previous_boot_id = prev_full
+                self.prev_boot_row.update(prev_full, "OK")
+                self.prev_boot_row.set_visible(True)
+            else:
+                self._previous_boot_id = None
+                self.prev_boot_row.update("—", "UNAVAILABLE")
+                self.prev_boot_row.set_visible(False)
             self.btn_inspect_prev_boot.set_visible(self._on_inspect_boot is not None and bool(prev_full))
-            prev_id = prev_full[:12]
-            self.last_seen_row.update(f"{det} (prev {prev_id})", "WARN")
+
             ps = report.get("previous_services") or {}
             if ps:
-                summary = ", ".join(f"{k}={v}" for k, v in sorted(ps.items()))
-                self.prev_svcs_lbl.set_text(f"Services before crash: {summary}")
+                self.prev_svcs_row.update(_format_previous_services(ps), "OK")
+                self.prev_svcs_row.set_visible(True)
             else:
-                self.prev_svcs_lbl.set_text("Previous session ended without a clean daemon stop.")
+                self.prev_svcs_row.update("—", "UNAVAILABLE")
+                self.prev_svcs_row.set_visible(False)
         else:
+            update_status_pill(self.rec_pill, "", "OK")
+            set_reading(self.shutdown_lbl, "The last session ended normally", "OK")
             self._previous_boot_id = None
+            self.prev_boot_row.update("—", "UNAVAILABLE")
+            self.prev_boot_row.set_visible(False)
+            self.prev_svcs_row.update("—", "UNAVAILABLE")
+            self.prev_svcs_row.set_visible(False)
             self.btn_inspect_prev_boot.set_visible(False)
-            update_status_pill(self.rec_pill, "Clean", "OK")
-            self.last_seen_row.update("None recorded", "OK")
-            self.prev_svcs_lbl.set_text("No unclean shutdown recorded.")
 
-        update_status_pill(self.reisub_pill, *sysrq_status(sr))
+        show_prev = self.prev_boot_row.get_visible()
+        show_svcs = self.prev_svcs_row.get_visible()
+        self._set_row_sep(self.boot_row, show_prev or show_svcs)
+        self._set_row_sep(self.prev_boot_row, show_prev and show_svcs)
+        self._set_row_sep(self.prev_svcs_row, False)
+
+        val = sr.get("value")
+        if val is None:
+            if "error" in sr:
+                set_reading(
+                    self.reisub_warn_lbl,
+                    "Could not check whether emergency restart keys are enabled in the kernel.",
+                    "WARN",
+                )
+                self.reisub_warn_lbl.set_visible(True)
+            else:
+                self.reisub_warn_lbl.set_visible(False)
+            return
+
+        if "reisub_ready" in sr:
+            allowed = bool(sr["reisub_ready"])
+        elif isinstance(val, int) and not isinstance(val, bool):
+            allowed = val == 1 or (val & REISUB_MASK) == REISUB_MASK
+        else:
+            allowed = False
+
+        if allowed:
+            self.reisub_warn_lbl.set_visible(False)
+        else:
+            warn_msg = (
+                "Emergency restart keys are turned off in the kernel (current value 0; 244 enables all six)."
+                if val == 0
+                else f"Some emergency restart keys are turned off in the kernel (current value {val}; 244 enables all six)."
+            )
+            set_reading(self.reisub_warn_lbl, warn_msg, "WARN")
+            self.reisub_warn_lbl.set_visible(True)
 
 
 class EventsPage:
-    """Filterable Event History table with local-time timestamps and Export JSON."""
+    """Filterable system events list with local timestamps and diagnostic report export."""
+
+    _MAX_ROWS = 60
+    _EMPTY_MESSAGES = {
+        "ALL": "No events yet",
+        "INFO": "No info events",
+        "WARN": "No warning events",
+        "CRITICAL": "No critical events",
+    }
 
     def __init__(self, on_export: Callable[[], None]) -> None:
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -2153,31 +2266,34 @@ class EventsPage:
         self._events: list[dict[str, Any]] = []
         self._rendered_sig: Any = None
 
-        hdr = WrapRow(8)
-        self.hdr_lbl = make_section_label("Event history (0)")
-        self.hdr_lbl.set_hexpand(True)
-        self.hdr_lbl.set_valign(Gtk.Align.CENTER)
-        hdr.append(self.hdr_lbl)
+        sec = make_section("Events", count="0 events", spacing=10)
+        assert sec.count is not None
+        self.count_lbl = sec.count
 
         self._filter_seg = SegmentedControl(
-            [(sev, "All" if sev == "ALL" else sev) for sev in ("ALL", "INFO", "WARN", "CRITICAL")],
+            [
+                ("ALL", "All"),
+                ("INFO", "Info"),
+                ("WARN", "Warning"),
+                ("CRITICAL", "Critical"),
+            ],
             active_key=self._filter,
             on_change=self._set_filter,
             accessible_name="Filter events by severity",
         )
         self._filter_seg.set_valign(Gtk.Align.CENTER)
         self._filter_btns: dict[str, Gtk.ToggleButton] = self._filter_seg.buttons
-        hdr.append(self._filter_seg)
+        sec.header.append(self._filter_seg)
 
-        btn_exp = Gtk.Button(label="Export JSON")
+        btn_exp = Gtk.Button(label="Export report")
         btn_exp.add_css_class("lsg-btn")
+        btn_exp.set_valign(Gtk.Align.CENTER)
+        btn_exp.set_tooltip_text("Save a diagnostic report to ~/lsg-diagnostic-report.json")
         btn_exp.connect("clicked", lambda *_: on_export())
-        hdr.append(btn_exp)
-        self.root.append(hdr)
+        sec.header.append(btn_exp)
 
-        self.table_card = make_card(spacing=8)
-        col_hdr = WrapRow(12)
-        col_hdr.add_css_class("lsg-row-sep")
+        self.col_hdr = EventRow(spacing=12, row_spacing=4)
+        self.col_hdr.add_css_class("lsg-row-sep")
         # One size group per fixed column keeps the header and every row aligned at any text size
         self._col_heads: list[tuple[Gtk.SizeGroup, Gtk.Widget]] = []
         for title in ("Local time", "Severity", "Category"):
@@ -2185,13 +2301,20 @@ class EventsPage:
             group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
             group.add_widget(lbl)
             self._col_heads.append((group, lbl))
-            col_hdr.append(lbl)
-        col_hdr.append(make_col_head("Message"))
-        self.table_card.append(col_hdr)
+            self.col_hdr.append(lbl)
+        self.col_hdr.append(make_col_head("Message"))
+        self.col_hdr.set_visible(False)
+        sec.box.append(self.col_hdr)
 
-        self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.table_card.append(self.rows_box)
-        self.root.append(self.table_card)
+        self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sec.box.append(self.rows_box)
+
+        self.trunc_lbl = _muted_note("")
+        self.trunc_lbl.set_visible(False)
+        sec.box.append(self.trunc_lbl)
+
+        self.root.append(sec.box)
+        self._render_rows()
 
     def _set_filter(self, sev: str) -> None:
         if sev not in self._filter_btns:
@@ -2209,8 +2332,17 @@ class EventsPage:
             ev for ev in self._events
             if self._filter == "ALL" or str(ev.get("severity", "")).upper() == self._filter
         ]
-        self.hdr_lbl.set_text(f"Event history ({len(filtered)})")
-        sig = (self._filter, tuple((ev.get("id"), ev.get("ts"), ev.get("severity"), ev.get("message")) for ev in filtered[:60]))
+        n = len(filtered)
+        self.count_lbl.set_text("1 event" if n == 1 else f"{n} events")
+        visible_events = filtered[:self._MAX_ROWS]
+        sig = (
+            self._filter,
+            n,
+            tuple(
+                (ev.get("id"), ev.get("ts"), ev.get("severity"), ev.get("category"), ev.get("message"))
+                for ev in visible_events
+            ),
+        )
         if sig == self._rendered_sig:
             return
         self._rendered_sig = sig
@@ -2220,37 +2352,42 @@ class EventsPage:
                 if widget is not head:
                     group.remove_widget(widget)
         clear_box(self.rows_box)
-        if not filtered:
-            e = Gtk.Label(label="No matching events recorded.")
-            e.add_css_class("lsg-muted")
-            e.set_xalign(0.0)
-            e.set_wrap(True)
-            self.rows_box.append(e)
+
+        if not visible_events:
+            self.col_hdr.set_visible(False)
+            self.trunc_lbl.set_visible(False)
+            self.rows_box.append(_muted_note(self._EMPTY_MESSAGES.get(self._filter, "No events yet")))
             return
 
-        for ev in filtered[:60]:
-            row = WrapRow(12)
-            row.add_css_class("lsg-row-sep")
+        self.col_hdr.set_visible(True)
+        for idx, ev in enumerate(visible_events):
+            row = EventRow(spacing=12, row_spacing=4)
+            if idx < len(visible_events) - 1:
+                row.add_css_class("lsg-row-sep")
 
             ts_lbl = Gtk.Label(label=format_local_time(str(ev.get("ts", ""))))
-            ts_lbl.add_css_class("lsg-mono-muted")
+            ts_lbl.add_css_class("lsg-num")
+            ts_lbl.add_css_class("lsg-muted")
             ts_lbl.set_xalign(0.0)
+            ts_lbl.set_valign(Gtk.Align.CENTER)
 
             sev = str(ev.get("severity", "INFO")).upper()
             sev_box = Gtk.Box()
             sev_box.set_halign(Gtk.Align.START)
+            sev_box.set_valign(Gtk.Align.CENTER)
             sev_box.append(make_severity_tag(sev))
 
-            cat_lbl = Gtk.Label(label=str(ev.get("category", "")))
-            cat_lbl.add_css_class("lsg-mono")
+            cat_text = _format_event_category(ev.get("category"))
+            cat_lbl = Gtk.Label(label=cat_text)
             cat_lbl.set_xalign(0.0)
+            cat_lbl.set_valign(Gtk.Align.CENTER)
             cat_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            cat_lbl.set_max_width_chars(16)
-            cat_lbl.set_tooltip_text(cat_lbl.get_text())
+            cat_lbl.set_max_width_chars(24)
+            cat_lbl.set_tooltip_text(cat_text)
 
             msg_lbl = Gtk.Label(label=str(ev.get("message", "")))
-            msg_lbl.add_css_class("lsg-mono")
             msg_lbl.set_xalign(0.0)
+            msg_lbl.set_valign(Gtk.Align.START)
             msg_lbl.set_hexpand(True)
             msg_lbl.set_wrap(True)
             msg_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
@@ -2263,6 +2400,12 @@ class EventsPage:
             row.append(cat_lbl)
             row.append(msg_lbl)
             self.rows_box.append(row)
+
+        if n > self._MAX_ROWS:
+            self.trunc_lbl.set_text(f"Showing the latest {self._MAX_ROWS} of {n}")
+            self.trunc_lbl.set_visible(True)
+        else:
+            self.trunc_lbl.set_visible(False)
 
 
 class SettingsPage:

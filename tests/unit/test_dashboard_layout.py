@@ -165,7 +165,7 @@ rc = RecoveryPage()
 assert rc.boot_row.val_lbl.has_css_class('lsg-mono')
 ev = EventsPage(lambda: None)
 ev.update({'events': []})
-assert ev.hdr_lbl.get_text() == 'Event history (0)'
+assert ev.count_lbl.get_text() == '0 events'
 
 win = Gtk.Window()
 win.add_css_class('lsg-window')
@@ -2018,5 +2018,278 @@ assert dk_labels['Restarting (1) 3 seconds ago'].has_css_class('lsg-status-warn'
 assert dk_labels['Dead'].has_css_class('lsg-status-crit')
 
 assert wk.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
+""")
+
+
+def test_recovery_page_shutdown_states_keys_and_sysrq():
+    run_gtk("""
+from unittest.mock import patch
+from lsg.ui.pages import RecoveryPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def visible_pills(root):
+    return [w for w in walk(root) if w.has_css_class('lsg-pill') and w.get_visible()]
+
+inspected = []
+rc = RecoveryPage(on_inspect_boot=inspected.append)
+
+# No cards on Recovery
+assert not any(w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated') for w in walk(rc.root))
+
+# 1. Normal shutdown and SysRq allowed
+rc.update({
+    'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871',
+    'recovery': None,
+    'audit': {'sysrq': {'value': 244, 'target': 244, 'reisub_ready': True}},
+})
+
+assert visible_pills(rc.root) == []
+texts = visible_texts(rc.root)
+assert 'Last shutdown' in texts
+assert 'Emergency restart keys' in texts
+assert 'The last session ended normally' in texts
+assert not any(rc.shutdown_lbl.has_css_class(c) for c in ('lsg-status-warn', 'lsg-status-crit'))
+assert rc.boot_row.val_lbl.get_text() == '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871'
+assert rc.boot_row.val_lbl.has_css_class('lsg-mono')
+assert rc.boot_row.val_lbl.get_selectable() is True
+assert not rc.boot_row.has_css_class('lsg-row-sep')
+assert not rc.prev_boot_row.get_visible()
+assert not rc.prev_svcs_row.get_visible()
+assert rc.btn_inspect_boot.get_label() == 'Show processes from this boot'
+assert rc.btn_inspect_boot.get_sensitive() is True
+assert rc.btn_inspect_prev_boot.get_label() == 'Show processes from the previous boot'
+assert not rc.btn_inspect_prev_boot.get_visible()
+assert not any('→' in b.get_label() for b in walk(rc.root) if isinstance(b, Gtk.Button) and b.get_label())
+assert not rc.reisub_warn_lbl.get_visible()
+
+keycaps = [(w.get_text(), w.get_next_sibling().get_text()) for w in walk(rc.root) if isinstance(w, Gtk.Label) and w.has_css_class('lsg-keycap')]
+assert keycaps == [
+    ('R', 'Take the keyboard back'),
+    ('E', 'Ask programs to quit'),
+    ('I', 'Force programs to quit'),
+    ('S', 'Save disks'),
+    ('U', 'Make disks read-only'),
+    ('B', 'Restart'),
+]
+assert any('5 seconds between E and I' in t for t in texts)
+
+rc.btn_inspect_boot.emit('clicked')
+assert inspected == ['3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871']
+
+# Empty / no SysRq audit yet keeps warn line hidden
+rc.update({'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871', 'recovery': None, 'audit': {}})
+assert not rc.reisub_warn_lbl.get_visible()
+
+# 2. Unclean shutdown and SysRq restricted
+rc.update({
+    'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871',
+    'recovery': {
+        'detected_at': '2026-12-20T09:14:03+00:00',
+        'previous_boot_id': 'b81c9d77-1111-4f0e-8d0a-61d7c2a9b871',
+        'previous_services': {'ollama': 'active', 'docker': 'active', 'nginx': 'failed'},
+    },
+    'audit': {'sysrq': {'value': 176, 'target': 244, 'reisub_ready': False}},
+})
+
+assert rc.rec_pill.get_visible() and rc.rec_pill.has_css_class('lsg-pill-warn')
+assert rc.shutdown_lbl.get_text().startswith('The last session ended without a clean shutdown, detected ')
+assert rc.shutdown_lbl.has_css_class('lsg-status-warn')
+assert rc.prev_boot_row.get_visible()
+assert rc.prev_boot_row.val_lbl.get_text() == 'b81c9d77-1111-4f0e-8d0a-61d7c2a9b871'
+assert rc.prev_boot_row.val_lbl.has_css_class('lsg-mono')
+assert rc.prev_boot_row.val_lbl.get_selectable() is True
+assert rc.prev_svcs_row.get_visible()
+svcs_text = rc.prev_svcs_row.val_lbl.get_text()
+assert svcs_text == 'nginx (failed), docker (active), ollama (active)' and '=' not in svcs_text
+assert rc.boot_row.has_css_class('lsg-row-sep')
+assert rc.prev_boot_row.has_css_class('lsg-row-sep')
+assert not rc.prev_svcs_row.has_css_class('lsg-row-sep')
+assert rc.btn_inspect_prev_boot.get_visible()
+rc.btn_inspect_prev_boot.emit('clicked')
+assert inspected[-1] == 'b81c9d77-1111-4f0e-8d0a-61d7c2a9b871'
+
+assert rc.reisub_warn_lbl.get_visible()
+assert rc.reisub_warn_lbl.has_css_class('lsg-status-warn')
+assert '176' in rc.reisub_warn_lbl.get_text() and '244' in rc.reisub_warn_lbl.get_text()
+
+# Unclean shutdown without previous services hides services row and removes sep from prev_boot_row
+rc.update({
+    'boot_id': '3f0c1b52-9a7e-4f0e-8d0a-61d7c2a9b871',
+    'recovery': {'detected_at': '2026-12-20T09:14:03+00:00', 'previous_boot_id': 'prev-1'},
+    'audit': {'sysrq': {'value': 0, 'reisub_ready': False}},
+})
+assert rc.prev_boot_row.get_visible() and not rc.prev_boot_row.has_css_class('lsg-row-sep')
+assert not rc.prev_svcs_row.get_visible()
+assert rc.reisub_warn_lbl.get_visible() and '0' in rc.reisub_warn_lbl.get_text()
+
+# Unknown boot_id disables inspecting this boot
+with patch('lsg.ui.pages.read_boot_id', return_value='unknown'):
+    rc.update({'recovery': None, 'audit': {}})
+assert rc.boot_row.val_lbl.get_text() == '—'
+assert not rc.btn_inspect_boot.get_sensitive()
+
+assert rc.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
+""")
+
+
+def test_events_page_categories_counts_truncation_empty_and_uniform_rows():
+    run_gtk("""
+gi.require_version('Graphene', '1.0')
+from gi.repository import GLib, Graphene
+from lsg.ui.dashboard import LsgDashboardApp
+from lsg.ui.pages import EventsPage
+
+def walk(w):
+    yield w
+    c = w.get_first_child()
+    while c:
+        yield from walk(c)
+        c = c.get_next_sibling()
+
+def visible_texts(root):
+    return [w.get_text() for w in walk(root) if isinstance(w, Gtk.Label) and w.get_visible() and w.get_text()]
+
+def children_of(box):
+    out = []
+    c = box.get_first_child()
+    while c is not None:
+        out.append(c)
+        c = c.get_next_sibling()
+    return out
+
+app = LsgDashboardApp()
+app._load_css()
+
+exported = []
+ev = EventsPage(lambda: exported.append(True))
+
+# No cards on Events
+assert not any(w.has_css_class('lsg-card') or w.has_css_class('lsg-card-elevated') for w in walk(ev.root))
+
+# Header controls: section title, count label, sentence-case filter buttons, Export report tooltip
+assert 'Events' in visible_texts(ev.root)
+assert ev.count_lbl.get_text() == '0 events'
+assert [b.get_label() for b in ev._filter_btns.values()] == ['All', 'Info', 'Warning', 'Critical']
+btn_exp = next(w for w in walk(ev.root) if isinstance(w, Gtk.Button) and w.get_label() == 'Export report')
+assert 'lsg-diagnostic-report.json' in (btn_exp.get_tooltip_text() or '')
+btn_exp.emit('clicked')
+assert exported == [True]
+
+# Empty states by filter
+assert not ev.col_hdr.get_visible()
+assert visible_texts(ev.rows_box) == ['No events yet']
+for key, expected in (('INFO', 'No info events'), ('WARN', 'No warning events'), ('CRITICAL', 'No critical events')):
+    ev._set_filter(key)
+    assert visible_texts(ev.rows_box) == [expected]
+ev._set_filter('ALL')
+
+# Category formatting and normal font on category and message
+sample = [
+    {'id': 1, 'ts': '2026-12-20T09:00:00+00:00', 'severity': 'WARN', 'category': 'gpu_wake', 'message': 'OK'},
+    {'id': 2, 'ts': '2026-12-20T09:01:00+00:00', 'severity': 'INFO', 'category': 'gpu_sleep', 'message': 'Asleep'},
+    {'id': 3, 'ts': '2026-12-20T09:02:00+00:00', 'severity': 'INFO', 'category': 'daemon', 'message': 'Service started'},
+    {'id': 4, 'ts': '2026-12-20T09:03:00+00:00', 'severity': 'WARN', 'category': 'threshold', 'message': 'High temp'},
+    {'id': 5, 'ts': '2026-12-20T09:04:00+00:00', 'severity': 'INFO', 'category': 'recovery', 'message': 'Session checked'},
+    {'id': 6, 'ts': '2026-12-20T09:05:00+00:00', 'severity': 'CRITICAL', 'category': 'filesystem_capacity_monitor', 'message': 'CPU temperature critical: 101.5°C exceeded 100.0°C sustained limit'},
+]
+ev.update({'events': sample})
+assert ev.count_lbl.get_text() == '6 events'
+assert ev.col_hdr.get_visible()
+assert not ev.trunc_lbl.get_visible()
+
+rows = children_of(ev.rows_box)
+assert len(rows) == 6
+assert all(r.has_css_class('lsg-row-sep') for r in rows[:-1])
+assert not rows[-1].has_css_class('lsg-row-sep')
+
+cats_found = []
+for r in rows:
+    ts_lbl, _sev_box, cat_lbl, msg_lbl = children_of(r)
+    assert ts_lbl.has_css_class('lsg-num') and ts_lbl.has_css_class('lsg-muted') and not ts_lbl.has_css_class('lsg-mono-muted')
+    assert not cat_lbl.has_css_class('lsg-mono') and not msg_lbl.has_css_class('lsg-mono')
+    cats_found.append(cat_lbl.get_text())
+assert cats_found == ['GPU wake', 'GPU sleep', 'Service', 'Limit', 'Recovery', 'Filesystem capacity monitor']
+
+# Filter empty message when other events exist, and 1-event singular count
+ev._set_filter('CRITICAL')
+assert ev.count_lbl.get_text() == '1 event'
+ev.update({'events': sample[:5]})
+assert ev.count_lbl.get_text() == '0 events'
+assert not ev.col_hdr.get_visible()
+assert visible_texts(ev.rows_box) == ['No critical events']
+ev._set_filter('ALL')
+
+# Truncation line beyond 60 events (both All and filtered)
+many = [
+    {'id': i, 'ts': '2026-12-20T09:00:00+00:00', 'severity': 'CRITICAL' if i < 65 else 'INFO', 'category': 'daemon', 'message': f'Event {i}'}
+    for i in range(120)
+]
+ev.update({'events': many})
+assert ev.count_lbl.get_text() == '120 events'
+assert len(children_of(ev.rows_box)) == 60
+assert ev.trunc_lbl.get_visible() and ev.trunc_lbl.get_text() == 'Showing the latest 60 of 120'
+
+ev._set_filter('CRITICAL')
+assert ev.count_lbl.get_text() == '65 events'
+assert len(children_of(ev.rows_box)) == 60
+assert ev.trunc_lbl.get_visible() and ev.trunc_lbl.get_text() == 'Showing the latest 60 of 65'
+
+# Uniform row arrangement at medium (768px window -> ~500px content) and wide (1440px -> ~1150px)
+ev._set_filter('ALL')
+ev.update({'events': [sample[0], sample[5]]})
+
+def pump():
+    ctx = GLib.MainContext.default()
+    for _ in range(8):
+        while ctx.pending():
+            ctx.iteration(False)
+
+def coords(row):
+    ts, _sev, cat, msg = children_of(row)
+    p_ts = ts.compute_point(row, Graphene.Point().init(0, 0))[1]
+    p_cat = cat.compute_point(row, Graphene.Point().init(0, 0))[1]
+    p_msg = msg.compute_point(row, Graphene.Point().init(0, 0))[1]
+    return p_ts, p_cat, p_msg
+
+win = Gtk.Window()
+win.add_css_class('lsg-window')
+win.set_child(ev.root)
+win.set_default_size(1100, 400)
+win.present()
+pump()
+row_short, row_long = children_of(ev.rows_box)
+hdr_ts, hdr_cat, hdr_msg = coords(ev.col_hdr)
+s_ts, s_cat, s_msg = coords(row_short)
+l_ts, l_cat, l_msg = coords(row_long)
+assert hdr_msg.x > hdr_cat.x and hdr_msg.y == hdr_ts.y
+assert s_msg.x > s_cat.x and abs(s_msg.x - l_msg.x) < 1.0 and abs(s_msg.y - s_ts.y) < 10 and abs(l_msg.y - l_ts.y) < 10
+win.set_child(None)
+win.destroy()
+
+win2 = Gtk.Window()
+win2.add_css_class('lsg-window')
+win2.set_child(ev.root)
+win2.set_default_size(500, 400)
+win2.present()
+pump()
+hdr_ts, hdr_cat, hdr_msg = coords(ev.col_hdr)
+s_ts, s_cat, s_msg = coords(row_short)
+l_ts, l_cat, l_msg = coords(row_long)
+assert hdr_msg.x == 0 and hdr_msg.y > hdr_ts.y
+assert s_msg.x == 0 and s_msg.y > s_ts.y
+assert l_msg.x == 0 and l_msg.y > l_ts.y
+win2.set_child(None)
+win2.destroy()
+
+assert ev.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 420
 """)
 
