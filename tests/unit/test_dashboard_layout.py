@@ -2930,7 +2930,8 @@ win.present()
 pump()
 
 assert st.root.measure(Gtk.Orientation.HORIZONTAL, -1)[0] <= 437
-assert st.content.get_width() <= 725
+from lsg.ui.layouts import text_px
+assert st.content.get_width() <= round(54 * text_px(st.content)) + 5, st.content.get_width()
 pt = st.content.compute_point(st.root, Graphene.Point().init(0, 0))[1]
 assert abs(pt.x) < 1.0, pt.x
 
@@ -3826,6 +3827,14 @@ def pump(rounds=10):
         while ctx.pending():
             ctx.iteration(False)
 
+def wait_for(cond, secs=5.0):
+    import time
+    end = time.monotonic() + secs
+    ctx = GLib.MainContext.default()
+    while not cond() and time.monotonic() < end:
+        ctx.iteration(False) or time.sleep(0.01)
+    return cond()
+
 def resize_win(win, w, h):
     win.set_visible(False)
     pump()
@@ -3885,8 +3894,7 @@ with tempfile.TemporaryDirectory() as tmp_dir:
             assert app.win.get_property('default-height') == 620
             assert app.win.is_maximized() is False
             app.win.maximize()
-            pump(15)
-            assert app.win.is_maximized() is True
+            assert wait_for(app.win.is_maximized)
             app.win.close()
             app.quit()
             res['ok'] = True
@@ -3897,12 +3905,13 @@ with tempfile.TemporaryDirectory() as tmp_dir:
 
         # 3. Reopen while maximized -> starts maximized with un-maximized default size preserved
         def step3(app, res):
-            assert app.win.is_maximized() is True
+            assert wait_for(app.win.is_maximized)
             assert app.win.get_default_size() == (880, 620)
             app.win.unmaximize()
-            pump(15)
-            assert app.win.is_maximized() is False
-            resize_win(app.win, 740, 560)
+            assert wait_for(lambda: not app.win.is_maximized())
+            # Hiding a window right after un-maximizing is a Wayland protocol error; set the size in place
+            app.win.set_default_size(740, 560)
+            pump()
             app.win.close()
             app.quit()
             res['ok'] = True
