@@ -24,14 +24,14 @@ standard library.
 ## Requirements
 
 - Linux with systemd, and Python 3.12 or newer
-- For the dashboard: GTK 4.10 or newer, PyGObject and pycairo
+- For the dashboard: GTK 4 with libadwaita 1.5 or newer, PyGObject and pycairo
 - For the tray: GTK 3 and AyatanaAppIndicator3
 - Optional: `nvidia-smi` for GPU readings, `notify-send` for alerts
 
 On Ubuntu or Debian:
 
 ```bash
-sudo apt install python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-ayatanaappindicator3-0.1 libnotify-bin
+sudo apt install python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-ayatanaappindicator3-0.1 libnotify-bin
 ```
 
 The daemon, CLI and TUI work without the GTK packages.
@@ -155,7 +155,7 @@ your hardware does not provide show as unavailable.
 make test
 ```
 
-The dashboard tests need the GTK packages listed above.
+The dashboard tests need the GTK packages listed above and a desktop session, and are skipped without them.
 
 ## License
 

@@ -391,11 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
     watch_p.add_argument("--jsonl", action="store_true", default=True, help="Emit compact JSON Lines (default)")
     watch_p.add_argument("--count", type=int, default=None, help="Stop after N samples")
 
-    sub.add_parser("doctor", parents=[sock_parent], help="Run Protection Center and Workload audit")
-    sub.add_parser("dashboard", parents=[sock_parent], help="Open the GTK4 dashboard")
+    sub.add_parser("doctor", parents=[sock_parent], help="Check the protection settings and the running workloads")
+    sub.add_parser("dashboard", parents=[sock_parent], help="Open the dashboard window")
     sub.add_parser("tray", parents=[sock_parent], help="Run the lightweight GNOME AppIndicator tray")
 
-    tui_p = sub.add_parser("tui", parents=[sock_parent], help="Open the Crimson Nocturne curses TUI")
+    tui_p = sub.add_parser("tui", parents=[sock_parent], help="Open the dashboard in the terminal")
     tui_p.add_argument(
         "--view",
         choices=("overview", "hardware", "inspector", "history", "events"),
@@ -534,7 +534,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.command == "dashboard":
-            from lsg.ui.dashboard import run_dashboard
+            try:
+                from lsg.ui.dashboard import run_dashboard
+            except (ImportError, ValueError) as exc:  # PyGObject raises ValueError for a library that is not installed
+                print(f"The dashboard needs GTK 4, libadwaita 1.5 or newer and PyGObject: {exc}", file=sys.stderr)
+                print("On Ubuntu or Debian: sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1", file=sys.stderr)
+                return 1
             return run_dashboard()
 
         if args.command == "tui":

@@ -1,0 +1,48 @@
+/* Only what the desktop theme does not cover. Colours, fonts and radii come from the theme;
+   your own rules in ~/.config/lsg/lsg.css are added after these. */
+
+.lsg-row {
+  padding: 0.6rem 0.9rem;
+}
+
+.lsg-code .subtitle {
+  font-family: monospace;
+}
+
+.lsg-table {
+  padding: 0.4rem 0.9rem;
+}
+
+.lsg-table > * {
+  padding: 0.28rem 0;
+}
+
+.lsg-tools {
+  padding: 0.5rem 0.9rem;
+}
+
+.lsg-foot {
+  padding: 0.5rem 0.9rem;
+}
+
+.lsg-pane-head {
+  padding: 0.9rem 0.6rem 0.4rem 0.9rem;
+}
+
+.lsg-pane {
+  padding: 0.5rem 0.9rem 1.5rem;
+}
+
+/* Stands in for the icon where one on every line would be too much */
+.lsg-over {
+  font-weight: bold;
+}
+
+.lsg-lines {
+  padding: 0.6rem 0.9rem;
+}
+
+/* GTK leaves the number in a field marked after the focus has moved on */
+spinbutton > text:not(:focus) > selection {
+  background-color: transparent;
+}

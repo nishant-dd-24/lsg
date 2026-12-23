@@ -2,9 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +10,7 @@ from lsg import cli
 from lsg.common.config import load_config, save_user_config
 from lsg.common.runner import CommandResult
 from lsg.protection.audit import inspect_sysrq
-from lsg.workloads.manager import request_ollama_unload, request_signal
+from lsg.workloads.manager import action_refusals, request_ollama_unload, request_signal
 
 ALLOW_SIGNAL = "[protection]\nobserve_only = false\n"
 ALLOW_ALL = ALLOW_SIGNAL + "[workloads]\nallow_ollama_unload = true\n"
@@ -42,7 +39,7 @@ def raw_unload():
 def test_defaults_refuse_every_action(user_config, raw_signal, raw_unload):
     for ok, msg in (request_signal(4242), request_signal(4242, True), request_ollama_unload("m")):
         assert ok is False
-        assert "Observe-Only" in msg
+        assert "observe-only" in msg
     raw_signal.assert_not_called()
     raw_unload.assert_not_called()
 
@@ -57,7 +54,7 @@ def test_signal_allowed_once_observe_only_is_off(user_config, raw_signal):
     ("toml", "expected"),
     [
         (ALLOW_SIGNAL, "not allowed"),
-        ("[workloads]\nallow_ollama_unload = true\n", "Observe-Only"),
+        ("[workloads]\nallow_ollama_unload = true\n", "observe-only"),
     ],
 )
 def test_unload_needs_both_settings(user_config, raw_unload, toml, expected):
@@ -136,65 +133,12 @@ def test_doctor_uses_configured_target_and_survives_broken_config(user_config, c
         assert "Config error" in out.err
 
 
-def test_dashboard_buttons_settings_and_labels(user_config):
-    """Click the real Kill/Unload buttons, before and after saving through the Settings page."""
-    code = """
-from unittest.mock import patch
-import gi
-gi.require_version('Gtk', '4.0')
-from gi.repository import Gtk
-if not Gtk.init_check():
-    raise SystemExit(0)
-from lsg.common.config import load_config
-from lsg.ui import dashboard
-from lsg.ui.pages import SettingsPage, WorkloadsPage, sysrq_status
-
-def buttons(w):
-    found = {}
-    child = w.get_first_child()
-    while child:
-        if isinstance(child, Gtk.Button):
-            found[child.get_label()] = child
-        found.update(buttons(child))
-        child = child.get_next_sibling()
-    return found
-
-# The dashboard must only be able to reach the guarded versions
-assert not hasattr(dashboard, 'signal_process') and not hasattr(dashboard, 'unload_ollama_model')
-
-results = []
-page = WorkloadsPage(lambda fn, label: results.append(fn()), dashboard.request_ollama_unload, dashboard.request_signal,
-                     confirm_kill=lambda pid, name, proceed: proceed())
-page.update(
-    {'workloads': {'ollama_models': [{'name': 'm', 'vram_mib': 10}]},
-     'readings': {'gpu.processes': {'value': [{'pid': 4242, 'name': 'x', 'type': 'C', 'mib': 1}], 'status': 'OK'}}},
-    lambda pid, name, ptype: {'tag': 'GPU', 'protected': False},
-)
-b = buttons(page.root)
-with patch('lsg.workloads.manager.signal_process', return_value=(True, 'sent')) as sig, \\
-     patch('lsg.workloads.manager.unload_ollama_model', return_value=(True, 'unloaded')) as unl:
-    for name in ('Stop', 'Kill', 'Unload'):
-        b[name].emit('clicked')
-    assert [ok for ok, _ in results] == [False] * 3, results
-    assert not sig.called and not unl.called
-
-    st = SettingsPage(load_config(), lambda cfg, msg: None)
-    st.sw_observe.set_active(False)
-    st.sw_ollama_unload.set_active(True)
-    st._handle_save()
-    results.clear()
-    for name in ('Stop', 'Kill', 'Unload'):
-        b[name].emit('clicked')
-    assert [ok for ok, _ in results] == [True] * 3, results
-    assert sig.call_count == 2 and unl.call_count == 1
-
-assert sysrq_status({'value': 244, 'target': 244, 'target_met': True, 'reisub_ready': True}) == ('REISUB Ready', 'OK')
-assert sysrq_status({'value': 176, 'target': 176, 'target_met': True, 'reisub_ready': False}) == ('SysRq 176 (target met)', 'OK')
-assert sysrq_status({'value': 16, 'target': 176, 'target_met': False, 'reisub_ready': False}) == ('SysRq 16 (target 176)', 'WARN')
-print('RAN')
-"""
-    proc = subprocess.run(
-        [sys.executable, "-W", "error", "-c", code],
-        capture_output=True, text=True, timeout=20, env=dict(os.environ),
-    )
-    assert proc.returncode == 0, proc.stderr
+def test_refusals_follow_the_config(user_config):
+    """What the dashboard uses to leave out the buttons that would not work."""
+    assert all("observe-only" in why for why in action_refusals().values())
+    user_config.write_text(ALLOW_SIGNAL)
+    refusals = action_refusals()
+    assert refusals["signal"] is None
+    assert refusals["unload"] and not refusals["unload"].startswith("Refused")
+    user_config.write_text(ALLOW_ALL)
+    assert action_refusals() == {"signal": None, "unload": None}

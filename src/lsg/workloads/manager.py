@@ -213,7 +213,7 @@ def _action_refusal(*, needs_ollama_unload: bool = False) -> str | None:
     except (ConfigError, OSError) as exc:
         return f"Refused: cannot verify permissions, config error: {exc}"
     if cfg["protection"]["observe_only"]:
-        return "Refused: Observe-Only Mode is on (turn it off in Settings to allow actions)"
+        return "Refused: observe-only mode is on (turn it off in Settings to allow actions)"
     if needs_ollama_unload and not cfg["workloads"]["allow_ollama_unload"]:
         return "Refused: Ollama unload is not allowed (enable it in Settings)"
     return None

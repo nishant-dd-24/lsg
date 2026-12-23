@@ -1,15 +1,15 @@
 # LSG dashboard design brief
 
-- **Product:** live view of one Linux machine's heat, memory, GPU work and kernel safety settings. Audience: the machine's owner. Platform: Linux desktop, GTK 4. Type: tool.
-- **Primary task per screen:** Overview: is anything wrong? Hardware: which sensor or core? Inspector: which live or past process? Protection: are kernel safety and services intact? Workloads: free GPU memory safely. Recovery: was the last shutdown clean? Event History: what happened? Settings: change limits.
-- **Palette:** `src/lsg/ui/palette.py` defines semantic roles in `DARK` and `HIGH_CONTRAST`, emitted as `@define-color lsg_*` for `default.css` (and user `~/.config/lsg/lsg.css`) and `rgb()` for Cairo. Surfaces stay dark; crimson marks the active page, primary action, selection and focus.
-- **Type:** system font for all text, with tabular figures on numbers; `monospace` only for paths, command lines and boot IDs. All CSS sizes stay in `rem` and scale with system text.
-- **Status:** OK is silent. Only warning or critical states show coloured tags, dots or numbers alongside words; unknown values show as muted `—`. Counts beside headings are plain muted text.
-- **Charts:** hues identify the subject—CPU blue, GPU violet, memory teal—with a second measure dashed and legend swatches matching their line. Bars stay neutral unless past a configured limit.
-- **Surfaces:** sections sit directly on the window background with thin lines between rows. Boxes are used only for chart plot areas, Settings groups, the Inspector detail pane and notices—never a box inside a box, and no thick decorative borders.
-- **Motion:** bars, charts and stack transitions take at most 200 ms and snap immediately when `gtk-enable-animations` is off. Numeric readings update directly without rolling through unmeasured values.
-- **High contrast:** switches live to `HIGH_CONTRAST` when GNOME `high-contrast` or a `HighContrast` GTK theme is set, keeping any user `lsg.css` overrides.
-- **Words:** sentence case, plain Linux terms without code identifiers, kernel and procfs paths in tooltips, no `·` chains, verb + object buttons, and clear guidance when offline or empty.
-- **Layout & shortcuts:** columns drop and rows wrap down to 437 px width, the sidebar collapses to an icon rail, and window size is remembered. Every control has an accessible name and focus ring; `Alt+1..8`, `Ctrl+R/F/,/?/W/Q`, `F1/F5`, `Menu`/`Shift+F10` and right-click process menus (without Stop/Kill) drive it from the keyboard.
-- **Actions:** config-blocked actions are disabled with reasons on the page; Kill confirms first.
-- **Default rejected:** one fixed wide layout, because a 1920 px screen at 150% scaling has only 1280 px.
+- **Product:** live view of one Linux machine's heat, memory, disks, GPU use and kernel safety settings, for the person who owns it. Platform: GNOME/Linux desktop, GTK 4 with libadwaita 1.5. Type: tool.
+- **Primary task per screen:** Overview: is anything wrong? Hardware: which part? Processes: which program, now or in the past? Protection: are the safety settings intact? Workloads: what can free GPU memory? Recovery: did the last session end cleanly? Event History: what happened? Settings: change limits.
+- **Direction:** a quiet instrument panel that looks like the desktop's own apps. Normal readings are plain text and grey lines; colour appears only where a limit is passed. Each fact is on screen once.
+- **Colour:** none of our own. Everything comes from the desktop theme: text colour at lower strength for charts, `warning` and `error` for problems, the accent for selection, switches and the one main button. Light, dark, high contrast and custom themes follow by themselves.
+- **Status:** no pills, badges, tags or dots. A normal state is plain words. A problem is a small icon plus coloured words at normal text size (triangle for warning, octagon for critical), said once, next to the thing it is about. In the table of cores, where an icon on every line would be noise, the number is bold instead.
+- **Numbers:** the precision a person acts on (57 °C, 51%, 9.0 GiB), tabular figures, each limited reading drawn against its limits.
+- **Charts:** one measure per chart, on real clock time, straight lines between real readings, gaps left as gaps. No smoothing, gradients, legends or movement.
+- **Type:** the system font with libadwaita's text styles; monospace only for commands and paths.
+- **Layout:** sidebar plus one page. Lists are boxed lists, large tables are sortable column views, details open in a side pane only when something is selected. Text columns stay readable on a wide screen; below 720 sp the sidebar becomes its own page, less important table columns leave first and details open over the table. Usable from 360 px and at 200% text.
+- **Words:** what happened, not log lines ("GPU woke for 20 s", never `D3cold`). Boot IDs, `/proc` paths and metric names stay in tooltips or details. GNOME capitals: Header Case for titles and buttons, sentences elsewhere.
+- **States:** every list says whether it is loading, empty, failed (why, and Try Again) or offline. A list never shows zero while it is still loading.
+- **Actions:** one main button per page. Blocked actions say why. Kill asks first.
+- **Defaults rejected:** our own dark palette with a crimson accent, because it clashed with the desktop's theme and made the accent look like an error; a status bar and Refresh button, because the page is live; metric cards with sparklines, because they hide the limits.
