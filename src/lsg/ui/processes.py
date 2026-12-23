@@ -78,10 +78,7 @@ def session_label(session: dict[str, Any], current: str | None) -> str:
 
 
 def this_session_start(ticks: int = 0) -> str:
-    """When something in this session began, from the kernel's own count since boot.
-
-    The recorder stores clock times, which are hours off when the clock was corrected after boot.
-    """
+    """When something in this session began, from the kernel's own count since boot."""
     booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
     return datetime.fromtimestamp(booted + ticks / os.sysconf("SC_CLK_TCK"), timezone.utc).isoformat()
 
@@ -728,10 +725,7 @@ class HistoryView(_View):
             self.table.set_rows([])
             self.state.show_message("Could Not Read the History", why, "dialog-error-symbolic", "Try Again", lambda: self.load(sessions=True))
             return
-        self.show_rows([self._corrected(row) for row in reply.get("processes") or []], period)
-
-    def _corrected(self, row: dict[str, Any]) -> dict[str, Any]:
-        return {**row, "started_at": this_session_start(row["start_ticks"])} if self._boot_id and row.get("boot_id") == self._boot_id else row
+        self.show_rows(reply.get("processes") or [], period)
 
     def show_rows(self, rows: list[dict[str, Any]], period: Period) -> None:
         full = len(rows) >= HISTORY_LIMIT
@@ -776,7 +770,6 @@ class HistoryView(_View):
             for part in parts:
                 part.set_visible(False)
             return
-        row = self._corrected(row)
         result, level = _result(row)
         ran = words.duration(_ran_for(row))
         start = f"Started {words.moment(row.get('started_at'))}"

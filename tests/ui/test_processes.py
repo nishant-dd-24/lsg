@@ -496,16 +496,6 @@ def test_saved_details_that_cannot_be_read(history, recorder):
     assert opened(history, 9377)[0] == "ffmpeg" and "Try Again" not in buttons(history.details)
 
 
-def test_start_times_of_this_session_are_corrected(history):
-    history.update(samples.snapshot("normal"))
-    row = {**samples.history()[0], "boot_id": samples.BOOT_ID, "started_at": "2001-01-01T00:00:00+00:00", "start_ticks": 0}
-    assert history._corrected(row)["started_at"] > "2020"
-    assert history._corrected({**row, "boot_id": "other"})["started_at"].startswith("2001")
-
-
-# ---------------------------------------------------------------- the page
-
-
 @pytest.fixture
 def page(recorder):
     changes = []

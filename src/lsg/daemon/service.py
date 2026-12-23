@@ -22,10 +22,10 @@ from lsg.common.logging import configure_logging
 from lsg.common.models import Reading
 from lsg.daemon.notifier import Notifier
 from lsg.daemon.policy import PolicyEngine, Severity, ThresholdRule
-from lsg.procmon.service import default_procmon_socket_path
+from lsg.procmon.service import _read_boot_time_sec, default_procmon_socket_path
 from lsg.recovery import tracker as _recovery_tracker
 from lsg.recovery.tracker import check_and_update_boot_session, mark_clean_shutdown
-from lsg.storage.db import Storage
+from lsg.storage.db import Storage, start_from_ticks
 
 _GPU_DEV_PREFIXES = ("/dev/nvidia", "/dev/dri/renderD")
 _LEGACY_UI_CLIENT_ID = "__legacy_ui__"
@@ -254,6 +254,7 @@ class LSGDaemon:
         # Buffered procmon lifecycle ingestion (single-writer batching into SQLite)
         self._procmon_lock = threading.Lock()
         self._procmon_boots_buf: list[dict[str, Any]] = []
+        self._booted: float | None = None  # boot time that the stored processes were last checked against
         self._procmon_instances_buf: list[dict[str, Any]] = []
         self._procmon_samples_buf: list[dict[str, Any]] = []
         self._procmon_last_flush_ts: float = time.monotonic()
@@ -634,9 +635,32 @@ class LSGDaemon:
                     started_at=b.get("started_at"),
                     kernel=str(b.get("kernel") or ""),
                 )
+        booted = _read_boot_time_sec(self.proc_root)
+        if booted is not None:
+            self._correct_clock(instances, booted)
         inst_n = self.storage.upsert_process_instances(instances) if instances else 0
+        if booted is not None and (self._booted is None or abs(booted - self._booted) > 2):
+            self._booted = booted
+            self.storage.correct_process_times(self.boot_id, booted)
         samp_n = self.storage.record_process_samples(samples) if samples else 0
         return inst_n, samp_n
+
+    def _correct_clock(self, instances: list[dict[str, Any]], booted: float) -> None:
+        """Take start times from the current boot time.
+
+        The recorder keeps the boot time it read when it started. Setting the clock right afterwards also moves
+        the boot time, so everything it records until the next restart would be off by as much.
+        """
+        now = datetime.now(timezone.utc)
+        for row in instances:
+            if row.get("boot_id") != self.boot_id:
+                continue
+            start = start_from_ticks(booted, row["start_ticks"])
+            if row.get("ended_at") and row.get("started_at"):
+                ended = datetime.fromisoformat(row["ended_at"])
+                if not start - timedelta(seconds=2) <= ended <= now + timedelta(seconds=2):  # it ended before the clock was set
+                    row["ended_at"] = (ended + (start - datetime.fromisoformat(row["started_at"]))).isoformat()
+            row["started_at"] = start.isoformat()
 
     def _ingest_procmon_line(self, raw_line: bytes) -> bool:
         """Buffer one JSONL procmon envelope; returns True if batch threshold reached."""

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,14 @@ _EXPECTED_INDEXES = {
     "idx_proc_inst_cgroup_start",
     "idx_proc_samples_ts",
 }
+
+
+_CLOCK_SLACK = timedelta(seconds=2)  # the kernel gives the boot time in whole seconds
+
+
+def start_from_ticks(booted: float, start_ticks: int) -> datetime:
+    """When a process started, from the current boot time and the kernel's count since then."""
+    return datetime.fromtimestamp(booted + int(start_ticks) / os.sysconf("SC_CLK_TCK"), timezone.utc)
 
 
 def _normalize_iso_utc(ts: str | None) -> str | None:
@@ -570,6 +579,31 @@ class Storage:
                 (str(boot_id), start_stamp, end_stamp, clean_int, str(kernel or "")),
             )
             self._conn.commit()
+
+    def correct_process_times(self, boot_id: str, booted: float) -> int:
+        """Move what this boot recorded before the clock was set right. Returns how many processes were moved."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT pid, start_ticks, started_at, ended_at FROM process_instances WHERE boot_id = ?", (boot_id,)
+            ).fetchall()
+            moved = []
+            for pid, ticks, started_at, ended_at in rows:
+                start, stored = start_from_ticks(booted, ticks), datetime.fromisoformat(started_at)
+                if abs(start - stored) <= _CLOCK_SLACK:
+                    continue
+                # An end before the stored start was already taken from the right clock
+                if ended_at and ended_at >= started_at:
+                    ended_at = (datetime.fromisoformat(ended_at) + (start - stored)).isoformat()
+                moved.append((start.isoformat(), ended_at, boot_id, pid, ticks))
+            self._conn.executemany(
+                "UPDATE process_instances SET started_at = ?, ended_at = ? WHERE boot_id = ? AND pid = ? AND start_ticks = ?", moved
+            )
+            if moved:
+                self._conn.execute(
+                    "UPDATE boot_sessions SET started_at = ? WHERE boot_id = ?", (start_from_ticks(booted, 0).isoformat(), boot_id)
+                )
+            self._conn.commit()
+        return len(moved)
 
     def upsert_process_instances(self, rows: Sequence[dict[str, Any]]) -> int:
         if not rows:

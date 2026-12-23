@@ -1,6 +1,9 @@
 """Tests for daemon service: tiered polling helpers and edge cases."""
 from __future__ import annotations
 
+import json
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -318,4 +321,43 @@ def test_daemon_periodic_5m_rollup_and_procmon_buffer_flush(cfg, tmp_path):
     assert (inst_n, samp_n) == (1, 0)
     assert st.list_boot_sessions()[0]["boot_id"] == "b-roll"
     assert st.query_process_history(boot_id="b-roll")[0]["comm"] == "sh"
+    st.close()
+
+
+def test_start_times_follow_a_clock_that_is_set_right_after_boot(cfg, tmp_path):
+    """The hardware clock ran 5.5 hours ahead, so the recorder counts from a boot time that is no longer true."""
+    now = datetime.now(timezone.utc)
+    booted, ahead = now.replace(microsecond=0) - timedelta(minutes=10), timedelta(hours=5.5)
+    stat = tmp_path / "proc" / "stat"
+    stat.parent.mkdir()
+    tick = os.sysconf("SC_CLK_TCK")
+    st = Storage(db_path=tmp_path / "db.sqlite")
+    daemon = LSGDaemon(cfg, storage=st, socket_path=tmp_path / "sock", proc_root=stat.parent, collectors=[])
+
+    def record(pid, start, end=None, end_ahead=timedelta(0)):
+        """What the recorder sends: starts are always ahead, ends only until the clock was set."""
+        daemon._ingest_procmon_line(json.dumps({"type": "proc_start", "data": {
+            "boot_id": daemon.boot_id, "pid": pid, "start_ticks": start * tick, "comm": "sh",
+            "started_at": (booted + ahead + timedelta(seconds=start)).isoformat(),
+            "ended_at": (booted + end_ahead + timedelta(seconds=end)).isoformat() if end else None,
+        }}).encode())
+
+    def times():
+        daemon.flush_procmon_buffer()
+        seconds = lambda ts: ts and round((datetime.fromisoformat(ts) - booted).total_seconds())  # noqa: E731
+        return {r["pid"]: (seconds(r["started_at"]), seconds(r["ended_at"])) for r in st.query_process_history(boot_id=daemon.boot_id)}
+
+    st.upsert_boot_session(daemon.boot_id, started_at=(booted + ahead).isoformat())
+    stat.write_text(f"btime {int((booted + ahead).timestamp())}\n")
+    record(1, 5)
+    record(2, 6, 8, ahead)
+    hours = int(ahead.total_seconds())
+    assert times() == {1: (hours + 5, None), 2: (hours + 6, hours + 8)}
+
+    stat.write_text(f"btime {int(booted.timestamp())}\n")  # now the clock is right
+    record(3, 9, 11, ahead)  # on its way when that happened
+    record(4, 60, 90)
+    expected = {1: (5, None), 2: (6, 8), 3: (9, 11), 4: (60, 90)}
+    assert times() == expected == times()
+    assert st.list_boot_sessions()[0]["started_at"] == booted.isoformat()
     st.close()
