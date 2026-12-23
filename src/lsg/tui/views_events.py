@@ -214,7 +214,7 @@ def render_events_view(
             win, y, 1, max(1, width - 2),
             "Events Log",
             palette,
-            f"{len(filtered)}/{len(raw_events)} · {src_lbl}",
+            f"{len(filtered)}/{len(raw_events)}, {src_lbl}",
         )
         y += 1
     if y < top_end:

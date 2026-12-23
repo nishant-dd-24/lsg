@@ -130,12 +130,12 @@ class LsgTray:
         self._last_theme_dir = init_theme_dir
 
         self.menu = Gtk.Menu()
-        self.item_summary = Gtk.MenuItem(label="LSG: connecting...")
+        self.item_summary = Gtk.MenuItem(label="Connecting…")
         self.item_summary.set_sensitive(False)
         self.menu.append(self.item_summary)
         self.menu.append(Gtk.SeparatorMenuItem())
 
-        item_open = Gtk.MenuItem(label="Open LSG Dashboard")
+        item_open = Gtk.MenuItem(label="Open Dashboard")
         item_open.connect("activate", self.on_open)
         self.menu.append(item_open)
 
@@ -178,7 +178,7 @@ class LsgTray:
 
         if not live:
             self.ind.set_label(" LSG off", "")
-            self.item_summary.set_label("Daemon offline")
+            self.item_summary.set_label("The background service is not running")
             self.item_pause.set_sensitive(False)
             return True
 
@@ -188,17 +188,18 @@ class LsgTray:
         r = live.get("readings", {})
         cpu_t = (r.get("cpu.temp_c") or {}).get("value")
         gpu_r = r.get("gpu.temp_c") or {}
-        gpu_lbl = "Zzz" if gpu_r.get("status") == "SUSPENDED" else (f"{gpu_r.get('value')}°" if gpu_r.get("value") is not None else "—")
+        gpu_t = gpu_r.get("value")
+        gpu_lbl = "asleep" if gpu_r.get("status") == "SUSPENDED" else (f"{round(gpu_t)}°" if isinstance(gpu_t, (int, float)) else "—")
         cpu_lbl = f"{round(cpu_t)}°" if isinstance(cpu_t, (int, float)) else "—"
 
         if self.paused:
             self.ind.set_label(" LSG paused", "")
         else:
-            self.ind.set_label(f" {cpu_lbl} · {gpu_lbl}", "")
+            self.ind.set_label(f" {cpu_lbl}" if gpu_t is None else f" CPU {cpu_lbl}, GPU {gpu_lbl}", "")
 
         mem = (r.get("memory.used_pct") or {}).get("value")
-        ram_lbl = f"{mem}%" if isinstance(mem, (int, float)) else "—"
-        self.item_summary.set_label(f"CPU {cpu_lbl} · GPU {gpu_lbl} · RAM {ram_lbl}")
+        mem_lbl = f"{round(mem)}%" if isinstance(mem, (int, float)) else "—"
+        self.item_summary.set_label(f"CPU {cpu_lbl}, GPU {gpu_lbl}, memory {mem_lbl}")
         return True
 
 

@@ -165,12 +165,12 @@ def build_inspect_lines(
         return "—" if x is None or x == "" else str(x)
 
     lines: list[tuple[str, str]] = [
-        ("section", f"IDENTITY ({ident.get('source', f'/proc/{p_id}/stat')} · cmdline · exe · cgroup)"),
+        ("section", f"IDENTITY ({ident.get('source', f'/proc/{p_id}/stat')}, cmdline, exe, cgroup)"),
         ("normal", f"  PID: {_v(ident.get('pid'))}   PPID: {_v(ident.get('ppid'))}   UID: {_v(ident.get('uid'))}   Comm: {_v(ident.get('comm'))}"),
         ("normal" if ident.get("exe") else "warn", f"  Exe: {_v(ident.get('exe') or ident.get('exe_reason'))}"),
         ("normal", f"  Cmdline: {_v(ident.get('cmdline'))}"),
         ("muted", f"  CGroup: {_v(ident.get('cgroup'))}"),
-        ("section", f"SCHEDULER ({sched.get('source', f'/proc/{p_id}/stat')} · status · wchan)"),
+        ("section", f"SCHEDULER ({sched.get('source', f'/proc/{p_id}/stat')}, status, wchan)"),
         (
             "ok" if sched.get("state") == "R" else "normal",
             f"  State: {_v(sched.get('state'))}   Wchan: {_v(sched.get('wchan'))}   CPU: {_v(sched.get('last_cpu'))}   Threads: {_v(sched.get('num_threads'))}   Nice: {_v(sched.get('nice'))}",
@@ -200,7 +200,7 @@ def build_inspect_lines(
         lines.append(("warn", f"  Note: {io_data['reason']}"))
 
     fd_count = fds.get("count")
-    lines.append(("section", f"OPEN FDS ({fds.get('source', f'/proc/{p_id}/fd')}) · count={_v(fd_count)}"))
+    lines.append(("section", f"OPEN FDS ({fds.get('source', f'/proc/{p_id}/fd')}), count={_v(fd_count)}"))
     if fds.get("reason") and fd_count is None:
         lines.append(("warn", f"  {fds['reason']}"))
     else:
@@ -209,7 +209,7 @@ def build_inspect_lines(
         if not (fds.get("sample") or []):
             lines.append(("muted", "  No visible open file descriptors."))
 
-    lines.append(("section", f"THREADS (/proc/{p_id}/task/*/stat) · count={len(threads)}"))
+    lines.append(("section", f"THREADS (/proc/{p_id}/task/*/stat), count={len(threads)}"))
     for th in threads:
         st_k = "ok" if th.get("state") == "R" else "muted"
         lines.append(
@@ -245,7 +245,7 @@ def render_overview_view(
     deep = state.status_data.get("deep")
 
     # CPU & Fans section
-    draw_section_rule(win, y, 1, max(1, width - 2), "CPU, Thermals & Fans", palette, "/proc/stat · hwmon")
+    draw_section_rule(win, y, 1, max(1, width - 2), "CPU, Thermals & Fans", palette, "/proc/stat, hwmon")
     y += 1
     if y < y_end:
         cpu_t_val, cpu_t_st = _reading_val_status(readings, "cpu.temp_c")
@@ -284,7 +284,7 @@ def render_overview_view(
     if y < y_end:
         gpu_t_str, gpu_t_st = _fmt_temp(readings, "gpu.temp_c")
         if gpu_t_st == "SUSPENDED":
-            safe_addstr(win, y, 2, "State: D3cold (runtime-suspended · zero-wake)", palette.steel)
+            safe_addstr(win, y, 2, "State: asleep, powered down to save energy", palette.steel)
         else:
             gu, _ = _reading_val_status(readings, "gpu.util_pct")
             vu, _ = _reading_val_status(readings, "gpu.vram_used_mib")
@@ -302,7 +302,7 @@ def render_overview_view(
 
     # Memory, Swap & Storage section
     if y < y_end:
-        draw_section_rule(win, y, 1, max(1, width - 2), "Memory, Swap & Storage", palette, "/proc/meminfo · nvme")
+        draw_section_rule(win, y, 1, max(1, width - 2), "Memory, Swap & Storage", palette, "/proc/meminfo, nvme")
         y += 1
     if y < y_end:
         mpct, mst = _reading_val_status(readings, "memory.used_pct")
@@ -320,7 +320,7 @@ def render_overview_view(
     if y < y_end:
         root_fs, _ = _reading_val_status(readings, "fs.root.state")
         if isinstance(root_fs, dict):
-            fs_txt = f"Root (/): {root_fs.get('used_pct', '?')}% used · {root_fs.get('free_gib', '?')} GiB free · mode={root_fs.get('mode', '?')}"
+            fs_txt = f"Root (/): {root_fs.get('used_pct', '?')}% used, {root_fs.get('free_gib', '?')} GiB free, mode={root_fs.get('mode', '?')}"
         else:
             fs_txt = "Root (/): —"
         safe_addstr(win, y, 2, fs_txt, palette.muted)
@@ -500,7 +500,7 @@ def render_inspector_view(
         pid = state.inspector_selected_pid
         draw_section_rule(
             win, y, 1, max(1, width - 2),
-            f"Kernel Inspector · PID {pid if pid is not None else '?'}",
+            f"Kernel Inspector, PID {pid if pid is not None else '?'}",
             palette,
             "Esc:Close  r:Refresh  j/k:Scroll",
         )

@@ -323,7 +323,7 @@ def build_timeline_lines(
         return "—" if x is None or x == "" else str(x)
 
     lines: list[tuple[str, str]] = [
-        ("section", "IDENTITY & EXIT (boot_id · pid · start_ticks)"),
+        ("section", "IDENTITY & EXIT (boot_id, pid, start_ticks)"),
         ("normal", f"  Comm: {comm}   PID: {p_id}   PPID: {_v(inst.get('ppid'))}   UID: {_v(inst.get('uid'))}   Ticks: {s_ticks}"),
         ("muted", f"  Boot ID: {b_id}"),
         ("normal", f"  Exe: {_v(inst.get('exe'))}"),
@@ -341,14 +341,14 @@ def build_timeline_lines(
     ]
 
     # Lineage Jump section
-    lines.append(("section", "LINEAGE JUMP ([p] Parent · [1..9] / Tab+Enter Child · Backspace Back)"))
+    lines.append(("section", "LINEAGE JUMP ([p] Parent, [1..9] / Tab+Enter Child, Backspace Back)"))
     parent = resp.get("parent")
     if isinstance(parent, dict):
         p_ex, _ = format_exit_status(parent.get("exit_code"), parent.get("ended_at"))
         lines.append(
             (
                 "accent",
-                f"  [p] Parent: {parent.get('comm', '?')} (PID {parent.get('pid', '?')} · ticks {parent.get('start_ticks', '?')} · {p_ex})",
+                f"  [p] Parent: {parent.get('comm', '?')} (PID {parent.get('pid', '?')}, ticks {parent.get('start_ticks', '?')}, {p_ex})",
             )
         )
     else:
@@ -365,7 +365,7 @@ def build_timeline_lines(
             cdur = format_proc_duration(ch.get("started_at"), ch.get("ended_at"))
             tag = f"[{idx + 1}]" if idx < 9 else f"({idx + 1})"
             marker = ">" if idx == clamped_c else " "
-            row_txt = f" {marker}{tag} {ch.get('comm', '?')} (PID {ch.get('pid', '?')} · exit {cex} · {cdur})"
+            row_txt = f" {marker}{tag} {ch.get('comm', '?')} (PID {ch.get('pid', '?')}, exit {cex}, {cdur})"
             if idx == clamped_c:
                 style = "selected"
             elif cex_st == "CRIT":
@@ -378,7 +378,7 @@ def build_timeline_lines(
 
     # Resource Sparkline section
     samples = resp.get("samples") or []
-    lines.append(("section", f"RESOURCE SPARKLINE (process_samples · {len(samples)} checkpoint(s))"))
+    lines.append(("section", f"RESOURCE SPARKLINE (process_samples, {len(samples)} checkpoint(s))"))
     if not samples:
         lines.append(("muted", "  No 60s checkpoint samples recorded (sub-second lifetime or below delta threshold)."))
     else:
@@ -396,7 +396,7 @@ def build_timeline_lines(
             lines.append(
                 (
                     "steel",
-                    f"  RSS : {rss_spark}  min {format_kib(min(rss_vals))} · last {format_kib(rss_vals[-1])} · peak {format_kib(max(rss_vals))}",
+                    f"  RSS : {rss_spark}  min {format_kib(min(rss_vals))}, last {format_kib(rss_vals[-1])}, peak {format_kib(max(rss_vals))}",
                 )
             )
         else:
@@ -412,7 +412,7 @@ def build_timeline_lines(
             lines.append(
                 (
                     "crimson",
-                    f"  CPU%: {cpu_spark}  min {min(cpu_vals):.1f}% · last {cpu_vals[-1]:.1f}% · peak {max(cpu_vals):.1f}%",
+                    f"  CPU%: {cpu_spark}  min {min(cpu_vals):.1f}%, last {cpu_vals[-1]:.1f}%, peak {max(cpu_vals):.1f}%",
                 )
             )
         else:
@@ -527,7 +527,7 @@ def render_history_view(
         stack_note = f"  Back({len(hist.nav_stack)})" if hist.nav_stack else ""
         draw_section_rule(
             win, y, 1, max(1, width - 2),
-            f"Process Lifecycle · PID {pid}{stack_note}",
+            f"Process Lifecycle, PID {pid}{stack_note}",
             palette,
             "Esc:Back to List  p:Parent  1-9:Child  Bksp:Pop",
         )
