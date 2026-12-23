@@ -31,6 +31,7 @@ _EXPECTED_INDEXES = {
     "idx_metrics_metric_id",
     "idx_events_ts",
     "idx_rollup_res_bucket",
+    "idx_proc_inst_start",
     "idx_proc_inst_boot_start",
     "idx_proc_inst_comm_start",
     "idx_proc_inst_cgroup_start",
@@ -201,6 +202,8 @@ class Storage:
                         thread_peak INTEGER,
                         PRIMARY KEY (boot_id, pid, start_ticks)
                     );
+                    CREATE INDEX IF NOT EXISTS idx_proc_inst_start
+                        ON process_instances(started_at DESC, pid);
                     CREATE INDEX IF NOT EXISTS idx_proc_inst_boot_start
                         ON process_instances(boot_id, started_at);
                     CREATE INDEX IF NOT EXISTS idx_proc_inst_comm_start

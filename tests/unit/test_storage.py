@@ -267,3 +267,18 @@ def test_storage_process_ledger_queries_and_timeline(tmp_path):
 
     assert st.get_process_timeline("boot-a", 999999) is None
     st.close()
+
+
+def test_history_without_a_session_reads_newest_first_from_an_index(tmp_path):
+    """Sorting a million programs for the newest 150 took seconds. A database from before gets the index when it is opened."""
+    path = tmp_path / "old.db"
+    with Storage(db_path=path) as storage:
+        storage._conn.execute("DROP INDEX idx_proc_inst_start")
+        storage._conn.commit()
+    with Storage(db_path=path) as storage:
+        asked = []
+        storage._conn.set_trace_callback(asked.append)
+        storage.query_process_history(since="2026-01-01T00:00:00+00:00")
+        storage._conn.set_trace_callback(None)
+        plan = " ".join(row[3] for row in storage._conn.execute("EXPLAIN QUERY PLAN " + asked[-1]))
+    assert "idx_proc_inst_start" in plan and "TEMP B-TREE" not in plan
