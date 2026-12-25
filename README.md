@@ -1,5 +1,7 @@
 # LSG: Linux System Guard
 
+[![CI](https://github.com/nishant-dd-24/lsg/actions/workflows/ci.yml/badge.svg)](https://github.com/nishant-dd-24/lsg/actions/workflows/ci.yml)
+
 A local-first monitor for Linux desktops and laptops. A small user daemon
 collects system telemetry, stores it in SQLite and sends desktop alerts. You can
 view the data in a GTK4 dashboard, a curses TUI, a tray icon or the CLI.
@@ -25,6 +27,48 @@ standard library.
   Hypervisor, crosvm and Android emulator machines are found by their process,
   however they were started. Machines that are off are listed when libvirt or
   VirtualBox knows about them.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    subgraph sources["Kernel and system"]
+        files["/proc and sysfs<br/>including dell_smm fans"]
+        smi["nvidia-smi<br/>only while the GPU is awake"]
+        conn["Netlink process connector"]
+    end
+    subgraph root["Optional root service"]
+        helper["lsg-procmon<br/>CAP_NET_ADMIN, CAP_DAC_READ_SEARCH"]
+    end
+    subgraph user["Your user account"]
+        daemon["LSG daemon<br/>collectors, thresholds, alerts"]
+        db[("SQLite<br/>lsg.db")]
+        clients["CLI, curses TUI,<br/>GTK 4 dashboard, tray"]
+    end
+    files --> daemon
+    smi --> daemon
+    conn --> helper
+    helper -->|"/run/lsg/procmon.sock"| daemon
+    daemon --> db
+    daemon <-->|"private Unix socket"| clients
+    db -->|"history, offline view"| clients
+```
+
+## Engineering decisions
+
+- **Reading the GPU must not wake it.** The collector reads the runtime
+  power state from sysfs first and skips `nvidia-smi` while the GPU is
+  suspended, suspending or resuming
+  ([`gpu.py`](src/lsg/collectors/gpu.py)).
+- **Only one small part runs as root, and it is optional.** Following
+  process starts and exits needs the netlink connector, so that sits in a
+  separate service limited to two capabilities
+  ([`lsg-procmon.service`](packaging/systemd/lsg-procmon.service)). The
+  daemon runs as your user and works without it.
+- **Observe first.** `observe_only` is `true` by default. The setting is
+  read again before every action, and an unreadable configuration refuses
+  the action ([`manager.py`](src/lsg/workloads/manager.py)). `pkexec` is
+  asked only when an allowed action needs it.
 
 ## Requirements
 
@@ -159,6 +203,15 @@ your hardware does not provide show as unavailable.
 .venv/bin/pip install -e ".[dev]"
 make test
 ```
+
+| Tests | What they cover |
+| --- | --- |
+| `tests/unit` | 23 modules: collectors, storage, policy, configuration, TUI |
+| `tests/integration` | 3 modules: the daemon over its socket, recovery, polling |
+| `tests/ui` | 12 modules: every dashboard page, in real GTK windows |
+
+CI runs the unit and integration tests. The dashboard's design rules are in
+[DESIGN.md](DESIGN.md).
 
 The dashboard tests need the GTK packages listed above and are skipped without
 them. Where GNOME Shell is installed they run on an invisible desktop of their

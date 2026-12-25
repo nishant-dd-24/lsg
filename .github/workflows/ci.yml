@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: unit and integration tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Two unit tests import the dashboard and tray modules, so the GTK
+      # bindings have to be there. They belong to Ubuntu's own Python.
+      - name: Install the GTK bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-venv python3-gi python3-gi-cairo \
+            gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-adw-1 \
+            gir1.2-ayatanaappindicator3-0.1
+
+      - name: Install LSG
+        run: |
+          /usr/bin/python3 -m venv --system-site-packages .venv
+          .venv/bin/pip install -e ".[dev]"
+
+      # The dashboard tests (tests/ui) need a display and are run locally.
+      - name: Run the tests
+        run: .venv/bin/python -m pytest -q tests/unit tests/integration
