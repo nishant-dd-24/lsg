@@ -160,7 +160,10 @@ your hardware does not provide show as unavailable.
 make test
 ```
 
-The dashboard tests need the GTK packages listed above and a desktop session, and are skipped without them.
+The dashboard tests need the GTK packages listed above and are skipped without
+them. Where GNOME Shell is installed they run on an invisible desktop of their
+own, so no windows open on yours. To watch them, run them with
+`LSG_TEST_DISPLAY=desktop`. Without GNOME Shell they use the current display.
 
 ## License
 

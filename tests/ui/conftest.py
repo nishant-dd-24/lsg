@@ -5,7 +5,22 @@ import re
 
 import pytest
 
+from tests.ui import display
+
 _COMPLAINT = re.compile(r"(Gtk|Gdk|Gsk|Adwaita|Pango|GLib-GObject)-(CRITICAL|WARNING)|Traceback \(most recent call last\)")
+
+
+def pytest_configure(config):
+    """GTK connects to a display as soon as the first test file is imported, so this comes before that."""
+    if not display.wanted():
+        return
+    desktop = display.HiddenDesktop()
+    config.add_cleanup(desktop.stop)
+    try:
+        desktop.start()
+    except (OSError, RuntimeError) as why:
+        # Neither skip the tests nor let them open windows on the desktop in use
+        raise pytest.UsageError(f"The invisible desktop for the UI tests could not be started: {why}") from why
 
 
 def pytest_collection_modifyitems(items):

@@ -9,10 +9,20 @@ USER_UNIT_DIR := $(CONFIG_HOME)/systemd/user
 APP_DIR := $(DATA_HOME)/applications
 ICON_DIR := $(DATA_HOME)/icons/hicolor/scalable/apps
 
-.PHONY: test check version install-user install-procmon
+.PHONY: test test-core test-pages test-ui check version install-user install-procmon
 
+# The parts share nothing, and each has its own invisible desktop, so they can run at the same time
 test:
-	$(VENV)/pytest -v
+	@$(MAKE) --no-print-directory -j3 -Otarget test-core test-pages test-ui
+
+test-core:
+	$(VENV)/pytest -q tests --ignore=tests/ui
+
+test-pages:
+	$(VENV)/pytest -q tests/ui/test_every_state.py
+
+test-ui:
+	$(VENV)/pytest -q tests/ui --ignore=tests/ui/test_every_state.py
 
 check: test
 	$(VENV)/lsg --version
