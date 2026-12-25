@@ -129,7 +129,7 @@ def test_view4_lease_demotion_and_zero_polling():
     app = LsgTuiApp(
         initial_view="inspector",
         query_fn=fake_query,
-        workloads_fn=lambda: (workload_calls.append(1), {"ollama_models": [], "docker": {}, "vms": {}})[1],
+        workloads_fn=lambda: (workload_calls.append(1), {"ollama_models": [], "docker": {}, "vms": []})[1],
     )
     app.poll_once(now_mono=10.0)
     assert [e for c, e in calls if c == "subscribe"][-1] == {"client_id": app.client_id, "tier": 2, "scopes": ["hardware", "tasks"]}
@@ -471,7 +471,10 @@ def test_view5_events_category_filter_culprits_and_on_demand_workloads():
         return {
             "ollama_models": [{"name": "qwen2.5:7b", "vram_mib": 4096}],
             "docker": {"available": True, "containers": [{"id": "c1", "name": "api", "status": "Up 1h", "image": "app"}]},
-            "vms": {"available": True, "vms": ["ubuntu-dev"]},
+            "vms": [
+                {"name": "ubuntu-dev", "kind": "KVM", "state": "running", "pid": 77},
+                {"name": "win11", "kind": "libvirt", "state": "off", "pid": None},
+            ],
         }
 
     def fake_query(cmd, extra=None, timeout=2.0):
@@ -605,7 +608,7 @@ def test_cli_offline_flag_and_temp_sqlite_storage_forensics(tmp_path, monkeypatc
         initial_view="history",
         query_fn=fail_if_called,
         offline=True,
-        workloads_fn=lambda: {"ollama_models": [], "docker": {"available": False}, "vms": {"available": False}},
+        workloads_fn=lambda: {"ollama_models": [], "docker": {"available": False}, "vms": []},
     )
     assert app.current_subscription() == (0, [])
     app.poll_once()
@@ -657,7 +660,7 @@ def test_cli_offline_flag_and_temp_sqlite_storage_forensics(tmp_path, monkeypatc
         initial_view="overview",
         query_fn=lambda cmd, extra=None, timeout=2.0: None,
         offline=False,
-        workloads_fn=lambda: {"ollama_models": [], "docker": {"available": False}, "vms": {"available": False}},
+        workloads_fn=lambda: {"ollama_models": [], "docker": {"available": False}, "vms": []},
     )
     app_fallback.handle_key(ord("4"))
     _wait_until(lambda: app_fallback.state.history.loaded and not app_fallback.state.history.loading_procs)

@@ -12,7 +12,7 @@ from lsg.common.config import load_config, save_user_config  # noqa: E402
 from lsg.common.paths import user_config_file  # noqa: E402
 from lsg.ui import dashboard  # noqa: E402
 from lsg.ui.settings import SettingsPage  # noqa: E402
-from lsg.ui.workloads import WorkloadsPage, container_level  # noqa: E402
+from lsg.ui.workloads import WorkloadsPage, container_level, machine_facts  # noqa: E402
 
 FREE = {"signal": None, "unload": None}
 
@@ -69,8 +69,17 @@ def test_everything_that_uses_the_gpu(page, cfg):
         "Programs Using the GPU", "python3", "3.8 GiB of GPU memory, AI model, PID 9120", "Stop", "Kill…",
         "gnome-shell", "212 MiB of GPU memory, graphics, PID 2411", "Protected", "firefox", "418 MiB of GPU memory, graphics, PID 4210", "Stop", "Kill…"]
     assert rows(page.programs)["python3"].get_tooltip_text().startswith("/home/meera/")  # the driver reports whole paths
-    assert words(page.machines) == ["Virtual Machines", "windows-11-test"]
+    assert words(page.machines)[:2] == ["Virtual Machines", "gitbox-win"]
     assert not page.idle.get_visible() and not page.blocked.get_visible()
+
+
+def test_virtual_machines_and_whether_they_run(page, world, cfg):
+    page.update(snapshot(), cfg)
+    _, name, facts, state, *rest = words(page.machines)
+    assert name == "gitbox-win" and state == "Running" and rest == ["windows-11-test", "libvirt", "Off"]
+    assert facts.startswith("KVM, 4.0 GiB of memory, 6 CPUs, started ") and facts.endswith(", PID 83275")
+    assert [row.get_focusable() for row in page.machines.rows] == [True, False]  # only a running one has a process to show
+    assert plain(machine_facts({"kind": "crosvm", "used_mib": 300, "cpus": 1})) == "crosvm, using 300 MiB of memory, 1 CPU"
 
 
 def test_containers_and_their_health(page, cfg):
@@ -83,9 +92,9 @@ def test_containers_and_their_health(page, cfg):
 
 
 @pytest.mark.parametrize(("kind", "changes", "expected"), [
-    ("normal", {}, ["None loaded", "The GPU is asleep", "Docker is not running", "libvirt is not running"]),
-    ("awake", {"workloads": {"docker": {"available": True}, "vms": {"available": True}}, "readings": {"gpu.processes": samples.reading([])}},
-     ["None loaded", "None", "None running", "None defined"]),
+    ("normal", {}, ["None loaded", "The GPU is asleep", "Docker is not running", "None running"]),
+    ("awake", {"workloads": {"docker": {"available": True}, "vms": []}, "readings": {"gpu.processes": samples.reading([])}},
+     ["None loaded", "None", "None running", "None running"]),
     ("awake", {"workloads": {}, "readings": {}}, ["Checking…", "No readings yet", "Checking…", "Checking…"]),
     ("awake", {"workloads": {}, "readings": {"gpu.processes": samples.reading(None, "UNAVAILABLE")}}, ["Checking…", "No supported GPU found", "Checking…", "Checking…"]),
     ("awake", {"workloads": {}, "readings": {"gpu.processes": samples.reading(None, "ERROR", "nvidia-smi timed out")}},

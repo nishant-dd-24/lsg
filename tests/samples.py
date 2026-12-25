@@ -146,7 +146,7 @@ def snapshot(kind: str = "normal") -> dict[str, Any]:
     data: dict[str, Any] = {
         "daemon_up": kind not in ("offline", "new"), "paused": kind == "paused", "deep": None, "boot_id": BOOT_ID, "started_at": _ago(hours=3),
         "procmon_connected": kind != "trouble", "readings": {}, "events": events(kind), "all_events": events(kind), "recovery": None,
-        "series": {}, "audit": {}, "workloads": {"ollama_models": [], "docker": {"available": False, "containers": []}, "vms": {"available": False, "vms": []}},
+        "series": {}, "audit": {}, "workloads": {"ollama_models": [], "docker": {"available": False, "containers": []}, "vms": []},
         "action_refusals": {"signal": None, "unload": None},
     }
     if kind in ("empty", "new"):
@@ -194,7 +194,12 @@ def snapshot(kind: str = "normal") -> dict[str, Any]:
                 {"id": "b2", "name": "invoices-queue", "status": "Up 3 hours (unhealthy)" if trouble else "Up 3 hours", "image": "rabbitmq:3.13-management"},
                 *([{"id": "c3", "name": LONG_NAME, "status": "Restarting (137) 4 seconds ago", "image": f"registry.example.org/{LONG_NAME}:latest"}] if extreme else []),
             ]},
-            "vms": {"available": True, "vms": ["windows-11-test", *([LONG_NAME] if extreme else [])]},
+            "vms": [
+                {"name": "gitbox-win", "kind": "KVM", "state": "running", "pid": 83275, "started_at": _ago(minutes=5), "memory_mib": 4096, "used_mib": 4153, "cpus": 6},
+                *([{"name": LONG_NAME, "kind": "Android emulator", "state": "paused", "pid": 4_194_304, "started_at": _ago(hours=900),
+                    "memory_mib": None, "used_mib": 1_048_576, "cpus": 256}] if extreme else []),
+                {"name": "windows-11-test", "kind": "libvirt", "state": "off", "pid": None, "started_at": None, "memory_mib": None, "used_mib": None, "cpus": None},
+            ],
         }
     if trouble:
         data["action_refusals"] = {"signal": "Refused: observe-only mode is on", "unload": "Refused: observe-only mode is on"}

@@ -169,17 +169,18 @@ def _format_workloads_lines(
         else:
             lines.append(("muted", "Docker    : Active (0 running containers)"))
 
-    # 4. Libvirt VMs
+    # 4. Virtual machines
     vms = workloads.get("vms") if isinstance(workloads, dict) else None
-    vms = vms if isinstance(vms, dict) else {}
-    if not vms.get("available"):
-        lines.append(("muted", "VMs       : libvirt / virsh unavailable"))
+    vms = vms if isinstance(vms, list) else []
+    if vms:
+        v_txt = ", ".join(
+            f"{v['name']} ({v['kind']}, PID {v['pid']})" if v.get("pid") else f"{v['name']} ({v['kind']}, {v['state']})"
+            for v in vms
+        )
+        active = sum(v["state"] != "off" for v in vms)
+        lines.append(("ok" if active else "muted", f"VMs       : {active} running, {len(vms) - active} off — {v_txt}"))
     else:
-        vm_list = vms.get("vms") or []
-        if vm_list:
-            lines.append(("ok", f"VMs       : {len(vm_list)} defined — {', '.join(str(v) for v in vm_list)}"))
-        else:
-            lines.append(("muted", "VMs       : Active (0 defined)"))
+        lines.append(("muted", "VMs       : None running"))
 
     return lines
 

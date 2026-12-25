@@ -10,6 +10,7 @@ from typing import Any
 
 from lsg.common.config import ConfigError, load_config
 from lsg.common.runner import run_command
+from lsg.workloads.machines import list_machines
 
 OLLAMA_BASE = "http://127.0.0.1:11434"
 PROTECTED_PROCS = {
@@ -135,14 +136,6 @@ def list_docker_containers(timeout: float = 3.0) -> dict[str, Any]:
     return {"available": True, "containers": containers}
 
 
-def list_libvirt_vms(timeout: float = 2.0) -> dict[str, Any]:
-    res = run_command(["virsh", "list", "--all", "--name"], timeout=timeout)
-    if not res.ok:
-        return {"available": False, "vms": []}
-    vms = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    return {"available": True, "vms": vms}
-
-
 def classify_gpu_process(pid: int, name: str, ptype: str, proc_root: Path = Path("/proc")) -> dict[str, Any]:
     low = name.lower()
     cmdline, cgroup = "", ""
@@ -241,5 +234,5 @@ def snapshot_workloads() -> dict[str, Any]:
     return {
         "ollama_models": list_ollama_models(),
         "docker": list_docker_containers(),
-        "vms": list_libvirt_vms(),
+        "vms": list_machines(),
     }

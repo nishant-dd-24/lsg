@@ -8,7 +8,6 @@ from lsg.common.runner import CommandResult
 from lsg.workloads.manager import (
     classify_gpu_process,
     list_docker_containers,
-    list_libvirt_vms,
     list_ollama_models,
     signal_process,
     unload_ollama_model,
@@ -125,16 +124,6 @@ def test_docker_parses_containers():
     assert len(dk["containers"]) == 1
     assert dk["containers"][0]["name"] == "my-app"
     assert dk["containers"][0]["image"] == "nginx:latest"
-
-
-def test_libvirt_timeout_and_success():
-    timeout_res = CommandResult(("virsh", "list", "--all", "--name"), None, "", "", True, 2000, "timeout")
-    with patch("lsg.workloads.manager.run_command", return_value=timeout_res):
-        assert list_libvirt_vms() == {"available": False, "vms": []}
-
-    ok_res = CommandResult(("virsh", "list", "--all", "--name"), 0, "win11\n\ndev-vm\n", "", False, 30)
-    with patch("lsg.workloads.manager.run_command", return_value=ok_res):
-        assert list_libvirt_vms() == {"available": True, "vms": ["win11", "dev-vm"]}
 
 
 def test_ollama_error_and_malformed_json():

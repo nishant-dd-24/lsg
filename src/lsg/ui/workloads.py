@@ -23,6 +23,16 @@ def _short(name: Any) -> str:
     return PurePath(str(name)).name or str(name)
 
 
+_MACHINE_STATES = {"running": "Running", "paused": "Paused", "off": "Off"}
+
+
+def machine_facts(vm: dict[str, Any]) -> str:
+    memory, used, cpus = vm.get("memory_mib"), vm.get("used_mib"), vm.get("cpus")
+    size = f"{words.kib(memory * 1024)} of memory" if memory else f"using {words.kib(used * 1024)} of memory" if used else ""
+    started = f"started {words.at_moment(vm['started_at'])}" if vm.get("started_at") else ""
+    return ", ".join(f for f in (str(vm["kind"]), size, words.count(cpus, "CPU") if cpus else "", started, f"PID {vm['pid']}" if vm.get("pid") else "") if f)
+
+
 def container_level(status: str) -> str:
     low = status.lower()
     if "dead" in low:
@@ -83,7 +93,7 @@ class WorkloadsPage(Page):
         models = work.get("ollama_models") or []
         gpu = readings.get("gpu.processes") or {}
         programs = gpu["value"] if isinstance(gpu.get("value"), list) else []
-        docker, vms = work.get("docker") or {}, work.get("vms") or {}
+        docker, machines = work.get("docker") or {}, work.get("vms") or []
         self._names = {int(p["pid"]): _short(p["name"]) for p in programs}
         refusals = (self._refusals.get("signal"), self._refusals.get("unload"))
         unread = "" if work else "Checking…"  # the first snapshot after opening the page was read for another one
@@ -94,8 +104,8 @@ class WorkloadsPage(Page):
         self._show("programs", self.programs, none, programs, refusals, self._program_row, lambda p: (p["pid"], p["name"], p.get("type"), p.get("mib")))
         self._show("containers", self.containers, unread or ("None running" if docker.get("available") else "Docker is not running"),
                    docker.get("containers") or [], None, self._container_row, lambda c: tuple(sorted((k, str(v)) for k, v in c.items())))
-        self._show("machines", self.machines, unread or ("None defined" if vms.get("available") else "libvirt is not running"),
-                   vms.get("vms") or [], None, lambda vm: action_row(str(vm)), str)
+        self._show("machines", self.machines, unread or "None running", machines, None, self._machine_row,
+                   lambda vm: (vm["name"], vm["state"], machine_facts(vm)))
         self._idle_rows["programs"].set_subtitle(words.unreadable(readings, "gpu.processes") or "")
         self.idle.set_visible(any(row.get_visible() for row in self._idle_rows.values()))
         self._show_blocked(bool(models), bool(programs))
@@ -162,6 +172,15 @@ class WorkloadsPage(Page):
         shown = StatusText(wrap=True, end=True)
         shown.set_state(status, container_level(status))
         row.add_suffix(shown)
+        return row
+
+    def _machine_row(self, vm: dict[str, Any]) -> Gtk.Widget:
+        name, pid = str(vm["name"]), vm.get("pid")
+        row = action_row(name, machine_facts(vm), focusable=bool(pid))
+        if pid:
+            self._menu.attach(row, lambda: ProcessRef(pid, name, ""))
+        state = str(vm["state"])
+        row.add_suffix(StatusText(_MACHINE_STATES.get(state, words.capitalised(state)), css=("dim-label",) if state == "off" else (), end=True))
         return row
 
     # -- acting

@@ -76,7 +76,7 @@ def test_cli_config_status_and_export_isolated(tmp_path, monkeypatch, capsys):
     # Export writes only to tmp_path
     out_file = tmp_path / "out" / "report.json"
     with patch("lsg.cli.run_protection_audit", return_value={"sysrq": {}, "writeback": {}, "ntfs_shared": {}}), \
-         patch("lsg.cli.snapshot_workloads", return_value={"ollama_models": [], "docker": {}, "vms": {}}):
+         patch("lsg.cli.snapshot_workloads", return_value={"ollama_models": [], "docker": {}, "vms": []}):
         assert cli.main(["export", "--out", str(out_file)]) == 0
     exported = json.loads(out_file.read_text())
     assert "exported_at" in exported

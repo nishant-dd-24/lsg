@@ -19,7 +19,10 @@ standard library.
 - **Boot and recovery tracking**, including detection of unclean shutdowns.
 - **Protection audit** of SysRq, dirty writeback and NTFS mount state.
 - **Workload view** of GPU processes, Ollama models, Docker containers and
-  libvirt VMs.
+  virtual machines. Running QEMU/KVM, VirtualBox, VMware, Firecracker, Cloud
+  Hypervisor, crosvm and Android emulator machines are found by their process,
+  however they were started. Machines that are off are listed when libvirt or
+  VirtualBox knows about them.
 
 ## Requirements
 
