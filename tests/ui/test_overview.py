@@ -66,7 +66,7 @@ def test_readings_show_their_value_detail_and_limit(page, cfg):
     assert value(page, "cpu.temp_c") == ("54 °C", "ok", "Fan 2,680 rpm")
     assert value(page, "cpu.util_pct") == ("12%", "ok", "Load average 1.3")
     assert value(page, "memory.used_pct") == ("59%", "ok", "18.3 of 31.1 GiB")
-    assert value(page, "swap.used_pct") == ("2%", "ok", "")
+    assert value(page, "swap.used_pct") == ("2%", "ok", "0.2 of 8.0 GiB")
     assert value(page, "gpu.temp_c") == ("67 °C", "ok", "42% load, 61 W")
     assert value(page, "gpu.vram_pct") == ("62%", "ok", "5.0 of 8.0 GiB")
     assert plain(page.readings["cpu.temp_c"].limit.get_text()) == "Warns at 82 °C"

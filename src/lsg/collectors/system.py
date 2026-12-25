@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from lsg.collectors.swap import PAGE_KIB, read_moved_pages
 from lsg.common.models import Reading, ReadingStatus
 
 _TEMP_INPUT_RE = re.compile(r"^temp(\d+)_input$")
@@ -402,6 +403,7 @@ class SystemCollector:
         self.proc_root = proc_root
         self.sys_root = sys_root
         self._prev_cpu: tuple[int, int] | None = None
+        self._prev_swap: tuple[float, tuple[int, int]] | None = None
 
         # Cached hwmon paths discovered once at startup
         self._cpu_hwmon_name: str = ""
@@ -595,6 +597,17 @@ class SystemCollector:
         except (OSError, ValueError) as exc:
             return None, str(exc)
 
+    def _read_swap_traffic(self) -> list[Reading]:
+        """How fast memory moves to and from swap, from the kernel's counts since the last collection."""
+        names = ("swap.in_kib_s", "swap.out_kib_s")
+        moved, now = read_moved_pages(self.proc_root), time.monotonic()
+        before, self._prev_swap = self._prev_swap, (now, moved) if moved else None
+        if moved is None or before is None or now <= before[0]:
+            reason = "insufficient samples" if moved else "no swap counters"
+            return [Reading(name, None, ReadingStatus.UNAVAILABLE, "/proc/vmstat", reason=reason) for name in names]
+        rates = (max(count - last, 0) * PAGE_KIB / (now - before[0]) for count, last in zip(moved, before[1]))
+        return [Reading(name, round(rate, 1), ReadingStatus.OK, "/proc/vmstat", unit="KiB/s") for name, rate in zip(names, rates)]
+
     def collect(self, tier: int = 0, scopes: Sequence[str] | frozenset[str] = ()) -> list[Reading]:
         """Collect Tier 0 scalar readings with near-zero overhead."""
         del tier, scopes  # Deep Tier 1/2 data is collected via collect_deep()
@@ -663,8 +676,12 @@ class SystemCollector:
                 readings.append(Reading("swap.used_pct", round((swap_t - swap_f) / swap_t * 100.0, 1), ReadingStatus.OK, "/proc/meminfo", unit="%"))
             else:
                 readings.append(Reading("swap.used_pct", 0.0, ReadingStatus.OK, "/proc/meminfo", unit="%"))
+            readings.append(Reading("swap.used_gib", round((swap_t - swap_f) / (1024 * 1024), 2), ReadingStatus.OK, "/proc/meminfo", unit="GiB"))
+            readings.append(Reading("swap.total_gib", round(swap_t / (1024 * 1024), 2), ReadingStatus.OK, "/proc/meminfo", unit="GiB"))
         except Exception as exc:
             readings.append(Reading("memory.used_pct", None, ReadingStatus.ERROR, "/proc/meminfo", reason=str(exc)))
+
+        readings += self._read_swap_traffic()
 
         # 6. Load & Uptime
         try:

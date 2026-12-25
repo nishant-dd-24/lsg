@@ -223,6 +223,11 @@ def test_views_overview_and_hardware_deep_and_none():
         "memory.used_gib": {"value": 6.4, "status": "OK"},
         "memory.total_gib": {"value": 15.3, "status": "OK"},
         "nvme.temp_c": {"value": 44.0, "status": "OK"},
+        "swap.used_pct": {"value": 25.0, "status": "OK"},
+        "swap.used_gib": {"value": 2.0, "status": "OK"},
+        "swap.total_gib": {"value": 8.0, "status": "OK"},
+        "swap.in_kib_s": {"value": 2048.0, "status": "OK"},
+        "swap.out_kib_s": {"value": 0.0, "status": "OK"},
         "system.load_1m": {"value": 0.45, "status": "OK"},
         "system.uptime_sec": {"value": 3660, "status": "OK"},
     }
@@ -230,6 +235,7 @@ def test_views_overview_and_hardware_deep_and_none():
     render_overview_view(win, st_live, pal, 3, 39, 140)
     ov_txt = win.text()
     assert "D3cold" in ov_txt and "1900 RPM" in ov_txt
+    assert "25.0% (2.0/8.0 GiB)" in ov_txt and "In: 2.0 MiB/s   Out: 0 KiB/s" in ov_txt and "NVMe: 44" in ov_txt
 
     win.erase()
     render_hardware_view(win, st_live, pal, 3, 39, 140)

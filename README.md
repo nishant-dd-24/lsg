@@ -18,6 +18,8 @@ standard library.
   through the kernel's netlink connector. History is kept for 90 days by default.
 - **Boot and recovery tracking**, including detection of unclean shutdowns.
 - **Protection audit** of SysRq, dirty writeback and NTFS mount state.
+- **Swap view** of how much is used, how fast memory moves in and out, and which
+  programs have memory there.
 - **Workload view** of GPU processes, Ollama models, Docker containers and
   virtual machines. Running QEMU/KVM, VirtualBox, VMware, Firecracker, Cloud
   Hypervisor, crosvm and Android emulator machines are found by their process,

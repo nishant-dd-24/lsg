@@ -50,6 +50,11 @@ def gib(value: Any) -> str:
     return quantity(value, "GiB", 0 if is_number(value) and value >= 100 else 1)
 
 
+def part_of(used: float, total: float) -> str:
+    """An amount in GiB out of all there is."""
+    return f"{gib(used)} of {gib(total)}" if total >= 1024 else f"{used:,.1f} of {gib(total)}"
+
+
 def _scaled(value: float, units: Sequence[str]) -> str:
     step = 0
     while value >= 1024 and step < len(units) - 1:

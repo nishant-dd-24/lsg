@@ -136,6 +136,14 @@ def test_reading_from_the_service(service, cfg, checks):
     assert (data["workloads"], data["action_refusals"], checks.workloads) == ({}, {}, 0)
 
 
+def test_swap_is_only_read_for_the_page_that_shows_it(service, cfg, monkeypatch):
+    reads = []
+    monkeypatch.setattr(dashboard, "read_swap", lambda: (reads.append(1), {"areas": []})[1])
+    reader = Reader()
+    assert reader.read("overview", cfg)["swap"] == {} and reads == []
+    assert reader.read("hardware", cfg)["swap"] == {"areas": []} == reader.read("hardware", cfg)["swap"] and reads == [1]
+
+
 def test_checks_that_start_programs_are_not_repeated_every_second(service, cfg, checks):
     reader = Reader()
     for _ in range(4):

@@ -126,7 +126,7 @@ class OverviewPage(Page):
                 ("cpu.temp_c", "CPU temperature", "hardware"),
                 ("cpu.util_pct", "CPU load", "processes"),
                 ("memory.used_pct", "Memory", "processes"),
-                ("swap.used_pct", "Swap", "processes"),
+                ("swap.used_pct", "Swap", "hardware"),
                 ("gpu.temp_c", "GPU", "hardware"),
                 ("gpu.vram_pct", "GPU memory", "workloads"),
             )
@@ -220,9 +220,10 @@ class OverviewPage(Page):
         show("cpu.util_pct", words.percent, f"Load average {load:.1f}" if load is not None else "")
         used, total = number("memory.used_gib"), number("memory.total_gib")
         show("memory.used_pct", words.percent,
-             f"{words.quantity(used, '', 1).strip()} of {words.gib(total)}" if used is not None and total is not None else "",
+             words.part_of(used, total) if used is not None and total is not None else "",
              limits=(limits["memory"]["warn_used_pct"], limits["memory"]["crit_used_pct"]))
-        show("swap.used_pct", words.percent)
+        used, total = number("swap.used_gib"), number("swap.total_gib")
+        show("swap.used_pct", words.percent, "" if used is None or total is None else words.part_of(used, total) if total else "Not set up")
 
         asleep = words.gpu_state(readings) == "asleep"
         facts = [

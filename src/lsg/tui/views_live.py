@@ -312,10 +312,17 @@ def render_overview_view(
         nvme_s, nvme_st = _fmt_temp(readings, "nvme.temp_c")
         mpct_val = float(mpct) if mst == "OK" and isinstance(mpct, (int, float)) else None
         ram_txt = f"{mpct_val:5.1f}% ({mgib}/{mtot} GiB)" if mpct_val is not None else "—"
-        swap_txt = f"{spct}%" if isinstance(spct, (int, float)) else "—"
-        safe_addstr(win, y, 2, f"RAM: {ram_txt:<22} Swap: {swap_txt:<7} NVMe: {nvme_s}", severity_attr(palette, nvme_st if mst != "OK" else mst))
+        safe_addstr(win, y, 2, f"RAM: {ram_txt:<22} NVMe: {nvme_s}", severity_attr(palette, nvme_st if mst != "OK" else mst))
         if width > 72 and mpct_val is not None:
             draw_bar(win, y, 60, min(18, width - 62), mpct_val, palette.crimson, palette.muted)
+        y += 1
+    if y < y_end:
+        sgib, stot, s_in, s_out = (_reading_val_status(readings, f"swap.{key}")[0] for key in ("used_gib", "total_gib", "in_kib_s", "out_kib_s"))
+        swap_txt = f"{spct:5.1f}%" if isinstance(spct, (int, float)) else "—"
+        if stot is not None:
+            swap_txt += f" ({sgib}/{stot} GiB)"
+        moving = "   ".join(f"{way}: {format_kib(rate)}/s" for way, rate in (("In", s_in), ("Out", s_out)) if rate is not None)
+        safe_addstr(win, y, 2, f"Swap: {swap_txt:<21} {moving}", palette.muted)
         y += 1
     if y < y_end:
         root_fs, _ = _reading_val_status(readings, "fs.root.state")

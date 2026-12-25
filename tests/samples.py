@@ -161,7 +161,8 @@ def snapshot(kind: str = "normal") -> dict[str, Any]:
     readings = {
         "cpu.temp_c": ok(97.0 if trouble else 54.0), "cpu.package_temp_c": ok(99.0 if trouble else 61.0), "cpu.util_pct": ok(93.4 if trouble else 11.6),
         "memory.used_pct": ok(91.3 if trouble else 58.7), "memory.used_gib": ok(28.4 if trouble else 18.3), "memory.total_gib": ok(31.1),
-        "swap.used_pct": ok(74.0 if trouble else 2.1), "nvme.temp_c": ok(44.0), "fan.cpu_rpm": ok(4870 if trouble else 2680), "fan.gpu_rpm": ok(2510),
+        "swap.used_pct": ok(74.0 if trouble else 2.1), "swap.used_gib": ok(5.9 if trouble else 0.2), "swap.total_gib": ok(8.0),
+        "swap.in_kib_s": ok(18_432.0 if trouble else 0.0), "swap.out_kib_s": ok(1_228.8 if trouble else 0.0), "nvme.temp_c": ok(44.0), "fan.cpu_rpm": ok(4870 if trouble else 2680), "fan.gpu_rpm": ok(2510),
         "system.load_1m": ok(18.42 if trouble else 1.31), "system.uptime_sec": ok(276_840.0 if extreme else 10_980.0),
         "fs.root.state": disk("/", 87.4 if trouble else 41.2, 58.3 if trouble else 271.9),
         "fs.home.state": disk("/home", 63.0, 344.7),
@@ -215,6 +216,12 @@ def snapshot(kind: str = "normal") -> dict[str, Any]:
         "cpu.temp_c": series(88 if trouble else 54, 4, end=end, spike=97 if trouble else None), "cpu.util_pct": series(80 if trouble else 14, 9, seed=2, end=end),
         "memory.used_pct": series(90 if trouble else 58, 1.5, seed=3, end=end), "swap.used_pct": series(74 if trouble else 2, 0.3, seed=4, end=end),
         **({} if asleep else {"gpu.temp_c": series(82 if trouble else 66, 3, seed=5, end=end), "gpu.util_pct": series(50, 30, seed=6, end=end), "gpu.vram_pct": series(62, 2, seed=7, end=end)}),
+    }
+    names = [f"{LONG_NAME}-{i}" for i in range(12)] if extreme else ["chrome", "firefox", "gnome-shell"]
+    data["swap"] = {
+        "areas": [{"path": f"/{LONG_NAME}.img" if extreme else "/swap.img", "kind": "file", "size_kib": 8_388_604, "used_kib": 6_186_598 if trouble else 209_715}],
+        "programs": [{"name": name, "processes": 26 if i == 0 else 1, "swap_kib": 102_400 // (i + 1)} for i, name in enumerate(names)],
+        "in_kib": 441_848, "out_kib": 2_544_608,
     }
     data["deep"] = _deep(kind) if kind != "offline" else None
     data["audit"] = {

@@ -48,6 +48,43 @@ def test_waiting_and_never_run(page, cfg):
     assert texts(page.state) == ["No Readings Saved Yet", "They appear here once the service is started."]
 
 
+# ---------------------------------------------------------------- swap
+
+
+def shown(group):
+    return [plain(text) for text in texts(group)] if group.get_visible() else []
+
+
+def test_swap_use_and_what_moves(page, cfg):
+    page.update(samples.snapshot("trouble"), cfg)
+    assert shown(page.swap_use.usage) == [
+        "Swap Use", "In use", "5.9 of 8.0 GiB", "Moving back to memory", "4,608 pages per second, 431 MiB since startup", "18 MiB per second",
+        "Moving out to swap", "307 pages per second, 2.4 GiB since startup", "1 MiB per second"]
+    page.update(samples.snapshot("normal"), cfg)
+    assert shown(page.swap_use.usage)[4:6] == ["431 MiB since startup", "Nothing right now"]
+    page.update(samples.snapshot("paused"), cfg)  # an old speed says nothing about now
+    assert shown(page.swap_use.usage)[5] == "—"
+
+
+def test_whose_memory_is_in_swap(page, cfg):
+    page.update(samples.snapshot("normal"), cfg)
+    assert shown(page.swap_use.programs) == [
+        "Programs in Swap", "chrome", "26 processes", "100 MiB", "firefox", "50 MiB", "gnome-shell", "33 MiB",
+        "Not tied to one program", "Shared memory, and copies of data that is also back in memory", "21 MiB"]
+    assert shown(page.swap_use.areas) == ["Where Swap Is Kept", "/swap.img", "File", "0.2 of 8.0 GiB"]
+    page.update(samples.snapshot("extreme"), cfg)
+    assert "4 other programs" in shown(page.swap_use.programs) and len(page.swap_use.programs.rows) == 9
+
+
+def test_a_computer_without_swap(page, cfg):
+    data = samples.snapshot("normal")
+    data["readings"] |= {"swap.used_gib": samples.reading(0.0), "swap.total_gib": samples.reading(0.0)}
+    data["swap"] = {"areas": [], "programs": [], "in_kib": 0, "out_kib": 0}
+    page.update(data, cfg)
+    assert shown(page.swap_use.usage) == ["Swap Use", "In use", "Not set up"]
+    assert not page.swap_use.programs.get_visible() and not page.swap_use.areas.get_visible()
+
+
 # ---------------------------------------------------------------- cores
 
 

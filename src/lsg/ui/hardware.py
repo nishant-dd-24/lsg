@@ -9,6 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
+from lsg.collectors.swap import PAGE_KIB
 from lsg.ui import words
 from lsg.ui.charts import LimitBar, Point, ShareBar, ShareKey, TrendChart
 from lsg.ui.layouts import Columns, WrapRow
@@ -209,6 +210,66 @@ class IdleBlock(Adw.PreferencesGroup):
                 label.set_text(words.percent(share))
 
 
+class SwapBlock(Gtk.Box):
+    """How full swap is, what moves in and out of it, and whose memory is in there."""
+
+    SHOWN = 8
+
+    def __init__(self) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        self.usage = RowList("Swap Use")
+        page = "Memory moves in pages, the smallest pieces the system handles"
+        self.used = ValueRow("In use")
+        self.back = ValueRow("Moving back to memory", tooltip=page)
+        self.out = ValueRow("Moving out to swap", tooltip=page)
+        self.areas = RowList("Where Swap Is Kept")
+        self.programs = RowList("Programs in Swap")
+        self.usage.show_rows("fixed", lambda: [self.used, self.back, self.out])
+        for part in (self.usage, self.programs, self.areas):
+            self.append(part)
+
+    def show_swap(self, swap: dict[str, Any], number: Callable[[str], float | None], live: bool) -> None:
+        used, total = number("swap.used_gib"), number("swap.total_gib")
+        self.used.set_visible(used is not None and total is not None)
+        if used is not None and total is not None:
+            self.used.set_value(words.part_of(used, total) if total else "Not set up", "ok" if total else "muted")
+        for row, key, ever in ((self.back, "swap.in_kib_s", swap.get("in_kib")), (self.out, "swap.out_kib_s", swap.get("out_kib"))):
+            rate = number(key) if live else None
+            row.set_visible(bool(total) and (rate is not None or ever is not None))
+            row.set_value(words.MISSING if rate is None else f"{words.data_size(rate * 1024)} per second" if rate else "Nothing right now")
+            pages = words.count(max(1, round(rate / PAGE_KIB)), "page") + " per second" if rate else ""
+            row.set_subtitle(words.capitalised(", ".join(f for f in (pages, f"{words.kib(ever)} since startup" if ever is not None else "") if f)))
+        self.usage.set_visible(any(row.get_visible() for row in (self.used, self.back, self.out)))
+
+        kinds = {"file": "File", "partition": "Partition", "zram": "Compressed memory"}
+        areas = [(a["path"], kinds.get(a["kind"], ""), words.part_of(a["used_kib"] / 1024**2, a["size_kib"] / 1024**2)) for a in swap.get("areas") or []]
+        self._show(self.areas, areas)
+
+        programs = swap.get("programs") or []
+        lines = [(p["name"], words.count(p["processes"], "process", "processes") if p["processes"] > 1 else "", words.kib(p["swap_kib"])) for p in programs[: self.SHOWN]]
+        rest = programs[self.SHOWN :]
+        if rest:
+            lines.append((words.count(len(rest), "other program"), "", words.kib(sum(p["swap_kib"] for p in rest))))
+        shared = sum(a["used_kib"] for a in swap.get("areas") or []) - sum(p["swap_kib"] for p in programs)
+        if shared >= 1024:
+            lines.append(("Not tied to one program", "Shared memory, and copies of data that is also back in memory", words.kib(shared)))
+        self._show(self.programs, lines)
+
+    @staticmethod
+    def _show(group: RowList, lines: list[tuple[str, str, str]]) -> None:
+        def build() -> list[Gtk.Widget]:
+            rows = []
+            for title, subtitle, value in lines:
+                row = ValueRow(title, subtitle)
+                row.set_title_lines(2)
+                row.set_value(value)
+                rows.append(row)
+            return rows
+
+        group.set_visible(bool(lines))
+        group.show_rows(tuple(lines), build)
+
+
 class HardwarePage(Page):
     def __init__(self) -> None:
         columns = Columns((2, 1), 36, spacing=36)
@@ -222,14 +283,13 @@ class HardwarePage(Page):
         processor.append(self.cpu_load)
         self.cores = CoreTable()
         self.idle = IdleBlock()
-        for part in (processor, self.cores, self.idle):
-            left.append(part)
 
         memory = Columns((2, 1), 17, spacing=24)
         self.memory = ChartBlock("Memory")
         self.swap = ChartBlock("Swap")
         memory.append(self.memory)
         memory.append(self.swap)
+        self.swap_use = SwapBlock()
         self.graphics = Columns((2, 1), 17, spacing=24)
         self.gpu_heat = ChartBlock("GPU Temperature")
         self.gpu_load = ChartBlock("GPU Load")
@@ -250,7 +310,9 @@ class HardwarePage(Page):
             "system.load_1m": ValueRow("Load average", tooltip="Programs running or waiting, averaged over the last minute"),
         }
         self.sensors.show_rows("fixed", lambda: list(self._sensor_rows.values()))
-        for part in (memory, self.graphics, self.gpu, self.storage, self.sensors):
+        for part in (processor, self.cores, self.idle, self.graphics, self.gpu):
+            left.append(part)
+        for part in (memory, self.swap_use, self.storage, self.sensors):
             right.append(part)
         columns.append(left)
         columns.append(right)
@@ -288,6 +350,7 @@ class HardwarePage(Page):
         plot(self.cpu_load, "cpu.util_pct", words.percent)
         plot(self.memory, "memory.used_pct", words.percent, limits=(ram["warn_used_pct"], ram["crit_used_pct"]))
         plot(self.swap, "swap.used_pct", words.percent)
+        self.swap_use.show_swap(data.get("swap") or {}, number, live)
 
         waiting = "Waiting for the first detailed readings" if data["daemon_up"] else "Per-core readings need the background service"
         cores, cpus = ((deep.get(k) or []) for k in ("cores", "cpus")) if deep else ([], [])

@@ -19,6 +19,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from lsg import __version__
+from lsg.collectors.swap import read_swap
 from lsg.common.client import query_daemon
 from lsg.common.config import ConfigError, load_config
 from lsg.common.logging import configure_logging
@@ -230,6 +231,7 @@ class Reader:
 
     AUDIT_SECONDS = 30.0
     WORKLOAD_SECONDS = 3.0
+    SWAP_SECONDS = 3.0
 
     def __init__(self) -> None:
         self._kept: dict[str, tuple[float, Any]] = {}
@@ -259,6 +261,7 @@ class Reader:
                 }
         target = cfg["protection"]["target_sysrq"]
         data["audit"] = self._keep(f"audit {target}", self.AUDIT_SECONDS, lambda: run_protection_audit(target_sysrq=target))
+        data["swap"] = self._keep("swap", self.SWAP_SECONDS, read_swap) if page == "hardware" else {}
         on_workloads = page == "workloads"
         data["workloads"] = self._keep("workloads", self.WORKLOAD_SECONDS, snapshot_workloads) if on_workloads else {}
         data["action_refusals"] = action_refusals() if on_workloads else {}
